@@ -121,6 +121,20 @@ const (
 	// project stop nor the model's verdict — the round's actions are recorded,
 	// the harness session survives, and the next wake decides again (D91).
 	CancelCauseRoundTimeout = "round_timeout"
+	// CancelCauseEvalNoProgress is the control plane's evaluator stop line: the
+	// harness evaluator asked for another round K times in a row while the run
+	// added no acceptance evidence. It is a stop, not a verdict: the run settles
+	// canceled and the direction stays pending for the commander.
+	CancelCauseEvalNoProgress = "eval_no_progress"
+	// CancelCauseEvalBudget is the evaluator's cumulative budget: the intent's
+	// eval_rounds number (the hard ceiling) or a stated wall-clock/token budget
+	// is used up. The budget is cumulative across eval rounds and is never reset
+	// when a new round starts.
+	CancelCauseEvalBudget = "eval_budget"
+	// CancelCauseEvalError is the evaluator's own failure (eval_error): the
+	// round cannot be judged, so the run must settle instead of reading as
+	// "still evaluating" with no terminal.
+	CancelCauseEvalError = "eval_failed"
 )
 
 // Fact origins. Declared facts come from <workdir>/.saker/facts.jsonl, derived
@@ -137,11 +151,15 @@ const (
 // control plane's point of view (the harness has no end-to-end ack for this
 // path), so the UI calls it "accepted" rather than "read" (D69).
 type Interjection struct {
-	At        time.Time `json:"at"`
-	Text      string    `json:"text"`
-	RefFact   string    `json:"ref_fact,omitempty"`
-	Interrupt bool      `json:"interrupt,omitempty"`
-	MessageID string    `json:"message_id,omitempty"`
+	At      time.Time `json:"at"`
+	Text    string    `json:"text"`
+	RefFact string    `json:"ref_fact,omitempty"`
+	// RefFactIDs is the list form of RefFact. Both are kept so an old row and a
+	// caller written before the list form decode the same way; the send path
+	// merges them and validates every id against the ledger.
+	RefFactIDs []string `json:"ref_fact_ids,omitempty"`
+	Interrupt  bool     `json:"interrupt,omitempty"`
+	MessageID  string   `json:"message_id,omitempty"`
 }
 
 // Intent notes are commentary about a direction, not constraints on it. They
@@ -183,6 +201,9 @@ type IntentNote struct {
 	Kind    string    `json:"kind"` // retry|steer
 	Text    string    `json:"text"`
 	RefFact string    `json:"ref_fact,omitempty"`
+	// RefFactIDs is the list form of RefFact, kept alongside it for the same
+	// reason as on Interjection: the citation shape widens, old rows still read.
+	RefFactIDs []string `json:"ref_fact_ids,omitempty"`
 }
 
 // Intent is one direction of offensive work.
@@ -978,6 +999,15 @@ type Usage struct {
 	Known             bool `json:"known"`
 }
 
+// ReportedTokenTotal preserves the reported total when present and otherwise
+// sums recorded input and output. Cache counters overlap those measurements.
+func ReportedTokenTotal(total, input, output int) int {
+	if total == 0 {
+		return input + output
+	}
+	return total
+}
+
 // Handoff is a task handover snapshot: what a replacement model needs to
 // continue without copying the old conversation. It is history/state, not an
 // operator constraint and not a fact; the new session reads it as a brief.
@@ -1011,6 +1041,33 @@ type Handoff struct {
 // Both writers — the API's appendRunWarning and the ledger's handoff merge —
 // stop here, so this is the one number; do not restate it in either package.
 const MaxRunWarnings = 20
+
+// Session-health handoff triggers. They make a *recommendation* visible to the
+// commander and the board; they never stop a run, cancel a turn or rotate a
+// session on their own.
+const (
+	// HandoffCompactions is how many lossy compactions in one session make a
+	// replacement session worth considering. Two compactions mean the early
+	// reasoning and tool output have been discarded twice.
+	HandoffCompactions = 2
+	// HandoffDryEvalRounds is how many consecutive non-accepting eval verdicts
+	// make a replacement session worth considering.
+	HandoffDryEvalRounds = 2
+)
+
+// HandoffReasons are the recorded trigger names on Run.HandoffReasons. They are
+// stable machine values, not display text: a reader counts them instead of
+// re-deriving the threshold from counters that kept changing.
+const (
+	HandoffReasonCompactions   = "compactions"
+	HandoffReasonDryEvalRounds = "dry_eval_rounds"
+)
+
+// AcceptanceStaleAfter is how long a live run may go without an acceptance
+// verdict before the board suggests reviewing it. A run without an eval never
+// produces one, so its clock starts at the run's start; this is a visibility
+// line, not a policy that stops anything.
+const AcceptanceStaleAfter = 30 * time.Minute
 
 // Ingest status values. They describe the handoff settlement separately from the
 // run's own outcome: a run can be done while its declared facts/evidence are
@@ -1142,6 +1199,39 @@ type BriefArchive struct {
 	At     time.Time `json:"at,omitempty"`
 }
 
+// EvalStop is the evaluator stop line's decision for one run. It is written
+// when the control plane ends a continuation loop (docs/01 §4): the run row
+// says why the loop stopped, with the cumulative counters that decided it, so a
+// later reader does not have to replay the journal. A run without an eval stop
+// leaves the field nil.
+type EvalStop struct {
+	// Cause is the structured cause: eval_no_progress (K judged rounds without
+	// new acceptance evidence), eval_budget (cumulative round/wall-clock/token
+	// ceiling used up) or eval_failed (the evaluator reported eval_error).
+	Cause  string `json:"cause"`
+	Reason string `json:"reason"`
+	// Rounds is the cumulative number of eval rounds the control plane observed
+	// in this run. It never rewinds when the harness numbers a new round from 1.
+	Rounds int `json:"rounds"`
+	// DryRounds is how many consecutive judged rounds added no acceptance
+	// evidence at the moment of the stop.
+	DryRounds int `json:"dry_rounds"`
+	// RoundCap is the hard ceiling that applied (the intent's eval_rounds
+	// number, lowered by the harness's reported max_rounds). 0 means no stated
+	// ceiling.
+	RoundCap int `json:"round_cap,omitempty"`
+	// Tokens / ElapsedMs are the cumulative run totals the stop line measured;
+	// 0 tokens means the harness did not report usage, not a measured zero.
+	Tokens    int   `json:"tokens,omitempty"`
+	ElapsedMs int64 `json:"elapsed_ms,omitempty"`
+	// UnmeasuredRounds counts judged rounds whose acceptance evidence could not
+	// be read completely (a legacy run declaring through .saker/facts.jsonl,
+	// whose rows reach the ledger only at settlement). Such rounds never counted
+	// as dry, and saying so keeps "no evidence" from looking measured.
+	UnmeasuredRounds int       `json:"unmeasured_rounds,omitempty"`
+	At               time.Time `json:"at"`
+}
+
 // Run is one executor invocation for one intent.
 type Run struct {
 	NativeSubagentCalls int `json:"native_subagent_calls,omitempty"`
@@ -1230,6 +1320,12 @@ type Run struct {
 	// and omitempty keeps that absence out of the JSON.
 	EvalPass   *bool  `json:"eval_pass,omitempty"`
 	EvalReason string `json:"eval_reason,omitempty"`
+	// EvalStop records the control plane's evaluator stop line when it ended
+	// this run's continuation loop (no new acceptance evidence for K rounds, a
+	// cumulative eval budget, or eval_error). Nil means the loop was not
+	// stopped by the control plane: the run either had no evaluator, passed, or
+	// ended for its own reason.
+	EvalStop *EvalStop `json:"eval_stop,omitempty"`
 	// HandoffFrom / HandoffVersion record that this run started as a replacement
 	// session after a handoff, and which snapshot it consumed.
 	HandoffFrom    string `json:"handoff_from,omitempty"`
@@ -1266,6 +1362,30 @@ type Run struct {
 	SessionCursor string `json:"session_cursor,omitempty"`
 	// ToolFailures counts structured failed tool results, never prose matches.
 	ToolFailures int `json:"tool_failures,omitempty"`
+	// ObservedResults counts the run's own tool results (successful or failed).
+	// A denied/blocked result is still an observation: it is exactly the
+	// dead-end a note records. The watchdog compares it with LastFactAt to tell
+	// "this run saw things" from "this run wrote them down".
+	ObservedResults int `json:"observed_results,omitempty"`
+	// FirstObservationAt is when the first tool result of the current
+	// unledgered stretch was seen. It is the clock the ledger-lag hint uses when
+	// no fact exists yet; LastFactAt restarts the stretch.
+	FirstObservationAt *time.Time `json:"first_observation_at,omitempty"`
+	// LastFactAt is the ledger creation time of the newest fact this run
+	// declared. It is the write time (created_at), never the writer-supplied
+	// observed_at: a late declaration can backfill the observed time, but the
+	// fact still arrived only now.
+	LastFactAt *time.Time `json:"last_fact_at,omitempty"`
+	// LedgerNudgeAt is when the control plane last asked this run to ledger its
+	// confirmed observations. One hint per unledgered stretch: a fact written
+	// after it reopens the comparison, so the next stretch can earn one more.
+	LedgerNudgeAt *time.Time `json:"ledger_nudge_at,omitempty"`
+	// LastAcceptanceAt is the newest acceptance signal observed for this run:
+	// an eval_end verdict (pass or fail) or acceptance evidence the run
+	// contributed (today, a goal receipt). It is a pulse, not proof; it is the
+	// ledger creation time, never the writer-supplied observed_at. Nil means no
+	// signal was observed.
+	LastAcceptanceAt *time.Time `json:"last_acceptance_at,omitempty"`
 	// LastEventAt is a live pulse, not bookkeeping history: it is touched in
 	// memory as events arrive so the board can tell a thinking run from a dead
 	// one. The authoritative Events count is written when the run settles.
@@ -1306,6 +1426,32 @@ type Run struct {
 	// during the turn. Compaction is lossy, so a later continue treats the
 	// session's memory as clipped and leans on `.saker/worker-note.md` and facts.
 	Compacted bool `json:"compacted,omitempty"`
+	// Compactions is how many completed harness context compactions this
+	// session has seen through this run. It is a session-health counter, not a
+	// per-run event count: a continuation inherits the previous run's value and
+	// adds its own typed compact_end events, because the same lossy session is
+	// still the thing doing the work. 0 means none was observed (an old row, or
+	// a harness that reports only the Compacted boolean).
+	Compactions int `json:"compactions,omitempty"`
+	// LastCompactionAt is when the newest of those compactions completed. Nil
+	// means none was reported.
+	LastCompactionAt *time.Time `json:"last_compaction_at,omitempty"`
+	// DryEvalRounds counts consecutive eval_end verdicts that did not accept,
+	// since the last accepting verdict (or the start of this session). It is
+	// what "the harness evaluator asked for another round" looks like from the
+	// ledger; a passing verdict resets it, and 0 means no dry round. Only typed
+	// eval verdicts count: eval_start / eval_error carry none and are not
+	// judgements.
+	DryEvalRounds int `json:"dry_eval_rounds,omitempty"`
+	// HandoffRecommended records that this session crossed a session-health
+	// threshold where a replacement session is worth considering
+	// (Compactions >= HandoffCompactions or DryEvalRounds >=
+	// HandoffDryEvalRounds). It is a recorded recommendation for the commander,
+	// not an action: nothing rotates, cancels or stops the run because of it.
+	HandoffRecommended bool `json:"handoff_recommended,omitempty"`
+	// HandoffReasons names the triggers behind HandoffRecommended, so a later
+	// reader does not have to re-derive them from counters that kept changing.
+	HandoffReasons []string `json:"handoff_reasons,omitempty"`
 	// LastEventKind / LastEventTool / LastEventText are the most recent
 	// meaningful executor event, touched in memory as events arrive. They are
 	// the board's one-line glance ("it is calling bash, not stuck"); the whole

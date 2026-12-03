@@ -610,6 +610,17 @@ func (s *Server) appendRunEvent(runID string, ev executor.Event) error {
 			return err
 		}
 	}
+	// A tool result is a confirmed observation whether it succeeded or was
+	// denied: the ledger-lag hint must not wait for the writer to volunteer that
+	// it saw something. Child results are excluded on purpose — the parent's
+	// own subagent tool_call/result is the observation it can act on.
+	if !childEvent && ev.Kind == executor.KindToolResult {
+		at := ev.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		s.Store.ObserveToolResult(runID, at)
+	}
 	if s.Metrics != nil {
 		if run, ok := s.Store.GetRun(runID); ok {
 			s.Metrics.Observe(runID, run.Purpose, run.IntentID, ev)

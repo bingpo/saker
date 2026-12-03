@@ -462,3 +462,34 @@ func TestOpenRefusesUnsupportedSQLiteSchema(t *testing.T) {
 		}
 	}
 }
+
+// RunFacts is the evaluator stop line's live read: only this run's rows, as
+// detached copies. Reading the whole ledger (Snapshot) per eval round would copy
+// every fact in the project, and a row not detached could be mutated by a later
+// write while the caller holds it.
+func TestRunFactsScopesToTheRun(t *testing.T) {
+	s := open(t)
+	mine, err := s.AddFact(model.Fact{Kind: "vuln", Title: "本轮结论", SourceRunID: "r_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddFact(model.Fact{Kind: "note", Title: "别轮笔记", SourceRunID: "r_2"}); err != nil {
+		t.Fatal(err)
+	}
+	rows := s.RunFacts("r_1")
+	if len(rows) != 1 || rows[0].ID != mine.ID {
+		t.Fatalf("RunFacts(r_1) = %+v, want just the run's own row", rows)
+	}
+	if got := s.RunFacts(""); got != nil {
+		t.Fatalf("RunFacts(\"\") = %+v, want nil", got)
+	}
+	// The copy is detached: rewriting the ledger row must not change the row the
+	// caller is holding.
+	rows[0].Title = "本地改名"
+	if _, err := s.UpdateFact(mine.ID, func(f *model.Fact) { f.Title = "账本改名" }); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Title != "本地改名" {
+		t.Fatalf("RunFacts handed out a live row: %q", rows[0].Title)
+	}
+}

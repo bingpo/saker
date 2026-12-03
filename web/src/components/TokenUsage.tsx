@@ -31,7 +31,7 @@ export interface ProjectTokenUsage {
   missing?: number
   missing_usage?: number
   unknown_usage_runs?: number
-  /** TokenUsage only: false means the provider reported no measured usage. */
+  /** False means the trace store has no measured usage for this view. */
   known?: boolean
 }
 
@@ -92,9 +92,7 @@ export function ProjectTokens({ usage }: { usage?: ProjectTokenUsage }) {
           `lg` up, where the banner never clips — same rule as BoardCounters. */}
       <span className="pointer-events-none absolute left-0 top-full z-30 w-60 rounded-lg border border-hairline bg-popover p-2.5 text-[11px] opacity-0 shadow-elevated transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 lg:left-auto lg:right-0">
         {unknown ? (
-          <span className="block leading-relaxed text-ink-3">
-            模型没有上报用量，所以这里不显示数字：不估算、不补零。
-          </span>
+          <span className="block leading-relaxed text-ink-3">痕迹库尚无模型上报用量。</span>
         ) : (
           <>
             <span className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
@@ -113,11 +111,11 @@ export function ProjectTokens({ usage }: { usage?: ProjectTokenUsage }) {
             </span>
             <span className="mt-2 block border-t border-hairline pt-1.5 leading-relaxed text-ink-3">
               只记录模型上报用量；缓存输入是输入的子集，已计入总数。
-              {missing > 0 && <span className="mt-1 block">其中 {fmtInt(missing)} 次请求未上报用量。</span>}
-              {unknownRuns > 0 && <span className="mt-1 block">{fmtInt(unknownRuns)} 个 run 的用量未知。</span>}
             </span>
           </>
         )}
+        {missing > 0 && <span className="mt-1 block text-ink-3">其中 {fmtInt(missing)} 次请求未上报用量。</span>}
+        {unknownRuns > 0 && <span className="mt-1 block text-ink-3">{fmtInt(unknownRuns)} 个 run 的用量未知。</span>}
       </span>
     </span>
   )

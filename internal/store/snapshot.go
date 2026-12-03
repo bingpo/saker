@@ -198,6 +198,30 @@ func detachRun(r model.Run) model.Run {
 		v := *r.LastTurnStartedAt
 		r.LastTurnStartedAt = &v
 	}
+	// Session-health and ledger-lag timestamps are pointers on a live row and
+	// the trigger list is appended while the run is still reporting; a snapshot
+	// must not share either with the store's mutation path.
+	if r.LastCompactionAt != nil {
+		v := *r.LastCompactionAt
+		r.LastCompactionAt = &v
+	}
+	if r.FirstObservationAt != nil {
+		v := *r.FirstObservationAt
+		r.FirstObservationAt = &v
+	}
+	if r.LastFactAt != nil {
+		v := *r.LastFactAt
+		r.LastFactAt = &v
+	}
+	if r.LedgerNudgeAt != nil {
+		v := *r.LedgerNudgeAt
+		r.LedgerNudgeAt = &v
+	}
+	if r.LastAcceptanceAt != nil {
+		v := *r.LastAcceptanceAt
+		r.LastAcceptanceAt = &v
+	}
+	r.HandoffReasons = append([]string(nil), r.HandoffReasons...)
 	return r
 }
 

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/kksty/saker/internal/board"
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/contract"
 	"github.com/kksty/saker/internal/model"
@@ -161,6 +162,7 @@ func buildPrompt(db store.DB, in model.Intent, scope, pocDir, kbDir string, budg
 
 	if optional {
 		writeSourceFacts(&b, db, in)
+		writeEntityAttempts(&b, db, in)
 		writeContextFacts(&b, db, in)
 		writePlaybooks(&b, db, in)
 		writeOwnHistory(&b, db, in)
@@ -266,6 +268,7 @@ func writeSourceFacts(b *strings.Builder, db store.DB, in model.Intent) {
 	for _, f := range db.Facts {
 		byID[f.ID] = f
 	}
+	target := board.TargetEntityRefs(in, model.FactIndex(db.Facts))
 
 	b.WriteString("\n## 派生自这些事实\n")
 	// Summary layer only: id, kind, title and a clipped summary. The doc body
@@ -278,6 +281,11 @@ func writeSourceFacts(b *strings.Builder, db store.DB, in model.Intent) {
 	// has moved since is the reader's judgement to make — and a stale one is
 	// re-established first, by whichever reading the model chooses.
 	b.WriteString("这些是观察当时的断言（行首带观察时间，对照本轮的当前时间）；隔得久或现场已经变过的，先复现再依赖。\n")
+	// Provenance is shown next to each row, but it is a label, not a gate: a
+	// premise recorded under another target still dispatches (the reader may be
+	// deliberately reusing a tactic), and a fact with no entity at all stays a
+	// legitimate premise that simply cannot be attributed.
+	b.WriteString("实体归属按本意图的目标实体集合（interest_entity_refs；为空时由挂载/参考事实的 entity_ref 推导）标出：本目标 / 其他目标（类比参考） / 未知目标。跨目标的挂载事实标 premise_out_of_scope：只提示归属不符、不阻止本轮；它仅作类比，不构成本目标证据。\n")
 	used := 0
 	clipped := false
 	for _, id := range in.FromFactIDs {
@@ -289,7 +297,7 @@ func writeSourceFacts(b *strings.Builder, db store.DB, in model.Intent) {
 			// premise needed no checking. Unknown stays unknown and is reported.
 			block = fmt.Sprintf("- %s：【挂载的事实无法核对：账本里没有这条记录，按未成立处理；在交接里写明缺失】\n", id)
 		} else {
-			block = renderFact(f)
+			block = renderScopedFact(f, target, true)
 		}
 		if used+len([]rune(block)) > factsBudget {
 			clipped = true
@@ -301,6 +309,128 @@ func writeSourceFacts(b *strings.Builder, db store.DB, in model.Intent) {
 	if clipped {
 		b.WriteString("（已截断，其余事实未列出；需要时按 fact id 取）\n")
 	}
+}
+
+// attemptRowsMax and attemptsBudget bound the "already tried" section. The
+// catalogue is a memory aid, not the whole ledger: what does not fit stays
+// readable by fact id, and a deduplicated row list is enough to stop a
+// direction from paying for the same FTP/SSH attempt a third time.
+const (
+	attemptRowsMax  = 8
+	attemptDocRunes = 300
+	attemptsBudget  = 2400
+)
+
+// writeEntityAttempts renders the dead ends other directions already recorded
+// on the entities this direction is about. The b-02 incident is the reason it
+// exists: three parallel runs each kept their dead ends in their own
+// worker-note, so the third run re-ran the same file-server FTP/SSH paths (84
+// rows × 8 users, 227, 1800+ variants) that the first two had already ruled
+// out. The task book did not and could not show them, because a worker-note is
+// per-case and the commander would have had to remember to mount each note as
+// context_fact_ids by hand.
+//
+// The selection is structural: entity refs come from the facts the intent
+// mounts plus its recorded interest_entity_refs, and rows are notes carrying
+// the `attempt` tag. No title keyword is inspected and nothing is inferred from
+// prose; a fact without entity_ref simply cannot be matched and is not guessed.
+// Rows are ordered and dated by created_at, never by a backfillable observed_at.
+// Rendering is advisory: it says these paths were tried, not that they must not
+// be tried again — the scene or the payload may have changed.
+func writeEntityAttempts(b *strings.Builder, db store.DB, in model.Intent) {
+	refs := attemptEntityRefs(db, in)
+	if len(refs) == 0 {
+		return
+	}
+	wanted := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		wanted[ref] = true
+	}
+	// A mounted fact is already rendered above; do not print the same row twice.
+	mounted := make(map[string]bool, len(in.FromFactIDs))
+	for _, id := range in.FromFactIDs {
+		mounted[id] = true
+	}
+	byEntity := make(map[string][]model.Fact)
+	rows := 0
+	for _, f := range db.Facts {
+		ref := strings.TrimSpace(f.EntityRef)
+		if mounted[f.ID] || !wanted[ref] {
+			continue
+		}
+		if _, ok := model.AttemptResult(f); !ok {
+			continue
+		}
+		byEntity[ref] = append(byEntity[ref], f)
+		rows++
+	}
+	if rows == 0 {
+		return
+	}
+	b.WriteString("\n## 本目标已试（同实体 attempt 记录）\n")
+	b.WriteString("以下按 entity_ref 自动带出，不需要手动挂 context_fact_ids：别的意图或先前运行在这个实体上试过、并记下的死路。它们是线索，不是本轮结论，也不禁止你再试（现场或载荷变了可以重试，是否重试由你判断）。\n")
+	written, used := 0, 0
+	for _, ref := range refs {
+		list := byEntity[ref]
+		if len(list) == 0 {
+			continue
+		}
+		sort.SliceStable(list, func(i, j int) bool { return list[i].CreatedAt.After(list[j].CreatedAt) })
+		fmt.Fprintf(b, "### %s\n", ref)
+		for _, f := range list {
+			result, _ := model.AttemptResult(f)
+			label := ""
+			if result != "" {
+				label = "（" + result + "）"
+			}
+			detail := strings.Join(strings.Fields(f.Doc), " ")
+			if detail == "" {
+				detail = strings.Join(strings.Fields(f.Summary), " ")
+			}
+			line := fmt.Sprintf("- %s%s，记于 %s：%s\n",
+				singleLine(f.Title), label, f.CreatedAt.Format(observedAtLayout), clipRunes(detail, attemptDocRunes))
+			if written >= attemptRowsMax || used+len([]rune(line)) > attemptsBudget {
+				b.WriteString("- …（其余 attempt 记录按 fact id 查；未列出不表示没试过）\n")
+				return
+			}
+			b.WriteString(line)
+			written++
+			used += len([]rune(line))
+		}
+	}
+}
+
+// attemptEntityRefs collects the recorded entity identities this direction is
+// about: the entities of its mounted facts and its explicit interest refs. The
+// commander does not have to republish them as context_fact_ids, which was the
+// manual step the incident proved nobody performs reliably.
+func attemptEntityRefs(db store.DB, in model.Intent) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	for _, ref := range in.InterestEntityRefs {
+		add(ref)
+	}
+	if len(in.FromFactIDs) > 0 {
+		byID := make(map[string]model.Fact, len(db.Facts))
+		for _, f := range db.Facts {
+			byID[f.ID] = f
+		}
+		for _, id := range in.FromFactIDs {
+			if f, ok := byID[id]; ok {
+				add(f.EntityRef)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // factStatusMarker is the one-line state label in front of a fact row. A fact
@@ -318,10 +448,55 @@ func factStatusMarker(f model.Fact) string {
 	}
 }
 
-// renderFact is one source fact in the summary layer. There is deliberately no
-// doc here: a prompt is not a place to paste pages of terminal output, and the
-// id is enough to read the full row from the ledger API.
+// renderFact is one source fact in the summary layer. It shows the recorded
+// entity_ref when there is one, because provenance is part of the observation;
+// the target-relative classification needs the direction and is added by
+// renderScopedFact. There is deliberately no doc here: a prompt is not a place
+// to paste pages of terminal output, and the id is enough to read the full row
+// from the ledger API.
 func renderFact(f model.Fact) string {
+	provenance := ""
+	if ref := strings.TrimSpace(f.EntityRef); ref != "" {
+		provenance = "实体：" + ref
+	}
+	return renderFactWith(f, provenance)
+}
+
+// renderScopedFact renders one fact together with how its recorded entity
+// stands against the direction's target entity set. premise selects the wording
+// for a mounted premise: a cross-target premise is labelled
+// premise_out_of_scope, while a cross-target reference is only an analogy. Both
+// are display labels; neither blocks the dispatch.
+func renderScopedFact(f model.Fact, target map[string]bool, premise bool) string {
+	scope := board.FactEntityScope(f, target)
+	entity := strings.TrimSpace(f.EntityRef)
+	if entity == "" {
+		entity = "未记录"
+	}
+	provenance := "实体：" + entity + " · " + factScopeLabel(scope)
+	switch {
+	case scope != board.EntityScopeOther:
+	case premise:
+		provenance += "\npremise_out_of_scope：这条挂载事实的实体不在本目标实体集合内，本轮不拦截；仅作类比，不构成本目标证据。"
+	default:
+		provenance += "\n仅作类比，不构成本目标证据。"
+	}
+	return renderFactWith(f, provenance)
+}
+
+// factScopeLabel renders board.EntityScope as the brief's vocabulary.
+func factScopeLabel(scope string) string {
+	switch scope {
+	case board.EntityScopeOwn:
+		return "本目标"
+	case board.EntityScopeOther:
+		return "其他目标（类比参考）"
+	default:
+		return "未知目标"
+	}
+}
+
+func renderFactWith(f model.Fact, provenance string) string {
 	var s strings.Builder
 	s.WriteString(factStatusMarker(f))
 	fmt.Fprintf(&s, "### %s · %s", f.ID, f.Kind)
@@ -336,6 +511,10 @@ func renderFact(f model.Fact) string {
 		return s.String()
 	}
 	fmt.Fprintf(&s, " · %s\n", f.Title)
+	if provenance != "" {
+		s.WriteString(provenance)
+		s.WriteByte('\n')
+	}
 	if summary := strings.TrimSpace(f.Summary); summary != "" {
 		s.WriteString(clipRunes(summary, factSummaryRunes))
 		s.WriteString("\n")
@@ -366,8 +545,13 @@ func writeContextFacts(b *strings.Builder, db store.DB, in model.Intent) {
 	if len(ids) == 0 {
 		return
 	}
+	target := board.TargetEntityRefs(in, model.FactIndex(db.Facts))
 	b.WriteString("\n## 参考事实\n这些是阅读选择，不是本意图挂载的事实；正文照录，是否采信结合证据自行判断，记录状态见账本。\n")
 	b.WriteString("这些是观察当时的断言（行首带观察时间，对照本轮的当前时间）；隔得久或现场已经变过的，先复现再依赖。\n")
+	// A reference that belongs to another target is still shown in full: the
+	// reader may be deliberately borrowing a tactic. The label only stops the
+	// borrowed observation from silently reading as this target's evidence.
+	b.WriteString("实体归属按本意图的目标实体集合（interest_entity_refs；为空时由挂载/参考事实的 entity_ref 推导）标出：本目标 / 其他目标（类比参考） / 未知目标。跨目标的参考事实仅作类比，不构成本目标证据。\n")
 	seen := map[string]bool{}
 	used := 0
 	for _, id := range ids {
@@ -377,7 +561,7 @@ func writeContextFacts(b *strings.Builder, db store.DB, in model.Intent) {
 		seen[id] = true
 		for _, f := range db.Facts {
 			if f.ID == id {
-				block := renderFact(f)
+				block := renderScopedFact(f, target, false)
 				if used+len([]rune(block)) > factsBudget {
 					b.WriteString("（其余参考按 fact id 查询）\n")
 					return
@@ -390,6 +574,54 @@ func writeContextFacts(b *strings.Builder, db store.DB, in model.Intent) {
 	}
 }
 
+// annotateMessage carries a say/steer message's citation into the text the
+// executor actually receives. The live IOA path only transports text, so the
+// rendering has to be part of it; otherwise a message that cites a fact from
+// another target would arrive as a bare opinion and the receiving run could
+// treat it as this target's evidence. A message with no citation is marked as
+// such, but only by this explicit caller: mechanical notices never pass here.
+func annotateMessage(text string, db store.DB, in model.Intent, refs []string) string {
+	if len(refs) == 0 {
+		return text + "\n\n（未附本目标证据）"
+	}
+	return text + messageFactRefSection(db, in, refs)
+}
+
+// messageFactRefSection renders the cited facts in the summary layer, including
+// the recorded entity and the target-relative scope. It is the same renderer
+// the source/context sections use, so a message cannot invent a second way to
+// read provenance.
+func messageFactRefSection(db store.DB, in model.Intent, refs []string) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	byID := make(map[string]model.Fact, len(db.Facts))
+	for _, f := range db.Facts {
+		byID[f.ID] = f
+	}
+	target := board.TargetEntityRefs(in, model.FactIndex(db.Facts))
+	var b strings.Builder
+	b.WriteString("\n\n引用事实（消息附带；按 ID 读取，不改变任务书，不是新的事实声明）：\n")
+	used := 0
+	for _, id := range refs {
+		f, ok := byID[id]
+		if !ok {
+			// Validation happens before the send; a row that disappeared between
+			// the check and this render stays named instead of silently dropped.
+			fmt.Fprintf(&b, "- %s：账本里没有这条记录\n", id)
+			continue
+		}
+		block := renderScopedFact(f, target, false)
+		if used+len([]rune(block)) > factsBudget {
+			b.WriteString("（其余引用按 fact id 查询）\n")
+			break
+		}
+		b.WriteString(block)
+		used += len([]rune(block))
+	}
+	return b.String()
+}
+
 // writePlaybooks puts the project's reusable tactics in front of the run. They
 // are the inherited-lessons channel, and they are ranked, not dumped: confirmed
 // entries (written by the run that used the tactic) come first, and a commander
@@ -399,6 +631,7 @@ func writeContextFacts(b *strings.Builder, db store.DB, in model.Intent) {
 func writePlaybooks(b *strings.Builder, db store.DB, in model.Intent) {
 	candidates := retrieval.ExperienceCandidates(db, retrieval.ExperienceQuery{Intent: in.ID})
 	facts := model.FactIndex(db.Facts)
+	target := board.TargetEntityRefs(in, facts)
 	confirmed, proposed := []model.Playbook{}, []model.Playbook{}
 	selected := map[string]retrieval.Experience{}
 	for _, c := range candidates {
@@ -426,8 +659,13 @@ func writePlaybooks(b *strings.Builder, db store.DB, in model.Intent) {
 		return
 	}
 	b.WriteString("\n## 可复用打法（playbook）\n")
-	writePlaybookRows(b, confirmed, true)
-	writePlaybookRows(b, proposed, false)
+	// Experience crosses targets more freely than an observation does: a tactic
+	// learned on one product can still be worth trying on another. The label
+	// keeps that distinction visible so a tactic is not read as a fact premise
+	// about the current target.
+	b.WriteString("来源事实属于其他目标的条目标「打法参考」：只作打法参考，不写成当前目标的事实前提。\n")
+	writePlaybookRows(b, confirmed, true, facts, target)
+	writePlaybookRows(b, proposed, false, facts, target)
 	for _, p := range append(append([]model.Playbook{}, confirmed...), proposed...) {
 		c := selected[p.ID]
 		fmt.Fprintf(b, "  %s：前提匹配=%s，缺失标签=%v，支持事实=%v，来源事实=%v\n", p.ID, c.Match, c.MissingTags, c.SupportingFacts, c.SourceFacts)
@@ -438,11 +676,15 @@ func writePlaybooks(b *strings.Builder, db store.DB, in model.Intent) {
 	b.WriteString("以上是历史打法，不是当前目标的结论；用之前先按现场核对。完整候选、适用条件和来源可从 /api/experience 按页读取。\n")
 }
 
-func writePlaybookRows(b *strings.Builder, rows []model.Playbook, confirmed bool) {
+func writePlaybookRows(b *strings.Builder, rows []model.Playbook, confirmed bool, facts map[string]model.Fact, target map[string]bool) {
 	for _, p := range rows {
 		label := "候选·来源待补"
 		if confirmed {
 			label = "确认"
+		}
+		cross := playbookCrossesTarget(p, facts, target)
+		if cross {
+			label += "·打法参考"
 		}
 		fmt.Fprintf(b, "- [%s] %s：%s\n", label, p.Title, clipRunes(p.When, 200))
 		if len(p.Tags) > 0 {
@@ -451,7 +693,23 @@ func writePlaybookRows(b *strings.Builder, rows []model.Playbook, confirmed bool
 		if doc := strings.TrimSpace(p.Doc); doc != "" {
 			b.WriteString("  " + strings.ReplaceAll(clipRunes(doc, 600), "\n", "\n  ") + "\n")
 		}
+		if cross {
+			b.WriteString("  打法参考：来源事实属于其他目标；只作打法参考，不是本目标的事实前提，也不构成本目标证据。\n")
+		}
 	}
+}
+
+// playbookCrossesTarget reports whether any source fact behind a playbook names
+// a recorded entity outside this direction's target set. Sources without a
+// recorded entity say nothing either way, so a tactic whose provenance is
+// unknown is not relabelled.
+func playbookCrossesTarget(p model.Playbook, facts map[string]model.Fact, target map[string]bool) bool {
+	for _, id := range p.FromFactIDs {
+		if f, ok := facts[id]; ok && board.FactEntityScope(f, target) == board.EntityScopeOther {
+			return true
+		}
+	}
+	return false
 }
 
 // historyRunMax bounds the previous-run index. A direction that was restarted
@@ -533,6 +791,12 @@ func runHistoryReason(r model.Run) string {
 			return "守卫回收"
 		case model.CancelCauseSteer:
 			return "转向中断"
+		case model.CancelCauseEvalNoProgress:
+			return "评估停手：连续没有新增验收证据（见 run 的 eval_stop）"
+		case model.CancelCauseEvalBudget:
+			return "评估停手：累计轮次/墙钟/token 预算用尽（见 run 的 eval_stop）"
+		case model.CancelCauseEvalError:
+			return "评估失败：评估器报错，已结算交回（见 run 的 eval_stop）"
 		default:
 			return cause
 		}
@@ -925,7 +1189,7 @@ func writeHandoff(b *strings.Builder, eval string) {
 	b.WriteString("- **结论可复核**：`vuln` 只写已确认可利用或已复现的问题，`vuln` 的 `doc` 带最小复现命令、实测的请求报文与响应报文关键片段、以及判据；反汇编、反编译、字符串推断标 `proof:\"static\"` 并写清可重放的命令。`vuln` 必须交代等级：`severity` 取 `critical`/`high`/`medium`/`low`，工具输出已有等级（模板等级、扫描结果 severity）就照抄，不自行升降；判不出时留空，并在 `doc` 写「等级判不出：<具体理由>」。\n")
 	b.WriteString("- **证据**：证据放 case 根目录（与 `.saker/` 同级），声明路径必须和文件实际位置一致；`evidence` 按本轮 case 目录解析（本 run 写 `raw/x`，复用别的 case 写 `../in_x/…`）。只有明确引用的原件算证据；harness 原生扫描结果用 `{\"artifact\":\"run_id/result_id\"}` 稳定引用，解析结果必须落在项目 cases 目录内的某个 case（绝对路径、cases 根下或 `../../x` 会让整条声明被拒绝）。证据可带出处 `{\"file\":\"…\",\"url\":\"…\"}`，裸路径等价于 `{\"file\":…}`；留不下文件时写 `{\"url\":\"…\"}`，只记范围与限制，不算证据。结论与证据照原文写、不脱敏：口令、Cookie、令牌、哈希、序列号、内网地址保留原始字符与编码。控制面的操作员凭据由操作员持有，不是你的身份，读到也不使用。\n")
 	b.WriteString("- **更正、撤回与死后打捞**：同一观察更正或补证据沿用声明身份，账本保留旧断言版本与核验记录，旧记录不证明新内容。写错的整条事实用 `POST /api/facts/<id>/withdraw`（写理由）移出可用面，不要另写「以 X 为准」的 note 覆盖。运行被取消或进程中断后不能再用旧凭据补声明；已写的 case 文件与上一轮未完成入账会在下一轮任务书列出，按同一身份补声明，离线修复只补写账本、不重跑执行者，已确认的外部动作不要重做。\n")
-	b.WriteString("- **收口**：`note` 用来记录试过什么、为什么放弃，`doc` 写清止于何处（试了什么、没试什么）。需要人接手、需要让停下的意图重新跑起来、需要改目标或走审批时，写给指挥官：写明哪条意图、要它做什么、你手上有什么材料；意图停放或结束不阻挡这条路，启动那一下由指挥官按。\n")
+	b.WriteString("- **收口**：`note` 用来记录试过什么、为什么放弃，`doc` 写清止于何处（试了什么、没试什么）。死路也按共享记忆记：`note` + `entity_ref`（被试实体）+ `tags`（至少 `attempt`，结果带 `result:blocked|denied|not-found`）+ `doc`（技术/载荷族、结果、证据 ID）；后续挂载同一实体的意图会在任务书「本目标已试」里自动看到，不用手动挂 context_fact_ids。需要人接手、需要让停下的意图重新跑起来、需要改目标或走审批时，写给指挥官：写明哪条意图、要它做什么、你手上有什么材料；意图停放或结束不阻挡这条路，启动那一下由指挥官按。\n")
 	// With an evaluator waiting after the stop, "本轮结束" in a message reads as
 	// settled to both sides: the commander dispatches the successor while the
 	// evaluator may still reopen the very target it just closed. Only an

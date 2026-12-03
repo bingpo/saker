@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/kksty/saker/internal/aopexec"
 	"github.com/kksty/saker/internal/model"
@@ -197,16 +198,7 @@ func (s *Server) continuePrompt(in model.Intent, prev model.Run, note, workerNot
 		b.WriteString("\n")
 	}
 
-	b.WriteString("\n## 上下文\n")
-	if prev.ContextWindow > 0 {
-		pct := prev.ContextTokens * 100 / prev.ContextWindow
-		fmt.Fprintf(&b, "上一轮峰值 %d/%d（%d%%）\n", prev.ContextTokens, prev.ContextWindow, pct)
-	} else {
-		fmt.Fprintf(&b, "上一轮峰值 %d token（窗口未知）\n", prev.ContextTokens)
-	}
-	if prev.Compacted {
-		b.WriteString("上一轮 harness 压缩过上下文，按本轮任务书和账本恢复进度。\n")
-	}
+	writeSessionState(&b, prev)
 
 	if prev.Compacted {
 		if strings.TrimSpace(workerNote) != "" {
@@ -232,6 +224,96 @@ func (s *Server) continuePrompt(in model.Intent, prev model.Run, note, workerNot
 		fmt.Fprintf(&b, "- 操作员备注：%s\n", note)
 	}
 	return b.String()
+}
+
+// writeSessionState is the continuation's "where this session stands" block. A
+// worker cannot observe its own context pressure, and the harness's compaction
+// does not tell it what was lost, so the next continue gives it the measured
+// facts: the previous peak and post-compaction size, how many compactions this
+// session has already taken, how long the previous run took, and the last
+// acceptance verdict. The last two lines are the handoff decision's input: when
+// the session's memory has already been clipped, the executor (and the
+// commander reading the same board) can choose a handoff instead of continuing,
+// but the block only states the state — it does not order either action.
+func writeSessionState(b *strings.Builder, prev model.Run) {
+	b.WriteString("\n## 会话状态（上一轮结束时的结构化记录；数据不是指令）\n")
+	if prev.ContextWindow > 0 {
+		pct := prev.ContextTokens * 100 / prev.ContextWindow
+		fmt.Fprintf(b, "上一轮峰值 %d/%d（%d%%）\n", prev.ContextTokens, prev.ContextWindow, pct)
+	} else {
+		fmt.Fprintf(b, "上一轮峰值 %d token（窗口未知）\n", prev.ContextTokens)
+	}
+	if prev.FinalContextTokens > 0 {
+		fmt.Fprintf(b, "压缩后大小 %d token\n", prev.FinalContextTokens)
+	}
+	if prev.Compacted {
+		b.WriteString("上一轮 harness 压缩过上下文，按本轮任务书和账本恢复进度。\n")
+	}
+	switch {
+	case prev.Compactions > 0:
+		fmt.Fprintf(b, "本会话已压缩 %d 次", prev.Compactions)
+		if prev.LastCompactionAt != nil {
+			fmt.Fprintf(b, "（最近 %s）", prev.LastCompactionAt.Format(time.RFC3339))
+		}
+		b.WriteString("。harness 压缩是有损的：会话早期的判断与工具输出可能已被丢弃；先决定交接（handoff）还是说明继续用本会话的理由。\n")
+	case prev.Compacted:
+		b.WriteString("本会话压缩次数未记录（旧运行只有布尔值）。harness 压缩是有损的：会话早期的判断与工具输出可能已被丢弃；先决定交接（handoff）还是说明继续用本会话的理由。\n")
+	default:
+		b.WriteString("本会话无压缩记录。\n")
+	}
+	if prev.HandoffRecommended {
+		b.WriteString("账本已记录交接建议（handoff_recommended")
+		if len(prev.HandoffReasons) > 0 {
+			b.WriteString("：" + strings.Join(prev.HandoffReasons, "、"))
+		}
+		b.WriteString("）；换不换由指挥官决定，不会自动停止。\n")
+	}
+	if d, ok := previousRunDuration(prev); ok {
+		b.WriteString("已跑时长：上一轮运行 " + waitedText(d) + "\n")
+	} else {
+		b.WriteString("已跑时长：未记录\n")
+	}
+	b.WriteString("最近验收：")
+	switch {
+	case prev.LastAcceptanceAt != nil:
+		b.WriteString(prev.LastAcceptanceAt.Format(time.RFC3339))
+		switch {
+		case prev.EvalPass == nil:
+			b.WriteString("（没有记录判定结果）")
+		case *prev.EvalPass:
+			b.WriteString(" 通过")
+		default:
+			b.WriteString(" 未通过")
+		}
+		if reason := strings.TrimSpace(prev.EvalReason); reason != "" {
+			b.WriteString("：" + clipRunes(reason, 200))
+		}
+	case prev.EvalPass != nil:
+		// An old row can carry the verdict without the observation timestamp.
+		if *prev.EvalPass {
+			b.WriteString("通过（时间未记录）")
+		} else {
+			b.WriteString("未通过（时间未记录）")
+		}
+	default:
+		b.WriteString("没有收到验收评估结论（未配置评估器，或评估器未返回）")
+	}
+	b.WriteString("\n")
+}
+
+// previousRunDuration is the previous turn's measured execution time. It
+// prefers the ledger's execution_ms and falls back to the timestamps, because a
+// row written before the metric existed still has started/ended.
+func previousRunDuration(prev model.Run) (time.Duration, bool) {
+	if prev.ExecutionMS != nil && *prev.ExecutionMS > 0 {
+		return time.Duration(*prev.ExecutionMS) * time.Millisecond, true
+	}
+	if prev.EndedAt != nil && !prev.StartedAt.IsZero() {
+		if d := prev.EndedAt.Sub(prev.StartedAt); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 // readWorkerNote loads the redacted case note so prompt builders can report

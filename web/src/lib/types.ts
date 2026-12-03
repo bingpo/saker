@@ -685,6 +685,7 @@ export interface TokenUsage {
 export interface TokenTotals {
   subagent_sessions?: { open: number; closed: number; unknown: number }
   subagent_tokens?: number
+  known?: boolean
   total_tokens: number
   hour_tokens: number
   input_tokens: number

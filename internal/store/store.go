@@ -495,6 +495,27 @@ func (s *Store) RunFactCount(runID string) int {
 	return len(seen)
 }
 
+// RunFacts returns the rows this run declared (Fact.SourceRunID == runID) as
+// detached copies. It exists for live readers that need the content, not just a
+// count — the evaluator stop line asks "did this run add acceptance evidence
+// since the last round". The read is scoped to one run so it never clones the
+// whole ledger. Structured declarations commit while the run is live; the file
+// channel's rows carry the same SourceRunID once settlement registers them.
+func (s *Store) RunFacts(runID string) []model.Fact {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []model.Fact
+	for _, f := range s.db.Facts {
+		if f.SourceRunID == runID {
+			out = append(out, detachFact(f))
+		}
+	}
+	return out
+}
+
 // WithdrawFact marks the current assertion withdrawn. It is a state change on an
 // existing row, never a delete: the id, the evidence and every earlier version
 // stay readable, and the change itself enters the version journal.
@@ -707,6 +728,96 @@ func (s *Store) ObserveRun(id, sessionID string, failed bool) error {
 		return nil
 	}
 	return fmt.Errorf("run %s not found", id)
+}
+
+// ObserveToolResult records one tool result seen by the run's own session. It
+// is deliberately not a progress counter: a denied or blocked result is the
+// observation a dead-end note exists to preserve. The field is transient while
+// the run is live and is written with the run row at settlement, like NoteEvent.
+func (s *Store) ObserveToolResult(id string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Runs {
+		run := &s.db.Runs[i]
+		if run.ID != id {
+			continue
+		}
+		run.ObservedResults++
+		if run.FirstObservationAt == nil {
+			v := at
+			run.FirstObservationAt = &v
+		}
+		return
+	}
+}
+
+// NoteRunFact records the ledger creation time of a fact this run declared. The
+// ledger-lag hint compares it with FirstObservationAt; it is the write time,
+// never the observed_at the writer supplied, so a backfilled observation time
+// cannot make an old declaration look timely. No flush: the fact write already
+// flushed the ledger, and the run row is written when it settles (the same
+// contract as NoteEvent).
+func (s *Store) NoteRunFact(runID string, at time.Time) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Runs {
+		run := &s.db.Runs[i]
+		if run.ID != runID {
+			continue
+		}
+		if run.LastFactAt != nil && !at.After(*run.LastFactAt) {
+			return
+		}
+		v := at
+		run.LastFactAt = &v
+		return
+	}
+}
+
+// noteRunAcceptanceLocked records acceptance evidence contributed by one run
+// (today: the goal receipt it stamped). Caller holds the write lock. It needs no
+// separate flush: the run row is written when the run settles, like the other
+// live pulse fields. The evaluator's own dry-round counter is written by the
+// session-health path, not here: it counts eval_end verdicts, not goal receipts.
+func (s *Store) noteRunAcceptanceLocked(runID string, at time.Time) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	for i := range s.db.Runs {
+		run := &s.db.Runs[i]
+		if run.ID != runID {
+			continue
+		}
+		if run.LastAcceptanceAt != nil && !at.After(*run.LastAcceptanceAt) {
+			return
+		}
+		v := at
+		run.LastAcceptanceAt = &v
+		return
+	}
+}
+
+// MarkLedgerNudge records that the control plane asked this run to ledger its
+// confirmed observations. Like the other live pulse fields it is written with
+// the run row at settlement; while the run lives it is the one-per-stretch
+// guard that keeps a 30s watchdog tick from repeating the same hint.
+func (s *Store) MarkLedgerNudge(runID string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Runs {
+		run := &s.db.Runs[i]
+		if run.ID != runID {
+			continue
+		}
+		v := at
+		run.LedgerNudgeAt = &v
+		return
+	}
 }
 
 func clipEventText(s string, n int) string {
@@ -988,6 +1099,9 @@ func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun s
 		s.db.Goals[i].FromClaimVersions = claims
 		s.db.Goals[i].CompletedAt = &now
 		s.db.Goals[i].MetByRun = strings.TrimSpace(byRun)
+		// The stamp is the explicit acceptance record; the run that wrote it
+		// contributed acceptance evidence at this moment.
+		s.noteRunAcceptanceLocked(byRun, now)
 		return markGoalReceipt(detachGoal(s.db.Goals[i]), s.db.Facts), s.flush("goal")
 	}
 	return model.Goal{}, fmt.Errorf("goal %s not found", id)

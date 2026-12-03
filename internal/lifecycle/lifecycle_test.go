@@ -443,6 +443,54 @@ func TestFinishRecordsEvaluatorVerdict(t *testing.T) {
 	}
 }
 
+// The stop line's decision is part of settlement, like the evaluator verdict it
+// interrupted. Before this the b-02 run that hit eval_error stayed "evaluating"
+// with no terminal at all; the run row now carries why the loop ended and the
+// direction returns to pending so the commander decides retry/park/rewrite.
+// Boundary: a run the stop line never touched keeps EvalStop nil, so absence is
+// not rewritten into a fabricated stop.
+func TestFinishRecordsEvalStopLineDecision(t *testing.T) {
+	stop := &model.EvalStop{
+		Cause: model.CancelCauseEvalError, Reason: "评估失败：unmarshal verdict: unexpected end of JSON input",
+		Rounds: 1, RoundCap: 3, Tokens: 1200, ElapsedMs: 45000,
+		At: time.Now(),
+	}
+	h := newHarness(t, func(h *harness) {
+		h.dispatchOverride = func(ctx context.Context, in model.Intent, runID string) {
+			h.svc.SetCancelCause(runID, model.CancelCauseEvalError)
+			h.svc.Finish(runID, in.ID, model.RunCanceled, stop.Reason, executor.Result{EvalStop: stop}, 0)
+		}
+	})
+	in := h.createIntent(t, "评估器报错的意图")
+	if _, err := h.svc.Start(in.ID, "", "", false, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	runID := waitChan(t, h.started, "dispatch")
+	waitChan(t, h.stopped, "dispatch to return")
+	run, ok := h.store.GetRun(runID)
+	if !ok {
+		t.Fatal("run missing")
+	}
+	if run.EvalStop == nil {
+		t.Fatal("eval stop decision was not persisted")
+	}
+	if run.EvalStop.Cause != model.CancelCauseEvalError || run.EvalStop.Rounds != 1 ||
+		run.EvalStop.Tokens != 1200 || run.EvalStop.RoundCap != 3 {
+		t.Fatalf("eval stop = %+v", run.EvalStop)
+	}
+	b, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"eval_stop"`) {
+		t.Fatalf("run JSON missing eval_stop: %s", b)
+	}
+	settled, ok := h.store.GetIntent(in.ID)
+	if !ok || settled.Status != model.StatusPending {
+		t.Fatalf("intent = %+v, want pending for the commander", settled)
+	}
+}
+
 // A run without a verdict must not look judged: EvalPass stays nil and omitempty
 // keeps both fields out of the JSON, so an absent verdict cannot be read back as
 // a failure.

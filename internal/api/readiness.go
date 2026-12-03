@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/kksty/saker/internal/board"
 	"github.com/kksty/saker/internal/evidence"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
@@ -30,14 +31,27 @@ type premiseReadiness struct {
 	// Reason explains a missing row or a non-intact original.
 	Reason string `json:"reason,omitempty"`
 	// Notice is the reminder that the producing direction has not settled.
-	Notice      string `json:"notice,omitempty"`
+	Notice string `json:"notice,omitempty"`
+	// EntityRef and Scope are the fact's recorded entity and its standing
+	// against this direction's target entity set (own|other|unknown). They are
+	// display labels, not a verdict on the fact.
+	EntityRef string `json:"entity_ref,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	// OutOfScope is true when a mounted premise records another target's
+	// entity. It is a hint that the premise may be an analogy; dispatch is not
+	// blocked and the fact keeps its recorded state.
+	OutOfScope  bool   `json:"premise_out_of_scope,omitempty"`
 	ReviewID    string `json:"review_id,omitempty"`
 	VerifierRun string `json:"verifier_run,omitempty"`
 }
 
 type intentReadiness struct {
-	IntentID string             `json:"intent_id"`
-	Premises []premiseReadiness `json:"premises"`
+	IntentID string `json:"intent_id"`
+	// TargetEntityRefs is the set the scope labels were derived from: the
+	// recorded interest entities, or the entities of the direction's mounted
+	// facts (and, when none records one, its reference facts).
+	TargetEntityRefs []string           `json:"target_entity_refs,omitempty"`
+	Premises         []premiseReadiness `json:"premises"`
 }
 
 type readinessInputs struct {
@@ -73,7 +87,12 @@ func (s *Server) readiness(db store.DB, in model.Intent, checkBytes bool) intent
 }
 
 func (s *Server) readinessFromInputs(inputs readinessInputs, in model.Intent, checkBytes bool) intentReadiness {
-	out := intentReadiness{IntentID: in.ID, Premises: []premiseReadiness{}}
+	out := intentReadiness{
+		IntentID:         in.ID,
+		TargetEntityRefs: board.TargetEntityRefList(in, inputs.facts),
+		Premises:         []premiseReadiness{},
+	}
+	target := board.TargetEntityRefs(in, inputs.facts)
 	for _, id := range in.FromFactIDs {
 		f, ok := inputs.facts[id]
 		if !ok {
@@ -84,7 +103,11 @@ func (s *Server) readinessFromInputs(inputs readinessInputs, in model.Intent, ch
 		if f.Withdrawn() {
 			status = premiseWithdrawn
 		}
-		row := premiseReadiness{ID: id, Title: f.Title, Status: status, ClaimVersion: f.ClaimVersion, Integrity: "none"}
+		scope := board.FactEntityScope(f, target)
+		row := premiseReadiness{
+			ID: id, Title: f.Title, Status: status, ClaimVersion: f.ClaimVersion, Integrity: "none",
+			EntityRef: f.EntityRef, Scope: scope, OutOfScope: scope == board.EntityScopeOther,
+		}
 		if f.ObservedAt != nil {
 			row.ObservedAt = f.ObservedAt.Format(observedAtLayout)
 		}

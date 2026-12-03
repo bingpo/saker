@@ -188,6 +188,11 @@ func (s *Service) resourceForAction(action model.ExternalAction) model.Resource 
 	}
 	detail := map[string]string{}
 	setDetail(detail, "name", action.Name)
+	// The recorded entity is the join key the board uses to pair the action with
+	// the facts describing that asset; a reader of the resource row needs the
+	// same string. Empty stays absent: an unrecorded entity is unknown, not a
+	// default target derived from the action's name or reference.
+	setDetail(detail, "entity_ref", action.EntityRef)
 	setDetail(detail, "result_ref", action.ResultRef)
 	setDetail(detail, "resolved_by_run", action.ResolvedByRun)
 	row.Detail = emptyToNil(detail)

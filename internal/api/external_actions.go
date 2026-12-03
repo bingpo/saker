@@ -47,6 +47,11 @@ func (s *Server) beginAction(w http.ResponseWriter, r *http.Request) {
 		Key       string `json:"idempotency_key"`
 		Name      string `json:"name"`
 		Reference string `json:"reference"`
+		// EntityRef is the recorded entity this action acts on (the same identity
+		// an intent names in interest_entity_refs and a fact carries in
+		// entity_ref). Optional: when absent the board shows the action's entity
+		// association as unknown instead of guessing it from name/reference.
+		EntityRef string `json:"entity_ref"`
 	}
 	if json.NewDecoder(r.Body).Decode(&req) != nil {
 		writeErr(w, 400, "请求体不是 JSON")
@@ -60,7 +65,7 @@ func (s *Server) beginAction(w http.ResponseWriter, r *http.Request) {
 		in, _ := s.Store.GetIntent(req.IntentID)
 		runID = in.RunID
 	}
-	a, created, err := s.Store.BeginAction(req.IntentID, runID, req.Key, req.Name, req.Reference)
+	a, created, err := s.Store.BeginActionOnEntity(req.IntentID, runID, req.Key, req.Name, req.Reference, req.EntityRef)
 	if err != nil {
 		status := 400
 		if errors.Is(err, store.ErrIdempotencyConflict) {

@@ -47,12 +47,31 @@ func (s *Store) actionLocked(id string) (*model.ExternalAction, bool) {
 
 // BeginAction records intent BEFORE the external operation. A retry with the
 // same key returns its original state, including unknown, rather than rerunning.
+//
+// It records no entity_ref. A caller that knows which asset the action touches
+// uses BeginActionOnEntity; an empty entity_ref is a recorded "unknown", not a
+// default target, so the board must not infer one from the action's text.
 func (s *Store) BeginAction(intentID, runID, key, name, reference string) (model.ExternalAction, bool, error) {
+	return s.BeginActionOnEntity(intentID, runID, key, name, reference, "")
+}
+
+// BeginActionOnEntity is BeginAction plus the recorded entity the action acts
+// on. entityRef uses the ledger's existing identity vocabulary: the same string
+// an intent lists in interest_entity_refs and a fact carries in entity_ref
+// ("host:10.0.185.16", "account:uid=2"). It is optional and trimmed, and the
+// store never infers it from name/reference text — that inference is exactly
+// what would make the coordination view lie.
+//
+// It is part of the idempotency content: reusing a key for a different entity is
+// a different action, so it is a conflict instead of silently keeping the first
+// registration's association.
+func (s *Store) BeginActionOnEntity(intentID, runID, key, name, reference, entityRef string) (model.ExternalAction, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key, name, reference = strings.TrimSpace(key), strings.TrimSpace(name), strings.TrimSpace(reference)
-	if key == "" || name == "" || len(key) > 200 || len(name) > 300 || len(reference) > 4000 {
-		return model.ExternalAction{}, false, fmt.Errorf("动作 key/name 必填且长度必须有效")
+	entityRef = strings.TrimSpace(entityRef)
+	if key == "" || name == "" || len(key) > 200 || len(name) > 300 || len(reference) > 4000 || len(entityRef) > 200 {
+		return model.ExternalAction{}, false, fmt.Errorf("动作 key/name 必填且 key/name/reference/entity_ref 长度必须有效")
 	}
 	in, ok := s.intentLocked(intentID)
 	if !ok || !s.currentActionRunLocked(intentID, runID) {
@@ -60,7 +79,7 @@ func (s *Store) BeginAction(intentID, runID, key, name, reference string) (model
 	}
 	for _, a := range s.db.Actions {
 		if a.IntentID == intentID && a.Key == key {
-			if a.Name != name || a.Reference != reference {
+			if a.Name != name || a.Reference != reference || a.EntityRef != entityRef {
 				return model.ExternalAction{}, false, ErrIdempotencyConflict
 			}
 			return a, false, nil
@@ -68,7 +87,7 @@ func (s *Store) BeginAction(intentID, runID, key, name, reference string) (model
 	}
 
 	now := time.Now()
-	a := model.ExternalAction{ID: s.uniqueIDLocked("ax"), IntentID: intentID, RunID: runID, Generation: in.Attempts, Key: key, Name: name, Reference: reference, State: model.ActionStarted, Version: 1, CreatedAt: now, UpdatedAt: now}
+	a := model.ExternalAction{ID: s.uniqueIDLocked("ax"), IntentID: intentID, RunID: runID, Generation: in.Attempts, Key: key, Name: name, Reference: reference, EntityRef: entityRef, State: model.ActionStarted, Version: 1, CreatedAt: now, UpdatedAt: now}
 	s.db.Actions = append(s.db.Actions, a)
 	if err := s.flushNoRev("action", "intent"); err != nil {
 		return model.ExternalAction{}, false, err

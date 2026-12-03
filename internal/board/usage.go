@@ -3,6 +3,7 @@ package board
 import (
 	"time"
 
+	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
 
@@ -19,6 +20,7 @@ type TokenUsage struct {
 	Requests          int               `json:"requests"`
 	MissingUsage      int               `json:"missing_usage"`
 	UnknownRuns       int               `json:"unknown_usage_runs"`
+	Known             bool              `json:"known"`
 }
 
 type SubagentSessions struct {
@@ -40,7 +42,7 @@ func Tokens(st *store.Store, now time.Time) TokenUsage {
 		out.Requests += r.Usage.Requests
 		out.MissingUsage += r.Usage.Missing
 		if r.Usage.Known {
-			total = r.Usage.TotalTokens
+			total = model.ReportedTokenTotal(r.Usage.TotalTokens, r.Usage.InputTokens, r.Usage.OutputTokens)
 			out.InputTokens += r.Usage.InputTokens
 			out.OutputTokens += r.Usage.OutputTokens
 			out.CachedInputTokens += r.Usage.CachedInputTokens
@@ -83,6 +85,7 @@ func Tokens(st *store.Store, now time.Time) TokenUsage {
 				out.CacheWriteTokens += child.CacheWriteTokens
 			}
 		}
+		out.Known = out.Known || r.Usage.Known || total > 0
 		out.TotalTokens += total
 		if r.StartedAt.After(now.Add(-time.Hour)) && !r.StartedAt.After(now) {
 			out.HourTokens += total

@@ -124,8 +124,18 @@ func TestInstallPutsSkillWhereHarnessLooks(t *testing.T) {
 	intentHandoff := []string{
 		"意图是交给执行者的下一步。意图标题写这一步的动作；`eval`（验收标准）是可选字段：写了，本轮会启用评估器，按它判完成度，不通过且还有进展时可能继续；不写，就不跑评估器，执行者按指派自判收手。",
 		"`eval_rounds` 可选，是写给评估器的节奏口径",
-		"不写则由评估器自行判断、上限 20 轮",
+		"不写数字则由评估器自行判断、上限 20 轮",
 		"不写 `eval` 时，请在说明里写清怎样算完成（或本轮以什么信号收手），否则执行者没有停手线。",
+		// The acceptance text is what the evaluator and the control plane's
+		// stop line can actually observe. A vague "keep looking" acceptance left
+		// the b-02 evaluator loop with "still untried branches" as its only
+		// reason, and the numeric eval_rounds ceiling never applied.
+		"`eval` 是验收，不是计划",
+		"把结果落成一条带可复核原件的事实",
+		"换更大的字典、重复爆破同一个点不算新支路",
+		"连续 2 轮没有新增验收证据就停止续轮、结算运行并交回你决定重派、停放或改写验收",
+		"其中的数字是硬上限，按整轮累计，不会每轮重置",
+		"仍按一个可独立验收的结果登记一条意图，不要按 flag 拆成多条",
 	}
 	for _, needle := range intentHandoff {
 		if !strings.Contains(string(body), needle) {

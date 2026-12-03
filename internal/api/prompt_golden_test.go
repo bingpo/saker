@@ -268,7 +268,7 @@ func buildGolden(t *testing.T) goldenDoc {
 	}
 	return goldenDoc{
 		Schema:         "saker.prompt-golden/v1",
-		Version:        11,
+		Version:        12,
 		Description:    "P0-5 提示词/日志金样：固定夹具下的派发任务书与指挥官回合提示词版本化段落、预算常量与日志锚点。",
 		Normalization:  []string{"统一换行到 \\n", "唯一动态数据「当前时间：<RFC3339>」整行替换为「当前时间：<normalized-time>」", "夹具不含绝对路径、随机 id 或平台相关路径"},
 		Budgets:        goldenBudgets(),
@@ -293,6 +293,7 @@ func buildGolden(t *testing.T) goldenDoc {
 			"v9 交接节改为事实写入的写法说明（发现的事实写入账本，kind 按实际断言选择），去掉必做/可选的表态与「没有声明=没有交接」。",
 			"v10 意图粒度与并发口径：意图对应一个可独立验收的结果，一个结果不必再拆、多个独立结果不合成一条待办；max_runs 限制同时 running 的 run 数，不是意图数。",
 			"v11 continue 语义：任务书按原意图正文重建，目标和 eval 不变，评估器仍按原验收判分；新范围新建带自己 eval 的意图，消息不改任务书。",
+			"v12 来源可见：挂载/参考事实行带 entity_ref 与目标归属（本目标 / 其他目标（类比参考） / 未知目标），跨目标前提标 premise_out_of_scope（只提示不拦），跨目标参考只作类比、不构成本目标证据；打法来源跨目标时标「打法参考」。",
 		},
 	}
 }

@@ -120,13 +120,16 @@ func (s *Server) declareStructured(w http.ResponseWriter, r *http.Request) {
 
 	deadline := time.Now().Add(declarationInvocationWait)
 	for {
-		allowed, reason := s.declarationInvocationAllowed(run, req.SessionID, req.TurnID, req.CallID)
+		allowed, reason, code := s.declarationInvocationAllowed(run, req.SessionID, req.TurnID, req.CallID)
 		if allowed {
 			break
 		}
 		if time.Now().After(deadline) {
+			if code == "" {
+				code = "invocation_mismatch"
+			}
 			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": "工具调用身份与运行记录不符：" + reason, "code": "invocation_mismatch",
+				"error": "工具调用身份与运行记录不符：" + reason, "code": code,
 			})
 			return
 		}
@@ -173,15 +176,15 @@ func (s *Server) runWorkDir(run model.Run) string {
 // proves the session belongs to this run. The journal is Saker's own record of
 // the AOP stream, so a fabricated id cannot pass: the harness must have emitted
 // the call first.
-func (s *Server) declarationInvocationAllowed(run model.Run, sessionID, turnID, callID string) (bool, string) {
+func (s *Server) declarationInvocationAllowed(run model.Run, sessionID, turnID, callID string) (bool, string, string) {
 	path := s.journalPath(run)
 	f, err := os.Open(path)
 	if err != nil {
-		return false, "运行 journal 打不开：" + err.Error()
+		return false, "运行 journal 打不开：" + err.Error(), ""
 	}
 	defer f.Close()
 	root := sessionID == run.SessionID
-	child := root
+	childStart := false
 	call := false
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 32<<20)
@@ -194,7 +197,7 @@ func (s *Server) declarationInvocationAllowed(run model.Run, sessionID, turnID, 
 		if first {
 			first = false
 			if journalFileVersion([]byte(line)) != executor.JournalSchemaVersion {
-				return false, "运行 journal 不是当前版本，无法核对工具调用身份"
+				return false, "运行 journal 不是当前版本，无法核对工具调用身份", ""
 			}
 		}
 		var ev struct {
@@ -210,7 +213,7 @@ func (s *Server) declarationInvocationAllowed(run model.Run, sessionID, turnID, 
 		}
 		if !root && ev.Kind == executor.KindSession && ev.SessionID == sessionID &&
 			ev.ParentSessionID == run.SessionID && ev.ParentToolCallID != "" {
-			child = true
+			childStart = true
 		}
 		if !call && ev.Kind == executor.KindToolCall && ev.SessionID == sessionID &&
 			ev.TurnID == turnID && ev.CallID == callID {
@@ -218,13 +221,16 @@ func (s *Server) declarationInvocationAllowed(run model.Run, sessionID, turnID, 
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return false, "读运行 journal 失败：" + err.Error()
+		return false, "读运行 journal 失败：" + err.Error(), ""
 	}
-	if !child {
-		return false, fmt.Sprintf("会话 %s 不是 run %s 的根会话，也没有该 run 的子会话开启记录", sessionID, run.ID)
+	if childStart {
+		return false, "子会话只返回材料，不是事实；请父会话（run 根会话）用本轮工具调用身份提炼后 declare", "child_session_declaration"
+	}
+	if !root {
+		return false, fmt.Sprintf("会话 %s 不是 run %s 的根会话，也没有登记为本 run 的子会话；子会话只返回材料，请父会话提炼后 declare", sessionID, run.ID), "invocation_mismatch"
 	}
 	if !call {
-		return false, fmt.Sprintf("journal 中没有 session=%s turn=%s call=%s 的工具调用", sessionID, turnID, callID)
+		return false, fmt.Sprintf("journal 中没有 session=%s turn=%s call=%s 的工具调用", sessionID, turnID, callID), "invocation_mismatch"
 	}
-	return true, ""
+	return true, "", ""
 }

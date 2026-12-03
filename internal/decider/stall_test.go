@@ -11,7 +11,7 @@ import (
 
 func stallAlerted(d *Decision) bool {
 	for _, note := range d.Notes {
-		if strings.Contains(note, "没有新增事实、有效核验或意图完成") {
+		if strings.Contains(note, "没有新增验收证据") {
 			return true
 		}
 	}
@@ -54,8 +54,13 @@ func TestStallEscalatesOnceAndResetsOnProgress(t *testing.T) {
 		t.Fatalf("count after the alert round = %d, want %d", got, stallEscalationRounds+1)
 	}
 
-	// A fact is the ledger moving: the episode ends and the counter resets.
-	if _, err := st.AddFact(model.Fact{Title: "新的侦察结果"}); err != nil {
+	// A closed direction is acceptance evidence: the episode ends and the
+	// counter resets. A plain fact would not — it is knowledge, not acceptance.
+	in, err := st.CreateIntent(model.Intent{Title: "已完成的验收方向"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) { i.Status = model.StatusDone }); err != nil {
 		t.Fatal(err)
 	}
 	d = round()
@@ -75,9 +80,17 @@ func TestStallEscalatesOnceAndResetsOnProgress(t *testing.T) {
 		t.Fatal("the new episode did not escalate after a full dry run")
 	}
 
-	// Observation only: the alert created no direction and did not pause.
-	if intents := st.ListIntents(); len(intents) != 0 {
-		t.Fatalf("stall observation created a direction: %+v", intents)
+	// Observation only: the alert created no open work and did not pause. The
+	// one direction above is the test's own acceptance evidence (done), not
+	// something the alert created.
+	open := 0
+	for _, in := range st.ListIntents() {
+		if in.Status != model.StatusDone {
+			open++
+		}
+	}
+	if open != 0 {
+		t.Fatalf("stall observation created an open direction: %d", open)
 	}
 	if r.Paused() {
 		t.Fatal("stall observation paused the decider")
@@ -115,7 +128,7 @@ func TestDirectionOnlyStallAlertsWithDirectionCount(t *testing.T) {
 		if i == stallEscalationRounds {
 			note := ""
 			for _, n := range d.Notes {
-				if strings.Contains(n, "没有新增事实、有效核验或意图完成") {
+				if strings.Contains(n, "没有新增验收证据") {
 					note = n
 				}
 			}
@@ -133,10 +146,11 @@ func TestDirectionOnlyStallAlertsWithDirectionCount(t *testing.T) {
 	}
 }
 
-// A fact still ends the dry episode, even when the other rounds in the window
-// only opened directions. Six rounds with one fact in the middle must not
-// alert; only real ledger progress resets the count.
-func TestFactMidwayKeepsDirectionsFromAlerting(t *testing.T) {
+// A fact in the middle of the window is knowledge, not acceptance: it must not
+// end the dry episode or hide the fact that no direction moved to done. This is
+// the regression the b-02 ledger showed — a note written each round reset the
+// watchdog while the direction produced nothing acceptable.
+func TestKnowledgeMidwayDoesNotResetStall(t *testing.T) {
 	st := newStore(t)
 	r := NewRunner(st, nil, "")
 	r.ModelName = "fixture"
@@ -147,7 +161,7 @@ func TestFactMidwayKeepsDirectionsFromAlerting(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 3 {
-			if _, err := st.AddFact(model.Fact{Title: "中途的一条事实"}); err != nil {
+			if _, err := st.AddFact(model.Fact{Kind: "note", Title: "卡点 note", Tags: []string{model.TagAttempt}}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -155,11 +169,14 @@ func TestFactMidwayKeepsDirectionsFromAlerting(t *testing.T) {
 		if d == nil || d.Error != "" {
 			t.Fatalf("round %d did not run: %+v", i, d)
 		}
-		if stallAlerted(d) {
-			t.Fatalf("round %d alerted although a fact ended the episode at round 3: %+v", i, d.Notes)
+		if i < stallEscalationRounds && stallAlerted(d) {
+			t.Fatalf("round %d alerted before the threshold: %+v", i, d.Notes)
+		}
+		if i == stallEscalationRounds && !stallAlerted(d) {
+			t.Fatalf("round %d did not alert: knowledge was counted as acceptance: %+v", i, d.Notes)
 		}
 	}
-	if got := r.Status().Stalled; got != stallEscalationRounds-3 {
-		t.Fatalf("count after the mid-window fact = %d, want %d", got, stallEscalationRounds-3)
+	if got := r.Status().Stalled; got != stallEscalationRounds {
+		t.Fatalf("count after the mid-window note = %d, want %d", got, stallEscalationRounds)
 	}
 }

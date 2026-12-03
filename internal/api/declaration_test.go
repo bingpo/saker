@@ -152,9 +152,10 @@ func TestStructuredDeclarationSeparatesDeclarationsInOneCall(t *testing.T) {
 	}
 }
 
-// A child session's tool call is this run's work: the journal's child start plus
-// the child tool call is enough to prove it.
-func TestStructuredDeclarationAcceptsChildSessionInvocation(t *testing.T) {
+// A child session's answer is material, not a fact: the parent refines it. The
+// journal has the child start and the child tool call, so the refusal must name
+// the contract instead of claiming the child was never registered.
+func TestStructuredDeclarationRejectsChildSessionInvocation(t *testing.T) {
 	f := newDeclarationFixture(t)
 	path := writeJournalFile(t, f.server.DataDir, f.run.ID,
 		executor.Event{Kind: executor.KindSession, SessionID: "sess-root", V: executor.JournalSchemaVersion},
@@ -167,12 +168,20 @@ func TestStructuredDeclarationAcceptsChildSessionInvocation(t *testing.T) {
 	if _, err := f.server.Store.UpdateRun(f.run.ID, func(r *model.Run) { r.LogPath = path }); err != nil {
 		t.Fatal(err)
 	}
-	out := f.declare(t, map[string]any{
+	rec := f.post(t, map[string]any{
 		"session_id": "child-1", "turn_id": "child-turn", "call_id": "child-call",
+		"declaration_id": "decl-child", "kind": "vuln", "title": "子会话观察",
+		"summary": "子会话只返回材料", "confidence": "observed", "proof": "dynamic",
 	})
-	fact, _ := f.server.Store.FactByID(out["fact_id"].(string))
-	if fact.Invocation == nil || fact.Invocation.SessionID != "child-1" {
-		t.Fatalf("child invocation = %+v", fact.Invocation)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("child declaration = %d %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["code"] != "child_session_declaration" || !strings.Contains(out["error"].(string), "子会话只返回材料") {
+		t.Fatalf("child refusal = %v", out)
 	}
 }
 

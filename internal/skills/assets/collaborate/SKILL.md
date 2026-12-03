@@ -9,6 +9,8 @@ description: 执行者平台手册：身份、登录材料与浏览器现场、�
 
 事实可声明 `entity_ref` 记录明确的实体身份；经验声明可带 `from_fact_ids` 和 `pattern`，关联已有来源及明确的有向关系；系统记录本轮来源 run 和事实版本。未声明的身份和来源不自动猜补。匹配结果只描述已记录的条件，`unknown` 不表示成立。
 
+发消息或续话引用事实时用事实 ID（say/steer 用 `ref_fact_ids`，兼容 `ref_fact`）；对方提示词会渲染所引事实的 `entity_ref` 与相对其目标的归属，其他目标的记录只作类比，不构成本目标证据。没有引用事实的判断会标「未附本目标证据」。跨目标的经验只作打法参考，不当成当前目标的事实前提。
+
 声明字段（`kind` / `declaration_id` / `observed_at` / `execution_context_ref` / `entity_ref` / `source_ref` / `tags` / `evidence` / `confidence` / `proof`）的声明 schema 只有一处：本轮任务书的「事实写入」。本节只说明这些身份字段在协作接口里的用途，不重复定义另一套 schema。`from_fact_ids` 只属于 `playbook` 行和意图（intent），事实行不写：事实级引用不入账，写了会被忽略并记一条告警。
 
 一条事实只写一种断言。观察句与判断句混写，会让自动重算把判断当成观察盖章：
@@ -92,7 +94,7 @@ SELF=${SAKER_SELF:-$(sed -n 's/.*"intent_id": *"\([^"]*\)".*/\1/p' "$ID")}
 
 ### 外部动作与显式等待
 
-需要跨 turn 追踪的外部动作可用 `POST $API/actions` 登记，正文为 `intent_id`、稳定的 `idempotency_key`、`name` 和可选 `reference`。返回 `action` 与 `created`；重复 key 返回原记录，不能把一次接口重投当成新的执行授权。接口只记录状态，不执行外部动作。
+需要跨 turn 追踪的外部动作可用 `POST $API/actions` 登记，正文为 `intent_id`、稳定的 `idempotency_key`、`name`、可选 `reference` 和可选 `entity_ref`。`entity_ref` 记录这个动作作用的实体身份，写法与事实的 `entity_ref`、意图的 `interest_entity_refs` 相同（如 `host:10.0.0.5`）；board 按它把动作挂到实体上，并据此提示完成后有没有状态事实。不记录就是未知：board 不会用 `name` 或 `reference` 推断实体。返回 `action` 与 `created`；重复 key 返回原记录（同一 key 换实体登记是冲突），不能把一次接口重投当成新的执行授权。接口只记录状态，不执行外部动作。
 
 `GET $API/actions` 查看记录。取得结果或核对后，`POST $API/actions/<id>/result`，提交当前 `version`、`state=completed|unknown`、`result` 与可选 `result_ref`。completed 表示已有结果，不表示成功；unknown 表示需要核对，不能据此假定外部动作未发生。版本冲突时重新读取，不覆盖更新结果。当前意图的新承接者可显式核对旧动作，旧 run 的迟到请求不能覆盖新代次。
 
@@ -214,6 +216,17 @@ curl -s -H "$AUTH" "$API/facts/f_x"      # 正文、证据 URI、复核
 - 续跑（同一会话的下一轮）不是默认动作：只在长链重活需要保留轨迹、且原会话还在时由
   指挥官/操作员发起；被续跑时提示词会带上上一轮的上下文峰值、压缩状态与你的笔记，
   任务书按当前状态重建后重发在前文；会话里的旧原文只是历史。
+
+## 死路记录（共享记忆）
+
+试过但没走通的路不能只留在 `.saker/worker-note.md`：那份笔记是这一轮私有的，别的意图看不到，后来的执行者会重付同一笔成本。把死路按普通 `note` 记进账本，不新增实体类型：
+
+- `entity_ref`：被试的实体身份，如 `host:10.0.0.5`。
+- `tags`：至少 `attempt`；结果带 `result:blocked` / `result:denied` / `result:not-found`（可再带自己的标签）。
+- `doc`：技术/载荷族、实际结果、证据 ID 或原件位置——写清下次为什么可以跳过或该换什么。
+- 标题只是索引；后续挂载该实体（或把实体记进 `interest_entity_refs`）的意图，任务书会在「本目标已试」自动列出这些记录，不需要指挥官手动挂 `context_fact_ids`。
+
+死路是线索，不是结论：现场、载荷或凭据变了可以重试，是否重试由下一轮按证据判断。
 
 ## 交接 / 新执行者接班（通常由指挥官发起）
 

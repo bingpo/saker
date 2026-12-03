@@ -77,6 +77,18 @@ type Memory struct {
 	StallDirections int    `json:"stall_directions,omitempty"`
 	StallParked     int    `json:"stall_parked,omitempty"`
 	StallStopped    int    `json:"stall_stopped,omitempty"`
+	// The three progress counters of the last counted decision round. Activity
+	// is the run event counter delta (motion), Knowledge is the new fact and
+	// evidence rows (shared memory, dead ends included), Acceptance is the new
+	// acceptance evidence (first current proofs, closed directions, goal
+	// receipts). Only Acceptance can end a dry episode. They are duplicated
+	// here, rather than recomputed by readers, so the board shows exactly the
+	// reading the stall used and a backfilled observed_at cannot move it.
+	StallActivityBase   int        `json:"stall_activity_base,omitempty"`
+	LastRoundActivity   int        `json:"last_round_activity,omitempty"`
+	LastRoundKnowledge  int        `json:"last_round_knowledge,omitempty"`
+	LastRoundAcceptance int        `json:"last_round_acceptance,omitempty"`
+	LastRoundAt         *time.Time `json:"last_round_at,omitempty"`
 	// CommanderDeadline is the time box the commander set for itself. It rides
 	// this row so it survives a restart with the rest of the commander's
 	// scheduling state; see commander_deadline.go.

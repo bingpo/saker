@@ -27,6 +27,7 @@ import (
 	"github.com/kksty/saker/internal/aop"
 	pb "github.com/kksty/saker/internal/aop/pb"
 	"github.com/kksty/saker/internal/executor"
+	"github.com/kksty/saker/internal/model"
 )
 
 // Executor is the AOP form of executor.Executor.
@@ -148,6 +149,13 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 			cursor = m.Cursor
 		}
 	}
+	// The durable child projection needs the cursor before the turn's first
+	// event. A continued/resumed turn watches a runtime continuation while the
+	// harness emits the turn's tool calls under the root alias; the live stream
+	// can drop those events, so a run that ends up with no observed child must
+	// replay from here instead of from the settle cursor.
+	observationStart := cursor
+	observationStartKnown := true
 	if err := conn.Watch(ctx, sess.GetId(), cursor); err != nil {
 		closeUnstartedSession("订阅事件失败")
 		return executor.Result{ExitCode: -1}, err
@@ -193,6 +201,10 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 		if watchErr := conn.Watch(ctx, rotated, ""); watchErr != nil {
 			return executor.Result{ExitCode: -1}, fmt.Errorf("历史恢复后订阅失败：%w", watchErr)
 		}
+		// The rotated session replays its whole timeline from the beginning;
+		// the projection must start there too to see the history and the turn's
+		// root-alias tool calls.
+		observationStart = ""
 		_ = writeMarker(req.WorkDir, marker{Node: req.Node, URL: e.BaseURL, Agent: sess.GetNodeId(), Session: rotated})
 	}
 	emit(executor.Event{Kind: "prompt", SessionID: sess.GetId(), Role: "user", At: time.Now(), Text: fullPrompt})
@@ -295,7 +307,7 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 		defer func() { updateMarkerCursor(req.WorkDir, conn.Cursor()) }()
 	}
 
-	res := executor.Result{Events: 1}
+	res := executor.Result{Events: 1, ObservationStartCursor: observationStart, ObservationStartKnown: observationStartKnown}
 	if !gotHost {
 		// Not fatal: the session workspace extension still names the case; this
 		// only says the host cannot help verify where its agent resolves paths.
@@ -1048,9 +1060,9 @@ func fillUsage(out *executor.Event, u *pb.TokenUsage) {
 	if u == nil {
 		return
 	}
-	out.Tokens = int(u.GetTotalTokens())
 	out.InputTokens = int(u.GetInputTokens())
 	out.OutputTokens = int(u.GetOutputTokens())
+	out.Tokens = model.ReportedTokenTotal(int(u.GetTotalTokens()), out.InputTokens, out.OutputTokens)
 	out.CachedInputTokens = int(u.GetDetail()["cache_read"])
 	out.CacheWriteTokens = int(u.GetDetail()["cache_write"])
 	out.UsageRequests = int(u.GetDetail()["requests"])

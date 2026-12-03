@@ -1953,7 +1953,7 @@ func (r *Runner) observeStall(d *Decision) {
 				changes = append(changes, fmt.Sprintf("%s %d 条", item.label, item.count))
 			}
 		}
-		note := fmt.Sprintf("看门狗：连续 %d 个计入的决策轮没有新增事实、有效核验或意图完成。", obs.Rounds)
+		note := fmt.Sprintf("看门狗：连续 %d 个计入的决策轮没有新增验收证据（首次有效的当前断言核验、意图完成或目标完成回执）。新事实与死路线索属于知识计数，不会重置这个计数。", obs.Rounds)
 		if len(changes) > 0 {
 			note += "期间" + strings.Join(changes, "、") + "。"
 		}

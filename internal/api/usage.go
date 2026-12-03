@@ -39,7 +39,7 @@ func summarizeUsage(runs []model.Run) usageSummary {
 			out.OutputTokens += r.Usage.OutputTokens
 			out.CachedInputTokens += r.Usage.CachedInputTokens
 			out.CacheWriteTokens += r.Usage.CacheWriteTokens
-			out.TotalTokens += r.Usage.TotalTokens
+			out.TotalTokens += model.ReportedTokenTotal(r.Usage.TotalTokens, r.Usage.InputTokens, r.Usage.OutputTokens)
 		} else {
 			out.UnknownRuns++
 			out.TotalTokens += r.Tokens

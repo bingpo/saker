@@ -584,3 +584,55 @@ func TestWithdrawnFactsLeaveTheWorkBoard(t *testing.T) {
 		t.Fatal("fixture")
 	}
 }
+
+// The board has to show motion, shared-memory growth and acceptance at the same
+// time. Before this, a single "progress" reading could not distinguish a run
+// that retried a dead end from one that produced acceptance evidence, which is
+// what let the b-02 dry hours look productive. The boundary: a ledger with no
+// counted decision round omits the reading (nil) instead of claiming zeros.
+func TestBoardShowsThreeProgressCounters(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := Build(st, 20); v.Progress != nil {
+		t.Fatalf("board without a counted round reported progress: %+v", v.Progress)
+	}
+	in, err := st.CreateIntent(model.Intent{Title: "在跑的方向"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, run, err := st.StartIntentRun(in.ID, "local", "", model.Run{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateRun(run.ID, func(r *model.Run) { r.Events = 4 }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddFact(model.Fact{
+		Kind: "note", Title: "FTP 匿名被拒", EntityRef: "host:10.0.0.5",
+		Tags: []string{model.TagAttempt, model.ResultDenied},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done, err := st.CreateIntent(model.Intent{Title: "已验收的方向"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateIntent(done.ID, func(i *model.Intent) { i.Status = model.StatusDone }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ObserveDecisionRound(6); err != nil {
+		t.Fatal(err)
+	}
+	v := Build(st, 20)
+	if v.Progress == nil {
+		t.Fatal("board did not publish the counted round's progress")
+	}
+	if v.Progress.Activity != 4 || v.Progress.Knowledge != 1 || v.Progress.Acceptance != 1 {
+		t.Fatalf("progress = %+v, want activity 4, knowledge 1, acceptance 1", *v.Progress)
+	}
+	if v.Progress.At == nil {
+		t.Fatal("progress reading has no ledger time")
+	}
+}

@@ -1,6 +1,7 @@
 package board
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -86,4 +87,41 @@ func TestTokenTotalsIncludeSubagentUsageOnce(t *testing.T) {
 	if done.TotalTokens != 20 || done.SubagentTokens == nil || *done.SubagentTokens != 12 || done.InputTokens != 15 || done.Requests != 2 {
 		t.Fatalf("settled usage = %+v", done)
 	}
+}
+
+func TestGraphTokenTotalsUseRecordedSplitAndDistinguishMissingUsage(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "trace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now()
+	// A run without a usage report used to give the graph a measured zero.
+	if _, err := s.AddRun(model.Run{Usage: model.Usage{Requests: 1, Missing: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(total int, known bool) {
+		t.Helper()
+		usage := Tokens(s, now.Add(time.Minute))
+		raw, err := json.Marshal(usage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var view struct{ Known *bool }
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatal(err)
+		}
+		if view.Known == nil || *view.Known != known || usage.TotalTokens != total || usage.HourTokens != total {
+			t.Errorf("usage = %s, want known=%t and total/hour=%d", raw, known, total)
+		}
+	}
+	check(0, false)
+	// Older stored runs can have measured input/output but no total. Cache
+	// reads are part of input and must not be charged again.
+	if _, err := s.AddRun(model.Run{
+		Usage: model.Usage{Known: true, InputTokens: 110, OutputTokens: 20, CachedInputTokens: 70, Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(130, true)
 }

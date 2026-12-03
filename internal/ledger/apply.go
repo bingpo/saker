@@ -90,6 +90,10 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 		if err != nil {
 			return ApplyResult{}, err
 		}
+		// The run's declaration clock listens to the ledger write, not to the
+		// observed_at it declared: a late batch can carry an old observation
+		// time but it still arrived now.
+		st.NoteRunFact(declaredBy, f.CreatedAt)
 		return ApplyResult{FactID: f.ID, Created: true, Changed: true}, nil
 	}
 
@@ -122,6 +126,9 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 	}); err != nil {
 		return ApplyResult{}, err
 	}
+	// A corrected declaration is new ledger material too; the clock restarts
+	// even though the stored row keeps its original created_at.
+	st.NoteRunFact(declaredBy, time.Now())
 	return ApplyResult{FactID: existing.ID, Changed: true}, nil
 }
 

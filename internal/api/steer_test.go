@@ -99,7 +99,11 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool, detail ...func() s
 
 func TestSteerWithoutTrajectoryIsRefused(t *testing.T) {
 	s, _, in := newSteerServer(t)
-	if _, err := s.SteerIntent(in.ID, "改用 GET 试试", "f_1"); err == nil {
+	ref, err := s.Store.AddFact(model.Fact{Kind: "host", Title: "被引用事实"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SteerIntent(in.ID, "改用 GET 试试", ref.ID); err == nil {
 		t.Fatal("steer succeeded without a trajectory: it would silently lose the note")
 	} else if !strings.Contains(err.Error(), "轨迹") {
 		t.Fatalf("error = %v", err)
@@ -123,7 +127,11 @@ func TestSteerContinuesTheExistingRun(t *testing.T) {
 	}
 
 	prevRun, _ := s.Store.GetIntent(in.ID)
-	runID, err := s.SteerIntent(in.ID, "改成先试 GET /admin", "f_42")
+	ref, err := s.Store.AddFact(model.Fact{Kind: "host", Title: "被引用事实", EntityRef: "host:10.0.0.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := s.SteerIntent(in.ID, "改成先试 GET /admin", ref.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +144,11 @@ func TestSteerContinuesTheExistingRun(t *testing.T) {
 	if !second.Resume {
 		t.Fatal("the continued turn was dispatched without Resume")
 	}
-	if !strings.Contains(second.Prompt, "改成先试 GET /admin") || !strings.Contains(second.Prompt, "f_42") {
+	if !strings.Contains(second.Prompt, "改成先试 GET /admin") || !strings.Contains(second.Prompt, ref.ID) {
 		t.Fatalf("continuation prompt lost the note:\n%s", second.Prompt)
+	}
+	if !strings.Contains(second.Prompt, "实体：host:10.0.0.5") {
+		t.Fatalf("continuation prompt did not render the cited fact's entity:\n%s", second.Prompt)
 	}
 	if strings.Contains(second.Prompt, "授权范围") {
 		t.Fatal("the continuation re-sent the whole brief: that is the cost D42 avoids")

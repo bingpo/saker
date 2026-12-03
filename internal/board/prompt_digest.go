@@ -80,5 +80,11 @@ func promptDigest(v View) *PromptDigest {
 	add("done_intents", len(v.Done), v.Intents.Done)
 	add("frontier", len(v.Frontier), frontierTotal)
 	add("goals.open", len(v.Goals.Open), openGoals)
+	// The coordination lists are bounded the same way and must say so, or a
+	// reader takes "the 12 entity rows" for the ledger's whole occupancy.
+	if v.Coordination != nil {
+		add("coordination.entities", len(v.Coordination.Entities), v.Coordination.EntityTotal)
+		add("coordination.unreconciled_actions", len(v.Coordination.Unreconciled), v.Coordination.UnreconciledTotal)
+	}
 	return d
 }

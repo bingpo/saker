@@ -375,7 +375,7 @@ func TestUnknownActionStaysUnknownAndReadsCreateNoReplay(t *testing.T) {
 	ledger := newFakeLedger()
 	ledger.addAction(model.ExternalAction{
 		ID: "ax_1", IntentID: "in_one", RunID: "r_one", Generation: 1,
-		Key: "deploy-key", Name: "deploy", State: model.ActionUnknown, Version: 4,
+		Key: "deploy-key", Name: "deploy", EntityRef: "host:10.0.0.5", State: model.ActionUnknown, Version: 4,
 		UpdatedAt: time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC),
 	})
 	service := &Service{Ledger: ledger}
@@ -393,8 +393,10 @@ func TestUnknownActionStaysUnknownAndReadsCreateNoReplay(t *testing.T) {
 		t.Fatalf("reads mutated the action ledger: %+v", ledger.actions)
 	}
 	// The operation name is a label; the result text and idempotency key are not
-	// projected, so an unknown result cannot be mistaken for a recorded fact.
-	if row := findResource(t, mustList(t, service, ""), "action:ax_1"); row.Detail["name"] != "deploy" {
+	// projected, so an unknown result cannot be mistaken for a recorded fact. The
+	// recorded entity travels with the row: it is the same identity the board
+	// joins facts on (an unrecorded entity stays absent, never invented).
+	if row := findResource(t, mustList(t, service, ""), "action:ax_1"); row.Detail["name"] != "deploy" || row.Detail["entity_ref"] != "host:10.0.0.5" {
 		t.Fatalf("detail = %+v", row.Detail)
 	}
 }

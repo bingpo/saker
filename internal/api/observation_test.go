@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	pb "github.com/kksty/saker/internal/aop/pb"
+	"github.com/kksty/saker/internal/aop/types"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
@@ -741,5 +743,163 @@ func TestObservationPublishesLiveChildUsage(t *testing.T) {
 	if before.Children["child"].Ended || before.ChildUsage.Tokens != 17 ||
 		!after.Children["child"].Ended || after.ChildUsage.Tokens != 12 {
 		t.Fatalf("live observation: before=%+v after=%+v", before, after)
+	}
+}
+
+// resetObservation clears the fixture's durable projection so startObservation
+// seeds it from the result under test; production runs have no projection at
+// dispatch settlement.
+func (f *observationFixture) resetObservation(t *testing.T) {
+	t.Helper()
+	run, err := f.server.Store.UpdateRun(f.run.ID, func(r *model.Run) {
+		r.Observation = nil
+		r.ChildUsage = nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run = run
+}
+
+func parentToolCallEvent(t *testing.T, id, session, turn, call string) *pb.Event {
+	t.Helper()
+	return &pb.Event{
+		Id: id, SessionId: session, TurnId: turn,
+		Payload: &pb.Event_ToolCall{ToolCall: &pb.ToolCall{Id: call, Name: "subagent"}},
+	}
+}
+
+func childStartEvent(t *testing.T, id, session, parent, call, runMode, contextMode string) *pb.Event {
+	t.Helper()
+	ev := &pb.Event{
+		Id: id, SessionId: session,
+		Payload: &pb.Event_SessionStarted{SessionStarted: &pb.SessionStarted{
+			Model: "group/smart-split", ParentSessionId: parent, ParentToolCallId: call,
+		}},
+	}
+	if runMode != "" || contextMode != "" {
+		ext, err := anypb.New(&types.DelegationDetail{ContextMode: contextMode, RunMode: runMode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.Extensions = []*anypb.Any{ext}
+	}
+	return ev
+}
+
+// A continuation's live Watch can omit the turn's parent tool calls (the harness
+// emits them under the root alias while the run watches the runtime session). A
+// run whose live stream saw no child replays from the turn's first event, records
+// the parent call and accepts the child start that names it; the child's usage
+// belongs to the parent run.
+func TestObservationReplaysChildStartFromTurnCursor(t *testing.T) {
+	obs := &model.RunObservation{Cursor: "settle", Children: map[string]model.ObservedChild{}, ToolCalls: []string{}}
+	f := newObservationFixture(t, obs, 0, model.Usage{})
+	f.resetObservation(t)
+	f.hub.pages = []observationPage{{
+		after: "c0",
+		events: []observationDelivery{
+			{cursor: "c1", event: observationJSON(t, parentToolCallEvent(t, "ev-parent", "sess-root", "turn-1", "call-parent"))},
+			{cursor: "c2", event: observationJSON(t, childStartEvent(t, "ev-start", "child-1", "sess-parent", "call-parent", "foreground", "fresh"))},
+			{cursor: "c3", event: observationJSON(t, childUsageEvent(t, "ev-usage", "child-1", "child-turn", 12))},
+			{cursor: "c4", event: observationJSON(t, childSessionEnd(t, "ev-end", "child-1"))},
+		},
+	}}
+	f.server.startObservation(f.run.ID, executor.Result{
+		ObservationStartCursor: "c0", ObservationStartKnown: true, ObservationCursor: "c9",
+	})
+	run := f.waitObservation(t)
+	if run.Tokens != 12 || run.Observation == nil || len(run.Observation.Children) != 1 {
+		t.Fatalf("replayed projection tokens=%d observation=%+v", run.Tokens, run.Observation)
+	}
+	child := run.Observation.Children["child-1"]
+	if child.ParentToolCallID != "call-parent" || child.RunMode != "foreground" ||
+		child.ContextMode != "fresh" || child.Usage.Tokens != 12 {
+		t.Fatalf("child = %+v", child)
+	}
+	if run.Observation.Cursor != "c4" || !run.Observation.Complete {
+		t.Fatalf("projection = %+v", run.Observation)
+	}
+	if run.SessionActivity != executor.SessionActivityEnded || run.NativeSubagentCalls < 1 {
+		t.Fatalf("run activity=%q native calls=%d", run.SessionActivity, run.NativeSubagentCalls)
+	}
+	var start *executor.Event
+	for _, ev := range f.journal(t) {
+		if ev.Kind == executor.KindSession && ev.SessionID == "child-1" {
+			start = &ev
+		}
+	}
+	if start == nil || start.ParentSessionID != "sess-parent" || start.ParentToolCallID != "call-parent" {
+		t.Fatalf("child start not journaled with its parent link: %+v", f.journal(t))
+	}
+}
+
+// The fork mode is carried by the same delegation extension the live executor
+// reads; the durable replay must not lose it.
+func TestObservationReplaysForkChildStart(t *testing.T) {
+	obs := &model.RunObservation{Cursor: "settle", Children: map[string]model.ObservedChild{}, ToolCalls: []string{}}
+	f := newObservationFixture(t, obs, 0, model.Usage{})
+	f.resetObservation(t)
+	f.hub.pages = []observationPage{{
+		after: "c0",
+		events: []observationDelivery{
+			{cursor: "c1", event: observationJSON(t, parentToolCallEvent(t, "ev-parent", "sess-root", "turn-1", "call-parent"))},
+			{cursor: "c2", event: observationJSON(t, childStartEvent(t, "ev-start", "child-1", "sess-parent", "call-parent", "background", "fork"))},
+			{cursor: "c3", event: observationJSON(t, childUsageEvent(t, "ev-usage", "child-1", "child-turn", 7))},
+			{cursor: "c4", event: observationJSON(t, childSessionEnd(t, "ev-end", "child-1"))},
+		},
+	}}
+	f.server.startObservation(f.run.ID, executor.Result{
+		ObservationStartCursor: "c0", ObservationStartKnown: true, ObservationCursor: "c9",
+	})
+	run := f.waitObservation(t)
+	child, ok := run.Observation.Children["child-1"]
+	if !ok || child.ContextMode != "fork" || child.RunMode != "background" || child.Usage.Tokens != 7 {
+		t.Fatalf("fork child = %+v", run.Observation)
+	}
+}
+
+// An async child outlives the parent turn. Settling the parent must not close or
+// cancel it: the projection records it as active and keeps waiting for its
+// terminal, which is the opposite of folding it into the settled total by force.
+func TestObservationKeepsAsyncChildOpenAfterParentSettlement(t *testing.T) {
+	obs := &model.RunObservation{Cursor: "settle", Children: map[string]model.ObservedChild{}, ToolCalls: []string{}}
+	f := newObservationFixture(t, obs, 0, model.Usage{})
+	f.resetObservation(t)
+	f.hub.pages = []observationPage{{
+		after: "c0",
+		events: []observationDelivery{
+			{cursor: "c1", event: observationJSON(t, parentToolCallEvent(t, "ev-parent", "sess-root", "turn-1", "call-parent"))},
+			{cursor: "c2", event: observationJSON(t, childStartEvent(t, "ev-start", "child-1", "sess-parent", "call-parent", "background", "fresh"))},
+		},
+	}}
+	f.server.startObservation(f.run.ID, executor.Result{
+		ObservationStartCursor: "c0", ObservationStartKnown: true, ObservationCursor: "c9",
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		run, _ := f.server.Store.GetRun(f.run.ID)
+		if run.Observation != nil && len(run.Observation.Children) == 1 {
+			if run.SessionActivity != executor.SessionActivityActive || run.Observation.Complete {
+				t.Fatalf("async child at parent settlement = %+v activity=%q", run.Observation, run.SessionActivity)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("async child was not projected")
+}
+
+// A run whose live stream saw no child must resume the projection at the turn's
+// first event; a run that already saw its children resumes at settlement.
+func TestObservationFromResultUsesTurnStartForMissedChildren(t *testing.T) {
+	run := model.Run{Tokens: 100}
+	res := executor.Result{ObservationStartCursor: "c0", ObservationStartKnown: true, ObservationCursor: "c9"}
+	if obs := observationFromResult(run, res); obs.Cursor != "c0" {
+		t.Fatalf("cursor = %q, want the turn start", obs.Cursor)
+	}
+	res.Children = []executor.ChildSession{{SessionID: "child-1"}}
+	if obs := observationFromResult(run, res); obs.Cursor != "c9" {
+		t.Fatalf("cursor = %q, want the settle cursor when the live stream saw the child", obs.Cursor)
 	}
 }

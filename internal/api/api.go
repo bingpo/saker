@@ -839,7 +839,9 @@ type createIntentReq struct {
 // maxEvalRoundsRunes bounds the evaluator pacing spec. It is prose (or a
 // number) the harness hands its evaluator as a "keep going" judgement, not a
 // program; 500 runes is far beyond any useful pacing sentence and stops a
-// runaway field from riding every evaluation round.
+// runaway field from riding every evaluation round. When the prose names a round
+// count that number is also the control plane's hard ceiling on the run's eval
+// loop (internal/evalstop.ParseRoundLimit), cumulative across rounds.
 const maxEvalRoundsRunes = 500
 
 // checkEvalRounds trims the pacing spec and reports whether it fits the cap.
@@ -1219,6 +1221,10 @@ func (s *Server) planRun(in model.Intent, continuedFrom string) (model.Run, stri
 		return model.Run{}, "", err
 	}
 	run := model.Run{IntentID: in.ID, ContinuedFrom: continuedFrom, Node: nodeID, ContextWindow: s.ModelContext()}
+	// A continued run works on the predecessor's harness session: inherit the
+	// lossy-memory and acceptance counters so "this session compacted twice"
+	// survives the run boundary. A fresh session starts at zero.
+	s.seedSessionHealth(&run, continuedFrom)
 	if s.ModelSettings != nil {
 		run.Provider, run.Model, run.ContextWindow = s.ModelSettings()
 	}
@@ -1256,6 +1262,7 @@ var (
 	ErrSayUnavailable = errors.New("插话通道未配置：宿主没有可用的 IOA")
 	ErrSayNotRunning  = errors.New("插话只能发给正在跑的 run")
 	ErrSayInvalid     = errors.New("插话请求不合法")
+	ErrRefFactInvalid = errors.New("引用的事实不合法")
 	ErrSayNotFound    = errors.New("意图不存在")
 )
 
@@ -1264,13 +1271,18 @@ var (
 func (s *Server) steerIntent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Note    string `json:"note"`
-		RefFact string `json:"ref_fact"`
+		Note       string   `json:"note"`
+		RefFact    string   `json:"ref_fact"`
+		RefFactIDs []string `json:"ref_fact_ids"`
 	}
 	if !decodeOptionalJSON(w, r.Body, &req) {
 		return
 	}
-	runID, err := s.SteerIntent(id, req.Note, req.RefFact)
+	runID, err := s.SteerIntentWithRefs(id, req.Note, mergeFactRefs(req.RefFact, req.RefFactIDs))
+	if errors.Is(err, ErrRefFactInvalid) {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if errors.Is(err, ErrNoSession) {
 		writeErr(w, 409, err.Error()+"；这一轮被中止时什么都没留下，重派即可")
 		return
@@ -1289,19 +1301,20 @@ func (s *Server) steerIntent(w http.ResponseWriter, r *http.Request) {
 func (s *Server) sayIntent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Text           string `json:"text"`
-		RefFact        string `json:"ref_fact"`
-		Interrupt      bool   `json:"interrupt"`
-		IdempotencyKey string `json:"idempotency_key"`
+		Text           string   `json:"text"`
+		RefFact        string   `json:"ref_fact"`
+		RefFactIDs     []string `json:"ref_fact_ids"`
+		Interrupt      bool     `json:"interrupt"`
+		IdempotencyKey string   `json:"idempotency_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "请求体不是 JSON")
 		return
 	}
-	msgID, err := s.sayFrom(r.Context(), id, req.Text, req.RefFact, req.Interrupt, actorOf(r), req.IdempotencyKey)
+	msgID, err := s.sayFrom(r.Context(), id, req.Text, mergeFactRefs(req.RefFact, req.RefFactIDs), req.Interrupt, actorOf(r), req.IdempotencyKey)
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrSayInvalid):
+		case errors.Is(err, ErrSayInvalid), errors.Is(err, ErrRefFactInvalid):
 			writeErr(w, 400, err.Error())
 		case errors.Is(err, ErrSayNotFound):
 			writeErr(w, 404, err.Error())
@@ -1327,14 +1340,24 @@ func (s *Server) sayIntent(w http.ResponseWriter, r *http.Request) {
 // live-only mode of the message service, not a second channel: the sentence is
 // written into IOA addressed at the intent's live session (D86). A successful
 // return means IOA stored the record; no ledger row is written.
+//
+// refFact is the single-reference form kept for callers written before the list
+// form; SayIntentWithRefs is the same call with several citations.
 func (s *Server) SayIntent(ctx context.Context, id, text, refFact string, interrupt bool) (string, error) {
-	return s.sayFrom(ctx, id, text, refFact, interrupt, collab.OperatorID, "")
+	return s.SayIntentWithRefs(ctx, id, text, mergeFactRefs(refFact, nil), interrupt)
+}
+
+// SayIntentWithRefs is SayIntent with the cited facts named as a list. Every id
+// must resolve to a ledger row before the message is sent: a citation the ledger
+// cannot answer would arrive looking like evidence.
+func (s *Server) SayIntentWithRefs(ctx context.Context, id, text string, refFacts []string, interrupt bool) (string, error) {
+	return s.sayFrom(ctx, id, text, refFacts, interrupt, collab.OperatorID, "")
 }
 
 // sayFrom is SayIntent with the sender and idempotency key explicit: a say from
 // the commander has the same record shape as one from the operator, and a retry
 // with a key reuses the same event id.
-func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrupt bool, from, idemKey string) (string, error) {
+func (s *Server) sayFrom(ctx context.Context, id, text string, refFacts []string, interrupt bool, from, idemKey string) (string, error) {
 	in, ok := s.Store.GetIntent(id)
 	if !ok {
 		return "", fmt.Errorf("%w：%s", ErrSayNotFound, id)
@@ -1349,6 +1372,10 @@ func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrup
 	if len([]rune(text)) > 500 {
 		return "", fmt.Errorf("%w：插话超过 500 字", ErrSayInvalid)
 	}
+	refs := mergeFactRefs("", refFacts)
+	if err := s.validateFactRefs(refs); err != nil {
+		return "", err
+	}
 	if s.PostMessage == nil {
 		return "", ErrSayUnavailable
 	}
@@ -1358,19 +1385,15 @@ func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrup
 	if r, ok := s.Store.GetRun(in.RunID); !ok || r.Status != model.RunRunning {
 		return "", ErrNoSaySession
 	}
-	refFact = strings.TrimSpace(refFact)
-	var refs []string
-	if refFact != "" {
-		if _, ok := s.Store.FactByID(refFact); !ok {
-			return "", fmt.Errorf("%w：引用的事实不存在 %s", ErrSayInvalid, refFact)
-		}
-		refs = []string{refFact}
-	}
 	if _, ok := s.readSession(filepath.Join(s.CaseRoot, in.ID)); !ok {
 		return "", ErrNoSaySession
 	}
+	// The live path only transports text, so the cited facts (or the fact that
+	// none was cited) travel in the body itself. The snapshot is taken after the
+	// reference check so the rendered claim is the row the check saw.
+	body := annotateMessage(text, s.Store.Snapshot(), in, refs)
 	msg, err := s.sendOutgoing(ctx, outgoingMessage{
-		To: collab.ParticipantID(id), From: from, Kind: "say", Text: text,
+		To: collab.ParticipantID(id), From: from, Kind: "say", Text: body,
 		EventID:  messageEventID("say\x00" + in.ID + "\x00" + from + "\x00" + idemKey),
 		FactRefs: refs, Interrupt: interrupt,
 	})
@@ -1390,7 +1413,16 @@ func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrup
 // The note is the *whole* prompt of the new turn. Everything else — the brief,
 // the file it read, the dead end it already walked — comes back from the
 // trajectory, which is the point: a steered turn costs a note, not a re-brief.
+//
+// refFact is the single-reference form; SteerIntentWithRefs supports a list.
 func (s *Server) SteerIntent(id, note, refFact string) (string, error) {
+	return s.SteerIntentWithRefs(id, note, mergeFactRefs(refFact, nil))
+}
+
+// SteerIntentWithRefs is SteerIntent with a list of cited fact ids. The ids are
+// checked before the running turn is cancelled: an unknown citation is a
+// request error, and discovering it after the kill would waste the turn.
+func (s *Server) SteerIntentWithRefs(id, note string, refFacts []string) (string, error) {
 	in, ok := s.Store.GetIntent(id)
 	if !ok {
 		return "", fmt.Errorf("intent %s 不存在", id)
@@ -1401,6 +1433,10 @@ func (s *Server) SteerIntent(id, note, refFact string) (string, error) {
 	}
 	if in.Status != model.StatusRunning {
 		return "", fmt.Errorf("意图 %s 没在运行（%s），续话无处可去", id, in.Status)
+	}
+	refs := mergeFactRefs("", refFacts)
+	if err := s.validateFactRefs(refs); err != nil {
+		return "", err
 	}
 	// Count continuations for observation; it does not impose a fee limit.
 	if _, err := s.Store.UpdateIntent(id, func(i *model.Intent) { i.SteerCount++ }); err != nil {
@@ -1426,7 +1462,7 @@ func (s *Server) SteerIntent(id, note, refFact string) (string, error) {
 	if !executor.CanResume(s.Exec, in.Node, filepath.Join(s.CaseRoot, in.ID)) {
 		return "", ErrNoSession
 	}
-	return s.startRun(id, steerPrompt(in, note, refFact), prevRun)
+	return s.startRun(id, steerPrompt(in, note, refs, s.Store.Snapshot()), prevRun)
 }
 
 // waitStatus blocks until the intent reaches want, or the deadline passes. A
@@ -1448,19 +1484,54 @@ func (s *Server) waitStatus(id, want string, d time.Duration) error {
 	}
 }
 
+// mergeFactRefs folds the single-reference and list forms into one ordered,
+// de-duplicated list. The single field stays accepted so an older caller keeps
+// working; a blank id is never a citation.
+func mergeFactRefs(single string, list []string) []string {
+	out := make([]string, 0, 1+len(list))
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	add(single)
+	for _, id := range list {
+		add(id)
+	}
+	return out
+}
+
+// validateFactRefs rejects a citation the ledger cannot resolve. It runs before
+// a message is sent or a running turn is cancelled, so an unknown id is a
+// request error instead of a claim arriving without its record.
+func (s *Server) validateFactRefs(refs []string) error {
+	for _, id := range refs {
+		if _, ok := s.Store.FactByID(id); !ok {
+			return fmt.Errorf("%w：引用的事实不存在 %s", ErrRefFactInvalid, id)
+		}
+	}
+	return nil
+}
+
 // steerPrompt is deliberately short: the harness already holds the brief, the
 // tool results and its own reasoning. Only what changed is sent, plus the one
 // thing a resumed run can get wrong — declaring the same facts twice.
-func steerPrompt(in model.Intent, note, refFact string) string {
+//
+// The cited facts are rendered with their entity and target-relative scope, and
+// a note that cites nothing says so: a steered turn is exactly where a bare
+// instruction can otherwise be mistaken for this target's evidence.
+func steerPrompt(in model.Intent, note string, refs []string, db store.DB) string {
 	var b strings.Builder
 	b.WriteString("## 续话：上一轮已被中止\n\n")
 	b.WriteString("意图：" + in.Title + "\n\n")
 	b.WriteString("你之前在这个意图上的工作仍然有效，上下文与工具结果都已恢复。现在按下面的指示继续，")
 	b.WriteString("不要重做已经完成的部分。\n\n")
 	b.WriteString(note)
-	if refFact != "" {
-		b.WriteString("\n\n依据事实：" + refFact)
-	}
+	b.WriteString(annotateMessage("", db, in, refs))
 	b.WriteString("\n\n运行中需要把结论写入账本时按任务书「事实写入」节的写法；上一轮已经记过的事实不要重复声明。")
 	return b.String()
 }
@@ -2428,6 +2499,11 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 	s.appendEventLogged(runID, "input", map[string]any{"kind": "input", "at": time.Now(), "text": prompt, "prompt_section": "task_brief"})
 	observeChild, clearLiveChildren := s.liveChildObserver(runID)
 	defer clearLiveChildren()
+	// The evaluator continuation loop runs inside the harness; the stop line
+	// watches its status events live and cancels the run when it has no new
+	// acceptance evidence, when the cumulative eval budget is spent, or when the
+	// evaluator itself fails. Nil for a run with no eval criterion.
+	stopLine := s.newEvalStopLine(in, runID, workDir)
 	res, runErr := s.Exec.Run(ctx, executor.Request{
 		IntentID:   in.ID,
 		Prompt:     prompt,
@@ -2461,6 +2537,10 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 			log.Printf("run %s: 写事件失败：%v", runID, err)
 		}
 		s.noteSessionActivity(runID, ev)
+		// Compaction and eval verdicts are the worker's own session-health
+		// signals; record them before the child branch so a parent event is
+		// never mistaken for a child's (the helper filters children itself).
+		s.noteRunSessionHealth(runID, ev)
 		// A subagent event is journaled under the run (appendRunEvent), but its
 		// session, context pressure and terminal are the child's, not the
 		// parent's. Only the pulse moves the run row; feeding it to the root
@@ -2470,6 +2550,10 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 			s.Store.TouchRunEvent(runID, time.Now())
 			return
 		}
+		// Parent-session events feed the evaluator stop line. It may cancel this
+		// run from inside the callback; the remaining bookkeeping below is safe
+		// after the context is cancelled (the journal is still open).
+		stopLine.observe(ev)
 		// If the harness still exposes its native delegation tool, the ledger
 		// cannot see the child session; record that once for the operator
 		// (task-24). Only the structured tool name is examined.
@@ -2501,6 +2585,11 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 	// The case marker is the live cache; the run row is the durable locator.
 	// Persist it after the executor's cursor write and before settlement.
 	s.persistSessionPointer(runID, workDir)
+	if stop := stopLine.record(); stop != nil {
+		// The stop line's decision rides the result into settlement, the one
+		// writer of the run's outcome, exactly like the evaluator verdict.
+		res.EvalStop = stop
+	}
 	resultForObservation := res
 	observed = &resultForObservation
 
@@ -2824,6 +2913,7 @@ func (s *Server) Watch(ctx context.Context) {
 				s.reapOrphans()
 				s.reapIdle()
 				s.reapDanglingIntents()
+				s.nudgeUnledgeredObservations(time.Now())
 				s.pump()
 				s.routeAndDeliver()
 			})

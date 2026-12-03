@@ -87,7 +87,7 @@ func (t *usageTally) addRun(run model.Run) {
 		t.totalKnown, t.inputKnown, t.outputKnown = true, true, true
 		t.input += run.Usage.InputTokens
 		t.output += run.Usage.OutputTokens
-		t.total += run.Usage.TotalTokens
+		t.total += model.ReportedTokenTotal(run.Usage.TotalTokens, run.Usage.InputTokens, run.Usage.OutputTokens)
 		return
 	}
 	t.unknownRuns++

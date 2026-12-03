@@ -60,41 +60,65 @@ flowchart LR
 | 修改并重建 Web 控制台 | Node.js 24 或更高版本、pnpm |
 | 浏览控制台 | 现代浏览器 |
 
-仓库已包含 Go 构建所需的前端产物。只构建控制面时可直接执行下方对应平台的 Go 命令。完整实例还依赖单独分发的 harness Hub 和 scan。部署边界见[安全策略](SECURITY.md)。
+仓库已包含 Go 构建所需的前端产物。只构建控制面时可直接执行下方对应平台的 Go 命令。完整实例还依赖单独构建的 harness Hub 和 scan。部署边界见[安全策略](SECURITY.md)。
 
-## Windows 用法
+## 构建并启动
 
-在仓库根目录打开 PowerShell，构建控制面并检查命令行参数。
+控制面、harness Hub 和 scan 节点是三个可执行文件。**本仓库不附带 harness 二进制**（fix 分支也没有）：需要从独立的 `saker/fixes` fork 构建；只有发行版安装包才带现成的 `cyber-harness` / `cyber-scan`。从仓库根目录执行：
 
-```powershell
-go build -o .\bin\saker.exe ./cmd/saker
-.\bin\saker.exe --version
-.\bin\saker.exe --help
-```
-
-如果本机已经部署并启动实例，可在浏览器打开 `http://127.0.0.1:8080`，使用实例目录中的 `console.token` 登录。可在 PowerShell 检查健康端点的 HTTP 状态。
-
-```powershell
-(Invoke-WebRequest -Uri 'http://127.0.0.1:8080/healthz').StatusCode
-```
-
-## Linux 用法
-
-在仓库根目录打开终端。WSL 中也使用这组命令，并构建 Linux 可执行文件。
+### Linux / WSL
 
 ```bash
+# 1) 控制面
 go build -o bin/saker ./cmd/saker
+
+# 2) harness：clone 一次（已有 .build/harness-src 就跳过），再用脚本构建
+git clone --branch saker/fixes https://github.com/kksty/cyber-harness.git .build/harness-src
+HARNESS_DIR=.build/harness-src ./scripts/build-harness.sh
+
+# 3) 启动
+./bin/saker --harness ./bin/cyber-harness --scan ./bin/cyber-scan --data ./data
+```
+
+### Windows PowerShell
+
+```powershell
+# 1) 控制面
+go build -o .\bin\saker.exe .\cmd\saker
+
+# 2) harness：clone 一次（已有 .build\harness-src 就跳过），再用脚本构建
+git clone --branch saker/fixes https://github.com/kksty/cyber-harness.git .build/harness-src
+.\scripts\build-harness.ps1 -HarnessDir .build\harness-src
+
+# 3) 启动
+.\bin\saker.exe --harness .\bin\cyber-harness.exe --scan .\bin\cyber-scan.exe --data .\data
+```
+
+两个脚本都把产物写到 `bin/cyber-harness(.exe)` 和 `bin/cyber-scan(.exe)`；已有源码时只跑第二步。`make harness` / `make run` 是 Linux 下的等价入口。
+
+- `--harness`：cyber-harness Hub 可执行文件；省略时在 Saker 同目录及 PATH 查找 `cyber-harness`。
+- `--scan`：cyber-scan 节点可执行文件；省略时在 Hub 同目录及 PATH 查找 `cyber-scan`。
+- `--data`：实例目录，默认 `./data`；控制台令牌在 `<data>/console.token`。
+- `--addr`：控制面监听地址，默认 `127.0.0.1:8080`；本机 Hub 默认 `127.0.0.1:18766`。
+- 本机宿主未就绪时默认降级启动（控制台与 API 可用，不派发）；需要直接退出时加 `--require-host-ready`。
+
+### 验证
+
+```bash
 ./bin/saker --version
 ./bin/saker --help
-```
-
-对于已启动的本机实例，使用实例目录中的 `console.token` 登录 `http://127.0.0.1:8080`，并检查健康端点。
-
-```bash
 curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 ```
 
-两种平台的实例目录默认均为 `./data`，位置相对于实例的启动工作目录，也可通过 `--data` 指定。若实例更改了监听地址、端口或令牌文件，使用该实例的配置值。
+Windows PowerShell：
+
+```powershell
+.\bin\saker.exe --version
+.\bin\saker.exe --help
+(Invoke-WebRequest -Uri 'http://127.0.0.1:8080/healthz').StatusCode
+```
+
+控制台在 `http://127.0.0.1:8080`，用 `<data>/console.token` 登录。若实例更改了监听地址、端口或令牌文件，使用该实例的配置值。
 
 ## 跑一次渗透测试
 

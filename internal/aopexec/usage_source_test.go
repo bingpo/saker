@@ -66,3 +66,22 @@ func TestTurnTerminalWithoutUsageKeepsObservedSource(t *testing.T) {
 		t.Fatalf("terminal without usage changed the observed subtotal: %+v", res)
 	}
 }
+
+func TestAOPUsageRetainsMeasuredSplitWhenTotalIsOmitted(t *testing.T) {
+	var res executor.Result
+	// Both the call and the final snapshot may omit total_tokens. A zero
+	// final total otherwise overwrites the call subtotal at settlement.
+	absorb(&res, event(&pb.Event{Payload: &pb.Event_Usage{Usage: &pb.TokenUsage{
+		InputTokens: 100, OutputTokens: 20,
+		Detail: map[string]uint64{"requests": 1, "cache_read": 70},
+	}}}))
+	if res.Tokens != 120 || !res.UsageKnown {
+		t.Errorf("observed call = %+v", res)
+	}
+	absorb(&res, event(&pb.Event{Payload: &pb.Event_TurnEnded{TurnEnded: &pb.TurnEnded{
+		Usage: &pb.TokenUsage{InputTokens: 110, OutputTokens: 20, Detail: map[string]uint64{"requests": 1, "cache_read": 70}},
+	}}}))
+	if res.Tokens != 130 || !res.UsageKnown || res.CachedInputTokens != 70 || res.UsageSource != executor.UsageFromTurnFinal {
+		t.Errorf("settled usage = %+v", res)
+	}
+}

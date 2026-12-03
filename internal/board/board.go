@@ -7,6 +7,7 @@
 package board
 
 import (
+	"fmt"
 	"net"
 	"sort"
 	"strings"
@@ -42,9 +43,14 @@ type View struct {
 	// human action. They are not
 	// in Open (nothing should dispatch them) but the commander still needs to
 	// see what the project is blocked on.
-	Waiting     []Item `json:"waiting_intents,omitempty"`
-	Running     []Item `json:"running_intents"`
-	RecentFacts []Item `json:"recent_facts"`
+	Waiting []Item `json:"waiting_intents,omitempty"`
+	Running []Item `json:"running_intents"`
+	// RunAttention is the live "consider replacing or closing out this run"
+	// note for runs whose session crossed a health threshold. One row per
+	// triggered run; it is visible material for the commander, never an
+	// automatic stop or rotation.
+	RunAttention []RunAttention `json:"run_attention,omitempty"`
+	RecentFacts  []Item         `json:"recent_facts"`
 	// Done is titles only: the decider needs to know what has already been
 	// covered, not the details of it.
 	Done []string `json:"done_intents"`
@@ -62,6 +68,11 @@ type View struct {
 	// is derived from facts, not from the scope text: the program does not
 	// parse scope (D59), it only shows what was actually observed.
 	Coverage []CoverageItem `json:"coverage,omitempty"`
+	// Coordination is the cross-direction occupancy view: which recorded entities
+	// several running directions are on, and which completed external actions
+	// changed an entity without a fact recording the new state. It is read-only:
+	// no lease, no gate, no dispatch refusal. See coordination.go.
+	Coordination *Coordination `json:"coordination,omitempty"`
 	// Playbooks is the size of the project's knowledge table, never its text.
 	// It is not a fact count: a playbook is not a finding, is never verified
 	// and never enters a report (D70). Candidates are shown because the
@@ -72,6 +83,13 @@ type View struct {
 	// sent again" made observable, and unlike a bare run count it does not
 	// inflate on purpose runs (verifier/report), which never claim an intent.
 	Redispatch RedispatchStats `json:"redispatch"`
+	// Progress is the last counted decision round's three counters. It is a
+	// pointer so a ledger that has not run a decision round yet omits it
+	// instead of claiming three zeros. Activity is motion, Knowledge is new
+	// shared memory (dead ends included), Acceptance is new acceptance evidence;
+	// only Acceptance can end a dry episode. All three come from the ledger's
+	// write order (created_at), never from a backfillable observed_at.
+	Progress *ProgressStats `json:"progress,omitempty"`
 	// IngestPending lists recent intent runs whose handoff settlement did not
 	// commit. It is separate from the run's own outcome: a done run can still
 	// owe facts/evidence, and the operator needs the declaration IDs and byte
@@ -110,6 +128,18 @@ type RedispatchStats struct {
 	Directions int `json:"directions"`
 }
 
+// ProgressStats is the three-counter reading of the last counted decision
+// round. It exists because "there is motion" and "there is progress" used to be
+// the same board number: a run retrying the same dead end, or writing one
+// "卡点 note", looked as productive as one producing acceptance evidence
+// (b-02, 2026-11-24).
+type ProgressStats struct {
+	Activity   int        `json:"activity"`
+	Knowledge  int        `json:"knowledge"`
+	Acceptance int        `json:"acceptance"`
+	At         *time.Time `json:"at,omitempty"`
+}
+
 // PlaybookStats is how much reusable knowledge the project has accumulated.
 // Confirmed counts the derived label (sources verified and evidenced), not the
 // writer's declaration, so it always matches the playbook list's rows.
@@ -144,6 +174,11 @@ type FrontierItem struct {
 	// snapshot taken when the direction was created. It is a judgement input
 	// ("re-read that fact before relying on it"), never an automatic block.
 	PremiseChanged []string `json:"premise_changed,omitempty"`
+	// PremiseOutOfScope lists mounted facts whose recorded entity belongs to a
+	// different target than this direction. It is a hint ("analogy only, not
+	// this target's evidence"), never a dispatch refusal: the direction still
+	// runs, and the reader decides whether the premise actually helps.
+	PremiseOutOfScope []string `json:"premise_out_of_scope,omitempty"`
 	// Descendants is the number of open descendant directions. It makes a
 	// parent direction's real weight visible without pulling the whole tree.
 	// LastStop and Declared summarise the previous attempt: what the harness
@@ -292,6 +327,26 @@ type RunPulse struct {
 	// State is the last harness status payload (compaction / context budget);
 	// empty until the harness reports one.
 	State string `json:"state,omitempty"`
+	// Compactions is how many completed compactions this session has seen
+	// through this run (a continuation inherits its predecessor's count).
+	// Compaction is lossy, so a run that keeps going after two of them is
+	// working with a memory that has already been clipped twice; that is a
+	// progress fact the token/context bar alone cannot show.
+	Compactions int `json:"compactions,omitempty"`
+	// LastCompactionAt is when the newest of those compactions completed.
+	LastCompactionAt *time.Time `json:"last_compaction_at,omitempty"`
+	// LastAcceptanceAt is when the harness's acceptance evaluator last returned
+	// a verdict for this session. Nil means no verdict was observed (no eval,
+	// or the evaluator never reported), not that the run failed.
+	LastAcceptanceAt *time.Time `json:"last_acceptance_at,omitempty"`
+	// DryEvalRounds counts consecutive eval_end verdicts that did not accept.
+	// It is the evaluator's own "another round" signal made countable; a
+	// passing verdict resets it.
+	DryEvalRounds int `json:"dry_eval_rounds,omitempty"`
+	// HandoffRecommended is the durable session-health recommendation recorded
+	// on the run. It never stops the run; it tells the commander that replacing
+	// the session is worth considering.
+	HandoffRecommended bool `json:"handoff_recommended,omitempty"`
 	// LastKind / LastTool / LastText are the most recent meaningful event: the
 	// one-line glance at what the run is doing. Without them the decider only
 	// knows that a run moved, not whether it is exploiting or stuck in a
@@ -304,6 +359,87 @@ type RunPulse struct {
 	// while the run is working: this is the signal that explains the silence
 	// without making the reader infer it from target-side file mtimes.
 	OpenTools int `json:"open_tools,omitempty"`
+}
+
+// RunAttention is one visible suggestion about a live run's session health. It
+// is derived only from counters the run row already carries; it never stops the
+// run, cancels a turn or rotates the session. The commander reads it as
+// material and decides.
+type RunAttention struct {
+	Run      string `json:"run"`
+	IntentID string `json:"intent_id,omitempty"`
+	// Reasons are the deterministic triggers that fired, in a stable order:
+	// model.HandoffReasonCompactions, model.HandoffReasonDryEvalRounds and
+	// "acceptance_stale". Machine values, not display text.
+	Reasons []string `json:"reasons,omitempty"`
+	// Detail renders those triggers in one line for the commander.
+	Detail string `json:"detail"`
+}
+
+// AcceptanceStaleReason is the board-side trigger for "no acceptance verdict
+// for too long". It is not a handoff-recommendation reason: a run with no eval
+// never produces one, so this is a visibility signal only.
+const AcceptanceStaleReason = "acceptance_stale"
+
+// runAttentionOf is the single attention rule. It fires when the session has
+// been compacted twice, when the evaluator kept asking for another round, or
+// when no acceptance verdict has been seen for model.AcceptanceStaleAfter. All
+// three are "this run may be running on a memory that can no longer converge"
+// signals; none of them is a decision, so the text always says so.
+func runAttentionOf(in model.Intent, p RunPulse, now time.Time) *RunAttention {
+	var reasons, parts []string
+	if p.Compactions >= model.HandoffCompactions {
+		reasons = append(reasons, model.HandoffReasonCompactions)
+		parts = append(parts, fmt.Sprintf("本会话已压缩 %d 次（记忆有损）", p.Compactions))
+	}
+	if p.DryEvalRounds >= model.HandoffDryEvalRounds {
+		reasons = append(reasons, model.HandoffReasonDryEvalRounds)
+		parts = append(parts, fmt.Sprintf("连续 %d 轮验收未通过", p.DryEvalRounds))
+	}
+	// A run with no verdict at all has no acceptance clock: measure from its
+	// start, so "no eval configured" is not silently exempt from the signal.
+	since := p.StartedAt
+	if p.LastAcceptanceAt != nil {
+		since = *p.LastAcceptanceAt
+	}
+	if !since.IsZero() && now.Sub(since) >= model.AcceptanceStaleAfter {
+		reasons = append(reasons, AcceptanceStaleReason)
+		parts = append(parts, fmt.Sprintf("已 %d 分钟没有验收评估结论", int(now.Sub(since)/time.Minute)))
+	}
+	if len(reasons) == 0 {
+		return nil
+	}
+	return &RunAttention{
+		Run:      p.Run,
+		IntentID: in.ID,
+		Reasons:  reasons,
+		Detail:   strings.Join(parts, "；") + "。可考虑换执行者接手或收口；不自动停止。",
+	}
+}
+
+// settledRunAttention echoes a handoff recommendation after its run settled.
+// The counters and the recorded reasons are the run's; this only re-renders
+// them for the direction's next decision (continue on the lossy session, or
+// replace it). It is not a stop and it never re-derives a trigger.
+func settledRunAttention(in model.Intent, r model.Run) RunAttention {
+	reasons := append([]string(nil), r.HandoffReasons...)
+	var parts []string
+	if r.Compactions >= model.HandoffCompactions {
+		parts = append(parts, fmt.Sprintf("该会话已压缩 %d 次（记忆有损）", r.Compactions))
+	}
+	if r.DryEvalRounds >= model.HandoffDryEvalRounds {
+		parts = append(parts, fmt.Sprintf("连续 %d 轮验收未通过", r.DryEvalRounds))
+	}
+	detail := "上一轮 run " + r.ID + " 已记录交接建议"
+	if len(parts) > 0 {
+		detail += "（" + strings.Join(parts, "；") + "）"
+	}
+	return RunAttention{
+		Run:      r.ID,
+		IntentID: in.ID,
+		Reasons:  reasons,
+		Detail:   detail + "。可考虑换执行者接手或收口；不自动停止。",
+	}
 }
 
 func pulseOf(r model.Run) *RunPulse {
@@ -326,10 +462,18 @@ func pulseOf(r model.Run) *RunPulse {
 		ContextTokens: r.ContextTokens,
 		ContextWindow: r.ContextWindow,
 		State:         r.LastState,
-		LastKind:      r.LastEventKind,
-		LastTool:      r.LastEventTool,
-		LastText:      r.LastEventText,
-		OpenTools:     len(r.OpenToolCalls),
+		// Session-health counters ride the pulse so the commander sees the
+		// lossy-memory and dry-eval signals while the run is still live, not
+		// only after settlement.
+		Compactions:        r.Compactions,
+		LastCompactionAt:   r.LastCompactionAt,
+		LastAcceptanceAt:   r.LastAcceptanceAt,
+		DryEvalRounds:      r.DryEvalRounds,
+		HandoffRecommended: r.HandoffRecommended,
+		LastKind:           r.LastEventKind,
+		LastTool:           r.LastEventTool,
+		LastText:           r.LastEventText,
+		OpenTools:          len(r.OpenToolCalls),
 	}
 }
 
@@ -466,6 +610,18 @@ func BuildFromDB(db store.DB, limit int) View {
 		Ports:       []PortGroup{},
 		Coverage:    []CoverageItem{},
 	}
+	// The board shows exactly the reading the decision stall used (store
+	// keeps it with the episode state). A ledger with no counted round yet has
+	// no reading; three zeros would be a claim it never made.
+	if mem := db.Memory; mem != nil && mem.LastRoundAt != nil {
+		at := *mem.LastRoundAt
+		v.Progress = &ProgressStats{
+			Activity:   mem.LastRoundActivity,
+			Knowledge:  mem.LastRoundKnowledge,
+			Acceptance: mem.LastRoundAcceptance,
+			At:         &at,
+		}
+	}
 	// An incomplete settlement is a delivery state, not a run outcome: keep it
 	// separate from the intent lists and bounded like every other board digest.
 	settlementRuns := append([]model.Run(nil), db.Runs...)
@@ -595,6 +751,7 @@ func BuildFromDB(db store.DB, limit int) View {
 			NoPremise:      len(in.FromFactIDs) == 0,
 			PremiseChanged: store.PremiseClaimsChanged(in, factsByID),
 		}
+		target := TargetEntityRefs(in, factsByID)
 		for _, id := range in.FromFactIDs {
 			f, ok := factsByID[id]
 			switch {
@@ -602,6 +759,8 @@ func BuildFromDB(db store.DB, limit int) View {
 				fi.Blocked = append(fi.Blocked, id+"（不存在）")
 			case f.Withdrawn():
 				fi.Blocked = append(fi.Blocked, id+"（已撤回）")
+			case FactEntityScope(f, target) == EntityScopeOther:
+				fi.PremiseOutOfScope = append(fi.PremiseOutOfScope, id)
 			}
 		}
 		if r, ok := runsByID[in.RunID]; ok {
@@ -719,6 +878,41 @@ func BuildFromDB(db store.DB, limit int) View {
 		default:
 			v.Runs.Failed++
 		}
+	}
+
+	// Session-health attention is a separate pass, not part of the bounded
+	// presentation loop: a run outside the top-N still owes the commander this
+	// signal, and the pulse is exactly the projection the running list shows.
+	for _, in := range db.Intents {
+		if in.Status != model.StatusRunning {
+			continue
+		}
+		r, ok := runsByID[in.RunID]
+		if !ok {
+			continue
+		}
+		if a := runAttentionOf(in, *pulseOf(r), now); a != nil {
+			v.RunAttention = append(v.RunAttention, *a)
+		}
+	}
+	// The recorded recommendation outlives the run that produced it. A pending
+	// or waiting direction whose last run crossed the threshold keeps the note
+	// in the next round; without this echo the commander would only see it if a
+	// round happened to run while the worker was still alive. A done direction
+	// is settled and an operator-stopped one is the operator's decision, so
+	// neither is echoed.
+	for _, in := range db.Intents {
+		if in.Status != model.StatusPending && in.Status != model.StatusWaiting {
+			continue
+		}
+		if in.StoppedBy == model.StopActorOperator {
+			continue
+		}
+		r, ok := runsByID[in.RunID]
+		if !ok || !r.HandoffRecommended {
+			continue
+		}
+		v.RunAttention = append(v.RunAttention, settledRunAttention(in, r))
 	}
 
 	// Port aggregate: the service facts the ledger holds, grouped by port. This
@@ -846,6 +1040,9 @@ func BuildFromDB(db store.DB, limit int) View {
 	if len(v.Coverage) > 30 {
 		v.Coverage = v.Coverage[:30]
 	}
+	// The cross-direction projection closes the build: it reads the same frozen
+	// snapshot, so its counts and the board's counts describe one moment.
+	v.Coordination = coordinationOf(db, limit)
 	return v
 }
 

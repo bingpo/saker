@@ -60,7 +60,18 @@ test('unknown usage says so instead of fabricating a zero', async () => {
   const r = await render(undefined)
   const body = text(r)
   assert.ok(body.includes('—'), 'unknown total renders as an em dash')
-  assert.ok(body.includes('模型没有上报用量'), 'the panel explains why the number is absent')
+  assert.ok(body.includes('痕迹库尚无模型上报用量'), 'the panel explains why the number is absent')
   const known = await render({ total_tokens: 0, input_tokens: 0, output_tokens: 0, requests: 0, known: false })
-  assert.ok(text(known).includes('模型没有上报用量'), 'known:false is treated as unknown even when the numbers are zero')
+  assert.ok(text(known).includes('痕迹库尚无模型上报用量'), 'known:false is treated as unknown even when the numbers are zero')
+})
+
+test('the graph labels unknown usage while preserving missing-request counts', async () => {
+  // The board has observed calls, but their providers supplied no token data.
+  const r = await render({ known: false, total_tokens: 0, requests: 2, missing_usage: 2, unknown_usage_runs: 1 })
+  const body = text(r)
+  assert.match(body, /模型 token 用量未知/)
+  assert.match(body, /次请求未上报用量/)
+  assert.match(body, /个 run 的用量未知/)
+  const zero = await render({ known: true, total_tokens: 0 })
+  assert.match(text(zero), /"children":\["0"\]/)
 })

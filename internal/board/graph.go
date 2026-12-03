@@ -132,8 +132,12 @@ type GraphFact struct {
 	// 假设（推断）, for an assertion its writer declared as inference. It sits
 	// beside DeclaredConfidence on purpose — a row still says how it was
 	// obtained after an independent review was recorded.
-	Label              string    `json:"label,omitempty"`
-	Summary            string    `json:"summary,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	// EntityRef is the entity identity the writer recorded for the observation.
+	// It is provenance the reader compares against its own target; the graph
+	// does not classify it, because the target set belongs to the direction.
+	EntityRef          string    `json:"entity_ref,omitempty"`
 	Withdrawn          bool      `json:"withdrawn,omitempty"`
 	DeclaredConfidence string    `json:"declared_confidence,omitempty"`
 	Origin             string    `json:"origin,omitempty"`
@@ -418,16 +422,17 @@ func graphIntentOf(in model.Intent, runs map[string]model.Run) GraphIntent {
 
 func graphFactOf(f model.Fact, byEvidence map[string]string) GraphFact {
 	row := GraphFact{
-		ID:         f.ID,
-		Kind:       f.Kind,
-		Title:      graphClip(f.Title, graphTitleRunes),
-		Summary:    graphClip(f.Summary, graphSummaryRunes),
+		ID:                 f.ID,
+		Kind:               f.Kind,
+		Title:              graphClip(f.Title, graphTitleRunes),
+		Summary:            graphClip(f.Summary, graphSummaryRunes),
+		EntityRef:          f.EntityRef,
 		Withdrawn:          f.Withdrawn(),
 		DeclaredConfidence: f.DeclaredConfidence,
-		Origin:     f.Origin,
-		Intent:     f.IntentID,
-		Tags:       append([]string(nil), f.Tags...),
-		At:         f.CreatedAt,
+		Origin:             f.Origin,
+		Intent:             f.IntentID,
+		Tags:               append([]string(nil), f.Tags...),
+		At:                 f.CreatedAt,
 	}
 	if f.Assumption() {
 		row.Label = model.AssumptionLabel

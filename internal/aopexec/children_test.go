@@ -130,6 +130,9 @@ func TestRunSettlesAtParentTerminalWithoutWaitingForLateChild(t *testing.T) {
 	if len(res.Children) != 1 || res.Children[0].Ended {
 		t.Fatalf("late child must stay observed-but-open: %+v", res.Children)
 	}
+	if res.Children[0].Closed {
+		t.Fatalf("settling the parent closed the async child: %+v", res.Children[0])
+	}
 	if res.SessionActivity != executor.SessionActivityActive {
 		t.Fatalf("settled run with an open child = %q, want active", res.SessionActivity)
 	}
@@ -307,5 +310,17 @@ func TestRunRootSessionKeepsNoDelegationParent(t *testing.T) {
 	}
 	if root == "" {
 		t.Fatalf("root SessionStarted was dropped from the journal: %+v", events)
+	}
+}
+
+// The durable projection needs the turn's starting cursor when the live stream
+// missed the child; resuming at settlement would be past the child start.
+func TestRunReportsObservationStartCursor(t *testing.T) {
+	res, _ := runFakeChild(t, &fakeChild{tokens: 11})
+	if !res.ObservationStartKnown {
+		t.Fatal("run did not report an observation start cursor")
+	}
+	if res.ObservationStartCursor != "" {
+		t.Fatalf("start cursor = %q, want the fresh session's empty cursor", res.ObservationStartCursor)
 	}
 }

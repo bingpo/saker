@@ -59,7 +59,7 @@ var (
 // the child events the turn already saw are on disk and no second writer races
 // the dispatch writer.
 func (s *Server) startObservation(runID string, res executor.Result) {
-	if s == nil || s.Store == nil || len(res.Children) == 0 {
+	if s == nil || s.Store == nil {
 		return
 	}
 	run, ok := s.Store.GetRun(runID)
@@ -83,8 +83,16 @@ func (s *Server) startObservation(runID string, res executor.Result) {
 // Late events are applied on top; the seeded usage is the settled baseline, so
 // the run row is never charged the same tokens twice.
 func observationFromResult(run model.Run, res executor.Result) *model.RunObservation {
+	cursor := res.ObservationCursor
+	if len(res.Children) == 0 && res.ObservationStartKnown {
+		// The live stream missed the child: the harness emits the turn's tool
+		// calls under the root alias while a continued run watches the runtime
+		// continuation. Replay the turn from its first event so the projection
+		// can see the parent tool call and the child SessionStarted that follows.
+		cursor = res.ObservationStartCursor
+	}
 	obs := &model.RunObservation{
-		Cursor:            res.ObservationCursor,
+		Cursor:            cursor,
 		ToolCalls:         append([]string{}, res.ParentToolCalls...),
 		StartedAt:         time.Now(),
 		Children:          map[string]model.ObservedChild{},
@@ -325,6 +333,16 @@ func decodeObservedEvent(raw json.RawMessage) (*pb.Event, error) {
 // rebuild cannot see a state that has no on-disk record behind it.
 func (s *Server) applyObservedEvent(journal *runJournal, state *model.RunObservation, parentSession string, ev *pb.Event, cursor string) error {
 	sessionID := strings.TrimSpace(ev.GetSessionId())
+	out := aopexec.EventOf(ev)
+	// A parent tool call proves which child SessionStarted calls this run may
+	// own. On a continued/resumed turn the harness emits the turn's tool calls
+	// under the root alias, which the live Watch does not deliver; the durable
+	// replay must collect them before the child start it is looking for.
+	if out.Kind == executor.KindToolCall && out.CallID != "" {
+		if _, isChild := state.Children[sessionID]; !isChild && !observationOwnsCall(state, out.CallID) {
+			state.ToolCalls = append(state.ToolCalls, out.CallID)
+		}
+	}
 	if sessionID == "" || sessionID == parentSession {
 		return nil
 	}
@@ -342,7 +360,6 @@ func (s *Server) applyObservedEvent(journal *runJournal, state *model.RunObserva
 	if observationApplied(state, identity) {
 		return nil
 	}
-	out := aopexec.EventOf(ev)
 	child, ok := state.Children[sessionID]
 	if !ok {
 		started := ev.GetSessionStarted()
@@ -540,6 +557,14 @@ func (s *Server) commitObservation(runID string, state *model.RunObservation) er
 		r.Observation = obs
 		child := state.ChildUsage
 		r.ChildUsage = &child
+		if n := len(state.Children); n > r.NativeSubagentCalls {
+			// NativeSubagentCalls predates the observation and only counted
+			// tool calls the live stream delivered. The observed children are
+			// the authority; keep the compatibility number at least as large so
+			// a reader that still shows it cannot report "never delegated" over
+			// a populated graph.
+			r.NativeSubagentCalls = n
+		}
 		r.Events = state.SettledEvents + state.BackfilledEvents
 		if activity := observationActivity(state); activity != "" {
 			r.SessionActivity = activity
@@ -632,7 +657,14 @@ func (s *Server) rebuildObservation(runID string, run model.Run) (*model.RunObse
 		child, ok := state.Children[ev.SessionID]
 		if !ok {
 			// The first accepted late record can introduce a child. A crash
-			// before its commit leaves its identity only in the journal.
+			// before its commit leaves its identity only in the journal. The
+			// journaled child start is itself proof of the parent call: the
+			// parent call may live in the turn's root-alias timeline and never
+			// reach the dispatched journal.
+			if ev.Kind == executor.KindSession && ev.ParentSessionID == run.SessionID &&
+				ev.ParentToolCallID != "" && !observationOwnsCall(&state, ev.ParentToolCallID) {
+				state.ToolCalls = append(state.ToolCalls, ev.ParentToolCallID)
+			}
 			if ev.Kind != executor.KindSession || ev.ParentSessionID != run.SessionID ||
 				!observationOwnsCall(&state, ev.ParentToolCallID) {
 				continue

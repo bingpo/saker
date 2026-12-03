@@ -9,12 +9,14 @@ package executor
 import (
 	"context"
 	"encoding/json"
-	"github.com/kksty/saker/internal/aop/operation"
-	"github.com/kksty/saker/internal/aop/tool"
-	"github.com/kksty/saker/internal/aop/traffic"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kksty/saker/internal/aop/operation"
+	"github.com/kksty/saker/internal/aop/tool"
+	"github.com/kksty/saker/internal/aop/traffic"
+	"github.com/kksty/saker/internal/model"
 )
 
 // MaxTurnsCap bounds Request.MaxTurns. Zero means "no cap" (the harness's own
@@ -466,6 +468,10 @@ type Result struct {
 	// stored nil for an eval_end stays "not judged".
 	EvalPass   *bool
 	EvalReason string
+	// EvalStop is the control plane's evaluator stop line: set by the dispatcher
+	// (which observes the live event stream) when it ended the continuation
+	// loop, then persisted by settlement. The executor never sets it.
+	EvalStop *model.EvalStop
 	// SessionActivity is the observed state of this run's subagent sessions at
 	// settlement (active / ended / unknown / empty). It is written to the run
 	// row so the watchdog and console do not infer it from tool calls.
@@ -483,6 +489,17 @@ type Result struct {
 	// report a cursor; the projection then has to fall back to event-identity
 	// dedupe alone.
 	ObservationCursor string
+	// ObservationStartCursor is the parent timeline cursor at the moment this
+	// turn started, before its first event. A live stream can drop events that
+	// belong to the root/parent alias (the harness emits the turn's tool calls
+	// under the root session while the run watches a runtime continuation), so a
+	// run whose live stream saw no child must let the durable projection replay
+	// the turn from here instead of resuming at ObservationCursor, which is
+	// already past the child SessionStarted. ObservationStartKnown distinguishes
+	// an empty cursor (replay from the beginning) from "the executor did not
+	// report one".
+	ObservationStartCursor string
+	ObservationStartKnown  bool
 	// ParentToolCalls are the tool-call ids this turn saw. A subagent
 	// SessionStarted is only accepted by the projection when it names one of
 	// them, so a child spawned by an earlier turn of a long session is never

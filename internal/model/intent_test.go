@@ -71,7 +71,7 @@ func TestCancelStopsIntent(t *testing.T) {
 			t.Fatalf("CancelStopsIntent(%q) = false", cause)
 		}
 	}
-	for _, cause := range []string{CancelCauseModelStall, CancelCauseSteer, CancelCausePause, CancelCauseRestart, CancelCauseWatchdog, ""} {
+	for _, cause := range []string{CancelCauseModelStall, CancelCauseSteer, CancelCausePause, CancelCauseRestart, CancelCauseWatchdog, CancelCauseEvalNoProgress, CancelCauseEvalBudget, CancelCauseEvalError, ""} {
 		if CancelStopsIntent(cause) {
 			t.Fatalf("CancelStopsIntent(%q) = true", cause)
 		}

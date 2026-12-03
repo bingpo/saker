@@ -637,7 +637,10 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 		} else {
 			r.LastState = res.LastState
 		}
-		r.Compacted = res.Compacted
+		// A typed compaction observed live already set the flag; settlement must
+		// not erase it with a result that only carries the boolean (an older
+		// transport, or a fixture that returns no result detail).
+		r.Compacted = r.Compacted || res.Compacted
 		r.Tokens = res.Tokens
 		// One usage mapper for every run that reports cost: worker, commander and
 		// purpose runs (executor.UsageOf). Unknown stays unknown (Known=false),
@@ -651,6 +654,14 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 		// stays nil so "no verdict" never reads as "failed".
 		r.EvalPass = res.EvalPass
 		r.EvalReason = res.EvalReason
+		// The eval stop line's decision is recorded in the same write as the
+		// verdict it interrupted, so the run page does not have to replay the
+		// journal to answer "why did the evaluator loop end". A later round
+		// cannot arrive here: the stop cancelled the run.
+		if res.EvalStop != nil {
+			stop := *res.EvalStop
+			r.EvalStop = &stop
+		}
 		if res.SessionActivity != "" {
 			r.SessionActivity = res.SessionActivity
 		}
