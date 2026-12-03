@@ -140,6 +140,198 @@ func TestSendResultCarriesStableIDAndChain(t *testing.T) {
 	}
 }
 
+// A reply is an IOA reference edge (refs.messages), not an envelope field: the
+// plain send keeps its old shape and only SendEventReply adds the edge. The
+// projection reads the edge back from the recorded refs.
+func TestSendEventReplyCarriesTheReplyEdgeAndPlainSendDoesNot(t *testing.T) {
+	var bodies []sendMessage
+	srv := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ioa/spaces":
+			_, _ = w.Write([]byte(`[{"id":"sp","name":"default"}]`))
+		case "/ioa/nodes":
+			_, _ = w.Write([]byte(`[{"id":"web-id","name":"cyber.web"},{"id":"agent-id","name":"local"}]`))
+		case "/ioa/spaces/sp/messages":
+			var got sendMessage
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			bodies = append(bodies, got)
+			_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "", "local")
+	if _, err := c.Send(context.Background(), "sess", "普通消息", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SendEventReply(context.Background(), "sess", "回复消息", false, "evt-reply", "orig-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("posted %d messages, want 2", len(bodies))
+	}
+	if bodies[0].Refs == nil || len(bodies[0].Refs.Messages) != 0 {
+		t.Fatalf("plain send carried a reply edge: %+v", bodies[0].Refs)
+	}
+	reply := bodies[1]
+	if reply.Refs == nil || len(reply.Refs.Nodes) != 1 || reply.Refs.Nodes[0] != "agent-id" {
+		t.Fatalf("reply targets = %+v", reply.Refs)
+	}
+	if len(reply.Refs.Messages) != 1 || reply.Refs.Messages[0] != "orig-1" {
+		t.Fatalf("reply edge = %+v, want refs.messages=[orig-1]", reply.Refs)
+	}
+	if reply.Meta["id"] != "evt-reply" || reply.Meta["event"] != "message" {
+		t.Fatalf("reply meta = %v", reply.Meta)
+	}
+}
+
+// A message Saker proxies carries the sender identity in content as
+// non-protocol fields (saker_from is the participant id, kind the message
+// semantics) and, when the sender is a project participant, a replyable
+// sentinel in the v1 envelope's source. The harness validates a body only when
+// content_type names a protocol schema, so the attribution keys stay opaque to
+// delivery while the projection can attribute the record. Attribution fields
+// must not leak into the envelope; source is protocol addressing, not
+// attribution.
+func TestAttributedSendCarriesTheSenderOutsideTheEnvelope(t *testing.T) {
+	var bodies []sendMessage
+	srv := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ioa/spaces":
+			_, _ = w.Write([]byte(`[{"id":"sp","name":"default"}]`))
+		case "/ioa/nodes":
+			_, _ = w.Write([]byte(`[{"id":"web-id","name":"cyber.web"},{"id":"agent-id","name":"local"}]`))
+		case "/ioa/spaces/sp/messages":
+			var got sendMessage
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			bodies = append(bodies, got)
+			_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "", "local")
+	if _, err := c.SendEventReplyAttributed(context.Background(), "sess", "回复消息", false, "evt-attributed", "orig-1",
+		MessageAttribution{From: "operator", Kind: "question", Source: "saker:operator:p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SendResultAttributed(context.Background(), "sess", "结果", "evt-result", []string{"task-a"},
+		MessageAttribution{From: "pt_in_a", Source: "saker:intent:in_a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Send(context.Background(), "sess", "普通消息", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("posted %d messages, want 3", len(bodies))
+	}
+
+	reply := bodies[0]
+	if reply.Content["text"] != "回复消息" || reply.Content["saker_from"] != "operator" || reply.Content["kind"] != "question" {
+		t.Fatalf("attributed reply content = %v", reply.Content)
+	}
+	if reply.Refs == nil || len(reply.Refs.Messages) != 1 || reply.Refs.Messages[0] != "orig-1" {
+		t.Fatalf("attributed reply lost its refs edge: %+v", reply.Refs)
+	}
+	for _, key := range []string{"saker_from", "kind"} {
+		if _, ok := reply.Meta[key]; ok {
+			t.Fatalf("attribution leaked into the v1 envelope: %v", reply.Meta)
+		}
+	}
+	if source, _ := reply.Meta["source"].(map[string]any); source["session_id"] != "saker:operator:p1" {
+		t.Fatalf("reply source = %v, want the operator sentinel", reply.Meta["source"])
+	}
+
+	result := bodies[1]
+	if result.Content["saker_from"] != "pt_in_a" || result.Meta["event"] != "task.result" {
+		t.Fatalf("attributed result = content %v meta %v", result.Content, result.Meta)
+	}
+	if source, _ := result.Meta["source"].(map[string]any); source["session_id"] != "saker:intent:in_a" {
+		t.Fatalf("result source = %v, want the intent sentinel", result.Meta["source"])
+	}
+
+	plain := bodies[2]
+	if _, ok := plain.Content["saker_from"]; ok {
+		t.Fatalf("plain send gained attribution: %v", plain.Content)
+	}
+	if distinct, ok := plain.Content["kind"]; ok {
+		t.Fatalf("plain send gained a kind: %v", distinct)
+	}
+	if _, ok := plain.Meta["source"]; ok {
+		t.Fatalf("plain send gained a source: %v", plain.Meta)
+	}
+}
+
+// SendTo addresses a participant that has no live session with the stable
+// sentinel session and the task id, and keeps the sender attribution in content.
+// This is the send-time write the control plane uses when it no longer wants a
+// delivery worker: exactly one record, readable by the projection and by the
+// target's next prompt.
+func TestSendToAddressesASentinelWithoutASession(t *testing.T) {
+	var got sendMessage
+	srv := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ioa/spaces":
+			_, _ = w.Write([]byte(`[{"id":"sp","name":"default"}]`))
+		case "/ioa/nodes":
+			_, _ = w.Write([]byte(`[{"id":"web-id","name":"cyber.web"},{"id":"agent-id","name":"local"}]`))
+		case "/ioa/spaces/sp/messages":
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"id":"msg-sentinel"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "", "local")
+	id, err := c.SendTo(context.Background(), SendTarget{SessionID: "saker:intent:in_1", TaskID: "in_1"}, "离线消息", Outgoing{
+		EventID: "evt-offline", From: "operator", Kind: "say", Source: "saker:operator:p1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != "msg-sentinel" {
+		t.Fatalf("id = %q", id)
+	}
+	envelope := got.Meta
+	target, _ := envelope["target"].(map[string]any)
+	if target["session_id"] != "saker:intent:in_1" || target["task_id"] != "in_1" {
+		t.Fatalf("target = %v", target)
+	}
+	if envelope["id"] != "evt-offline" || envelope["event"] != "message" {
+		t.Fatalf("envelope = %v", envelope)
+	}
+	if source, _ := envelope["source"].(map[string]any); source["session_id"] != "saker:operator:p1" {
+		t.Fatalf("source = %v, want the operator sentinel", envelope["source"])
+	}
+	if got.Content["text"] != "离线消息" || got.Content["saker_from"] != "operator" || got.Content["kind"] != "say" {
+		t.Fatalf("content = %v", got.Content)
+	}
+	if got.Refs == nil || len(got.Refs.Messages) != 0 {
+		t.Fatalf("plain sentinel send carried a reply edge: %+v", got.Refs)
+	}
+
+	// A target without any address is refused instead of falling into the
+	// harness's "primary session" fallback, which could deliver to the wrong one.
+	if _, err := c.SendTo(context.Background(), SendTarget{}, "无地址", Outgoing{}); err == nil {
+		t.Fatal("a message without a target was accepted")
+	}
+}
+
 func TestPickTargetPrefersNodeIDOverDisplayName(t *testing.T) {
 	const id = "0123456789abcdef0123456789abcdef"
 	nodes := []node{{ID: "other", Name: id}, {ID: id, Name: "local"}}

@@ -10,7 +10,7 @@ import (
 )
 
 // maxRedispatches bounds how many times one direction may be restarted after an
-// unplanned interruption. It is a stop-loss, not a scheduler: three restarts
+// unplanned interruption. It is a fuse, not a scheduler: three restarts
 // with no result means the direction needs a human or the commander, and a
 // fourth automatic run would only spend tokens on the same wall.
 const maxRedispatches = 3
@@ -25,10 +25,10 @@ const maxRedispatches = 3
 // restart-canceled run is still restarted (redispatchInterrupted), it just does
 // not consume a slot.
 //
-// Explicit stops (operator, stop-loss, worker kill, model stall) hold the intent
-// and are never restarted: a hold is a decision, and CancelIntent sets it before
-// cancelling, so the operator's cancel cannot be undone by this path. Pause,
-// steer and review pause have their own continuation semantics.
+// Explicit stops (operator, worker kill, model stall) leave stop fields on the
+// intent and are never restarted: a stop is a decision, and the stop path
+// writes it before cancelling, so the operator's stop cannot be undone by this
+// path. Pause, steer and review pause have their own continuation semantics.
 //
 // An empty cause is an interruption we could not classify — historically it was
 // recorded as "operator", which silently lost the work (22 of 49 cancelled runs
@@ -63,9 +63,10 @@ func (s *Server) redispatchesUsed(intentID, exceptRunID string) int {
 // redispatchAfterCancel restarts a direction whose run the watchdog killed, so
 // the work does not depend on the commander happening to notice it is missing.
 //
-// Only the watchdog qualifies at runtime. The other cancellation causes are
-// decisions (operator, stop-loss, worker kill, model stall hold the intent) or
-// have their own continuation (steer, pause, review pause). Restart is handled at
+// Only the watchdog qualifies at runtime. The other cancellation causes leave a
+// stop on the direction (operator, worker kill, model stall — the stall stop
+// carries the watchdog's stamp) or have their own continuation (steer, pause,
+// review pause). Restart is handled at
 // resume instead: the project-stop path cancels every run with cause=restart, and
 // restarting them from inside that loop would fight the shutdown.
 func (s *Server) redispatchAfterCancel(runID, intentID string) {
@@ -90,7 +91,8 @@ func (s *Server) redispatchInterrupted() {
 		return
 	}
 	for _, in := range s.Store.ListIntents() {
-		if in.Status != model.StatusPending || in.Hold || in.Aborted || in.Wait != nil {
+		if in.Status != model.StatusPending || in.StoppedBy != "" || in.StoppedReason != "" ||
+			in.Wait != nil || s.intentReserved(in.ID) || in.HandoffOperation != "" {
 			continue
 		}
 		last, ok := s.Store.GetRun(in.RunID)
@@ -112,13 +114,15 @@ func (s *Server) redispatchOne(runID, intentID, cause string) {
 	switch {
 	case !ok:
 		skip = "意图不存在"
-	case in.Hold:
-		skip = "意图挂起"
-		if in.HoldReason != "" {
-			skip += "：" + in.HoldReason
+	case in.StoppedBy != "" || in.StoppedReason != "":
+		skip = "意图已被停止"
+		if in.StoppedReason != "" {
+			skip += "：" + in.StoppedReason
 		}
-	case in.Aborted:
-		skip = "意图已停止"
+	case in.HandoffOperation != "":
+		skip = "交接进行中"
+	case s.intentReserved(intentID):
+		skip = "有显式重试或交接正在准备"
 	case in.Wait != nil:
 		skip = "意图仍有等待条件"
 	case in.Status != model.StatusPending:

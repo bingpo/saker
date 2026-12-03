@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 )
@@ -88,15 +87,17 @@ func (s *Server) clearSlimRetry(intentID string) {
 // retryWithSlimPrompt is the one automatic retry after a harness-reported
 // context limit. It mirrors fallbackToFreshSession: record the reason on the
 // failed run, requeue unconfirmed messages (the new session has no history),
-// release the direction and start a fresh dispatch whose brief omits optional
-// summaries. It only acts while the failed run still owns the direction, so a
-// concurrent retry/handoff cannot be clobbered.
+// and start a fresh dispatch whose brief omits optional summaries. It only acts
+// while the failed run still owns the direction — pending, no stop actor, this
+// run's failure on the row — so a concurrent retry/handoff cannot be clobbered.
+// The preparation window is held by an in-memory reservation: the row itself is
+// not pre-written, and the claim clears the failure reason.
 func (s *Server) retryWithSlimPrompt(oldRunID, intentID, reason string) {
 	cur, ok := s.Store.GetIntent(intentID)
-	if !ok || cur.Status != model.StatusFailed || cur.RunID != oldRunID {
-		return // a newer run already took the direction
+	if !ok || cur.Status != model.StatusPending || cur.StoppedBy != "" || cur.StoppedReason == "" || cur.RunID != oldRunID {
+		return // a newer run already took the direction, or the row is not a bare failure
 	}
-	const warning = "harness 报告上下文超限：已自动改用精简任务书重试一次（可选摘要转 id/API 指针，硬约束与交接契约保留）"
+	const warning = "harness 报告上下文超限：已自动改用精简任务书重试一次（可选摘要转 id/API 指针，硬约束与「事实写入」规则保留）"
 	if _, err := s.Store.UpdateRun(oldRunID, func(r *model.Run) {
 		appendRunWarning(r, warning)
 	}); err != nil {
@@ -108,51 +109,15 @@ func (s *Server) retryWithSlimPrompt(oldRunID, intentID, reason string) {
 	}); err != nil {
 		log.Printf("run %s: 记录上下文精简重试事件失败：%v", oldRunID, err)
 	}
-	// A fresh session has no conversation memory: anything the failed run may
-	// have injected but not had read must ride the retry.
-	if n, err := s.Store.RedeliverAllUnconfirmed(collab.ParticipantID(intentID)); err != nil {
-		log.Printf("上下文精简重试 %s: 重投未确认消息失败：%v", intentID, err)
-	} else if n > 0 {
-		log.Printf("上下文精简重试 %s: %d 条未确认消息回队", intentID, n)
-	}
-	prepared, err := s.Store.UpdateIntent(intentID, func(i *model.Intent) {
-		if i.RunID != oldRunID || i.Status != model.StatusFailed {
-			return
-		}
-		i.Status = model.StatusPending
-		// Reserve the direction for this explicit retry so the pump cannot win
-		// the claim with a full-size brief; the claim clears Hold.
-		i.Hold = true
-		i.ClaimedBy = ""
-	})
-	if err != nil {
-		log.Printf("上下文精简重试 %s: 准备新会话失败：%v", intentID, err)
-		return
-	}
-	if prepared.Status != model.StatusPending || prepared.RunID != oldRunID {
-		return
-	}
+	// A fresh session has no conversation memory: saved IOA mail is still in
+	// IOA and its native inbox carries it on the retry, so no ledger requeue is
+	// needed.
+	release := s.reserveIntent(intentID)
+	defer release()
 	s.armSlimRetry(intentID)
 	runID, err := s.startRunWith(intentID, "", "", false, false)
 	if err != nil {
 		s.clearSlimRetry(intentID)
-		// Restore the row this automatic retry reserved; otherwise a capacity
-		// refusal would leave a pending+Hold with no actor, which reads as an
-		// unknown-holder stop to the worker restart rule. Skip if a concurrent
-		// stop changed the hold under us.
-		_, _ = s.Store.UpdateIntent(intentID, func(i *model.Intent) {
-			if i.RunID != oldRunID || i.Status != model.StatusPending {
-				return
-			}
-			if i.HeldBy != cur.HeldBy || i.HoldReason != cur.HoldReason {
-				return
-			}
-			i.Status = cur.Status
-			i.Hold = cur.Hold
-			i.HeldBy, i.HoldReason = cur.HeldBy, cur.HoldReason
-			i.ParkReason, i.ParkedPremiseFactIDs = cur.ParkReason, cur.ParkedPremiseFactIDs
-			i.ParkedPremiseClaims, i.ParkedAt = cur.ParkedPremiseClaims, cur.ParkedAt
-		})
 		log.Printf("上下文精简重试 %s: 新会话启动失败：%v", intentID, err)
 		return
 	}

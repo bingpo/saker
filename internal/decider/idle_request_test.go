@@ -47,7 +47,7 @@ func TestIdleGoalNeedsOperator(t *testing.T) {
 	}
 }
 
-// A failed direction is settled, not work in flight: it needs a decision, not a
+// A parked direction is settled, not work in flight: it needs a decision, not a
 // wait. Counting it as live suppressed the operator request exactly when the
 // project could not move by itself and said "nothing to handle".
 func TestSettledDirectionStillAsksTheOperator(t *testing.T) {
@@ -56,11 +56,14 @@ func TestSettledDirectionStillAsksTheOperator(t *testing.T) {
 	if _, err := st.AddGoal(model.Goal{Statement: "open goal"}); err != nil {
 		t.Fatal(err)
 	}
-	in, err := st.CreateIntent(model.Intent{Title: "failed work"})
+	in, err := st.CreateIntent(model.Intent{Title: "parked work"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) { i.Status = model.StatusFailed }); err != nil {
+	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) {
+		i.Status = model.StatusParked
+		i.ParkReason = "测定完成"
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if !r.idleGoalNeedsOperator() {
@@ -69,6 +72,65 @@ func TestSettledDirectionStillAsksTheOperator(t *testing.T) {
 	r.refreshIdleOperatorRequest()
 	if got := len(st.PendingOperatorRequests()); got != 1 {
 		t.Fatalf("idle operator request = %d, want 1", got)
+	}
+}
+
+// A stopped direction waits for a decision, not in flight. Counting it as live
+// work hid the idle state from the operator: the project had an open goal, no
+// running work and a stopped direction, yet the card said "没有需要处理的变
+// 化" and the idle fallback never fired. b-02's ninth round left exactly that
+// state.
+func TestStoppedDirectionDoesNotHideIdleOperatorState(t *testing.T) {
+	st := newStore(t)
+	r := NewRunner(st, nil, "")
+	if _, err := st.AddGoal(model.Goal{Statement: "open goal"}); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := st.CreateIntent(model.Intent{Title: "stopped work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateIntent(stopped.ID, func(i *model.Intent) {
+		i.StoppedBy, i.StoppedReason = model.StopActorCommander, "指挥官停止"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.idleGoalNeedsOperator() {
+		t.Fatal("a stopped direction is not work in flight: the idle decision belongs to the operator")
+	}
+	if got := r.heartbeatIdleDetail(); !strings.Contains(got, "等操作员下发") {
+		t.Fatalf("stopped direction detail = %q, want the idle-operator line", got)
+	}
+	r.refreshIdleOperatorRequest()
+	if got := len(st.PendingOperatorRequests()); got != 1 {
+		t.Fatalf("idle operator request = %d, want 1: a held direction must not suppress the fallback", got)
+	}
+}
+
+// Once a request is pending, the idle card must name it: the operator needs the
+// row id to act, and "等操作员下发" alone leaves the project looking stuck.
+func TestHeartbeatIdleDetailNamesPendingOperatorRequest(t *testing.T) {
+	st := newStore(t)
+	r := NewRunner(st, nil, "")
+	if _, err := st.AddGoal(model.Goal{Statement: "open goal"}); err != nil {
+		t.Fatal(err)
+	}
+	done, err := st.CreateIntent(model.Intent{Title: "finished work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateIntent(done.ID, func(i *model.Intent) { i.Status = model.StatusDone }); err != nil {
+		t.Fatal(err)
+	}
+	req, created, err := st.EnsureIdleOperatorRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("fixture did not create the idle request")
+	}
+	if got := r.heartbeatIdleDetail(); !strings.Contains(got, req.ID) {
+		t.Fatalf("idle detail = %q, want it to name request %s", got, req.ID)
 	}
 }
 

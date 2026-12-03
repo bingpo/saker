@@ -40,8 +40,8 @@ func TestExecutorBriefCarriesUntrustedInputBoundary(t *testing.T) {
 			},
 		},
 		Facts: []model.Fact{
-			{ID: "f_premise", Kind: "host", Status: "verified", Title: "10.0.0.5:8080", Summary: "Tomcat 可达。"},
-			{ID: "f_ctx", Kind: "service", Status: "unverified", Title: "10.0.0.5:22", Summary: "SSH 横幅未验证。"},
+			{ID: "f_premise", Kind: "host", Title: "10.0.0.5:8080", Summary: "Tomcat 可达。"},
+			{ID: "f_ctx", Kind: "service", Title: "10.0.0.5:22", Summary: "SSH 横幅未登记。"},
 		},
 		Runs: []model.Run{{ID: "r_x", IntentID: "in_x"}},
 	}
@@ -50,7 +50,7 @@ func TestExecutorBriefCarriesUntrustedInputBoundary(t *testing.T) {
 	// Both renders: the context-limit brief is a separate render path, and the
 	// paragraph sits outside the optional branch so degrading a long prompt
 	// cannot drop the boundary.
-	compact := buildPromptWithoutOptionalSummaries(db, db.Intents[0], docs, "", "", 0, false, false, "", false)
+	compact := buildPromptWithoutOptionalSummaries(db, db.Intents[0], docs, "", "", 0, false, false, "")
 
 	for name, p := range map[string]string{"regular": full, "compact": compact} {
 		if got := strings.Count(p, untrustedInputHeading); got != 1 {

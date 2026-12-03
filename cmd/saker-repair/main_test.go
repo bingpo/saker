@@ -106,23 +106,6 @@ func TestRunRefusesUnknownIntent(t *testing.T) {
 	}
 }
 
-func TestConfidenceRepairPreviewsWithoutWriting(t *testing.T) {
-	dir := t.TempDir()
-	writeManifest(t, dir, map[string]any{"id": "p1", "name": "fixture", "paused": true})
-	seedLedger(t, filepath.Join(dir, "ledger.sqlite"))
-	var out bytes.Buffer
-	if err := run([]string{"--project", dir, "--confidence"}, &out); err != nil {
-		t.Fatal(err)
-	}
-	var plan store.ConfidenceRepair
-	if err := json.Unmarshal(out.Bytes(), &plan); err != nil || plan.Version.Epoch == "" || len(plan.Changes) != 0 || len(plan.Blocked) != 0 {
-		t.Fatalf("confidence preview = %s (%v)", out.String(), err)
-	}
-	if backups, err := filepath.Glob(filepath.Join(dir, "ledger-before-confidence-*.sqlite")); err != nil || len(backups) != 0 {
-		t.Fatalf("preview wrote a backup: %v (%v)", backups, err)
-	}
-}
-
 func TestCursorPreviewLocatesFailedFactAfterPartialSettlement(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, map[string]any{"id": "p1", "name": "fixture", "paused": true})
@@ -273,55 +256,6 @@ func TestIngestRepairReplaysOnlyTheUncommittedBatch(t *testing.T) {
 	}
 	if consumed := ledger.Consumed(work); consumed != int64(len(first)+len(second)) {
 		t.Fatalf("cursor after repair = %d", consumed)
-	}
-}
-
-func TestProposalReceiptRepairFillsOnlyAttributableRun(t *testing.T) {
-	dir := t.TempDir()
-	writeManifest(t, dir, map[string]any{"id": "p1", "name": "fixture", "paused": true})
-	path := filepath.Join(dir, "ledger.sqlite")
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, _, err := st.CreateProposal(model.Proposal{
-		ID: "pr_1", Title: "历史派发", FromParticipantID: "pt_in_x",
-		IdempotencyKey: "k1", FromIntentID: "in_x",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, intent, err := st.DecideProposal(p.ID, p.Version, true, "", "commander")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, dispatchedRun, err := st.StartIntentRun(intent.ID, "local", "", model.Run{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	var preview bytes.Buffer
-	if err := run([]string{"--project", dir, "--proposals"}, &preview); err != nil {
-		t.Fatalf("preview: %v", err)
-	}
-	if !strings.Contains(preview.String(), `"status": "fill"`) || !strings.Contains(preview.String(), dispatchedRun.ID) {
-		t.Fatalf("preview:\n%s", preview.String())
-	}
-	if err := run([]string{"--project", dir, "--proposals", "--commit"}, &bytes.Buffer{}); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
-	after, err := store.ReadSnapshot(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after.Proposals) != 1 || after.Proposals[0].Status != model.ProposalDispatched || after.Proposals[0].RunID != dispatchedRun.ID {
-		t.Fatalf("proposal after repair = %+v", after.Proposals)
-	}
-	if backups, _ := filepath.Glob(filepath.Join(dir, "ledger-before-proposals-*.sqlite")); len(backups) != 1 {
-		t.Fatalf("backup = %v", backups)
 	}
 }
 

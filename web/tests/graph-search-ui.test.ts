@@ -192,9 +192,9 @@ test('a query lists ranked hits with the active row wired to aria-activedescenda
   assert.equal(renderer!.root.findAll((item) => item.props['aria-label'] === '清空搜索').length, 1)
 })
 
-test('a hit that matched the description says so instead of the status', async () => {
+test('a hit that matched the description says so instead of a status', async () => {
   const hit: GraphSearchHit = {
-    node: node('f:sub', '资产清单', { sub: '含登录口记录', status: 'verified' }),
+    node: node('f:sub', '资产清单', { sub: '含登录口记录' }),
     rank: 3,
     field: 'sub',
   }
@@ -204,7 +204,7 @@ test('a hit that matched the description says so instead of the status', async (
     .map((span) => span.children.filter((child) => typeof child === 'string').join(''))
     .join('|')
   assert.ok(text.includes('描述'), 'the row names the field that matched')
-  assert.equal(text.includes('已复核'), false, 'the status does not crowd out the reason')
+  assert.equal(text.includes('已复核'), false, 'no verification badge crowds out the reason')
   assert.equal(renderer!.root.findAllByType('mark').length, 0, 'the label itself has no query text to mark')
 })
 

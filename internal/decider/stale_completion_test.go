@@ -11,7 +11,7 @@ func TestReliabilityStaleCompletionReceiptMustRequireRejudgment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := st.AddFact(model.Fact{Kind: "vuln", Title: "support", Status: "unverified", EvidenceIDs: []string{ev.ID}, Summary: "original assertion"})
+	f, err := st.AddFact(model.Fact{Kind: "vuln", Title: "support", EvidenceIDs: []string{ev.ID}, Summary: "original assertion"})
 	if err != nil {
 		t.Fatal(err)
 	}

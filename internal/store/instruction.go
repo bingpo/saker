@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -94,25 +93,14 @@ func (s *Store) CreateInstruction(in model.Instruction) (model.Instruction, bool
 			return model.Instruction{}, false, fmt.Errorf("%w：作用域意图不存在", ErrInstructionInvalid)
 		}
 	}
-	if in.SourceMessageID != "" {
-		found := false
-		for _, m := range s.db.Messages {
-			if m.ID == in.SourceMessageID && m.FromParticipantID == in.CreatedBy {
-				found = true
-			}
-		}
-		if !found {
-			return model.Instruction{}, false, fmt.Errorf("%w：来源消息不存在或不是该作者的消息", ErrInstructionInvalid)
-		}
-	}
 	if err := s.instructionCapacityLocked("", in.Text, in.IntentID); err != nil {
 		return model.Instruction{}, false, err
 	}
 	now := time.Now()
 	in.ID, in.Version, in.State, in.CreatedAt, in.UpdatedAt = s.uniqueIDLocked("instruction"), 1, model.InstructionActive, now, now
 	s.db.Instructions = append(s.db.Instructions, in)
-	s.queueInstructionNoticesLocked(in)
-	if err := s.flush("instruction", "message", "run"); err != nil {
+	s.noteInstructionNoticeLocked(in)
+	if err := s.flush("instruction", "run"); err != nil {
 		return model.Instruction{}, false, err
 	}
 	return in, true, nil
@@ -161,8 +149,8 @@ func (s *Store) UpdateInstruction(id string, version uint64, text, state string)
 		}
 		old.Text, old.State, old.UpdatedAt, old.Version = text, state, time.Now(), old.Version+1
 		s.db.Instructions[i] = old
-		s.queueInstructionNoticesLocked(old)
-		if err := s.flush("instruction", "message", "run"); err != nil {
+		s.noteInstructionNoticeLocked(old)
+		if err := s.flush("instruction", "run"); err != nil {
 			return model.Instruction{}, err
 		}
 		return old, nil
@@ -183,7 +171,7 @@ func (s *Store) runOwnsInstructionsLocked(run *model.Run) bool {
 
 // The commander's input is frozen before the turn, just as PrepareRunInput
 // freezes an executor's input. These maps record preparation, not a read receipt.
-func (s *Store) PrepareCommanderInstructions(runID string, policies ...string) ([]model.Instruction, error) {
+func (s *Store) PrepareCommanderInstructions(runID string) ([]model.Instruction, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.db.Runs {
@@ -195,9 +183,6 @@ func (s *Store) PrepareCommanderInstructions(runID string, policies ...string) (
 			return nil, fmt.Errorf("指挥官运行已结束")
 		}
 		rows := ApplicableInstructions(s.db, "", true)
-		if len(policies) > 0 {
-			r.PremisePolicy = policies[0]
-		}
 		r.InstructionVersions = instructionVersions(rows)
 		if err := s.flushNoRev("run"); err != nil {
 			return nil, err
@@ -210,7 +195,7 @@ func (s *Store) PrepareCommanderInstructions(runID string, policies ...string) (
 // PreparePurposeInput freezes constraints and source data for auxiliary runs.
 // A review follows its fact's subtree; a project report sees all scoped rules
 // with their scope labels, since its source spans multiple directions.
-func (s *Store) PreparePurposeInput(runID string, policies ...string) (DB, []model.Instruction, error) {
+func (s *Store) PreparePurposeInput(runID string) (DB, []model.Instruction, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.db.Runs {
@@ -222,9 +207,6 @@ func (s *Store) PreparePurposeInput(runID string, policies ...string) (DB, []mod
 			return DB{}, nil, fmt.Errorf("辅助运行已结束或用途不符")
 		}
 		var rows []model.Instruction
-		if len(policies) > 0 {
-			r.PremisePolicy = policies[0]
-		}
 		r.InstructionVersions = instructionVersions(rows)
 		if err := s.flushNoRev("run"); err != nil {
 			return DB{}, nil, err
@@ -234,51 +216,29 @@ func (s *Store) PreparePurposeInput(runID string, policies ...string) (DB, []mod
 	return DB{}, nil, fmt.Errorf("运行不存在")
 }
 
-// The instruction and its outbox commit together. A crash after commit can
-// delay IOA, but cannot lose the only notification or create a phantom one.
-func (s *Store) queueInstructionNoticesLocked(in model.Instruction) {
-	targets := map[string]int{collab.CommanderID: -1}
+// noteInstructionNoticeLocked records, on the live commander run, which
+// instruction version it must have seen before acknowledging. The notice body is
+// an IOA record written by the API; the ledger keeps no message row.
+func (s *Store) noteInstructionNoticeLocked(in model.Instruction) {
 	for i := range s.db.Runs {
 		r := &s.db.Runs[i]
-		if !s.runOwnsInstructionsLocked(r) {
+		if r.Purpose != "commander" || !s.runOwnsInstructionsLocked(r) {
 			continue
 		}
-		if r.Purpose == "commander" {
-			targets[collab.CommanderID] = i
+		if r.InstructionNotices == nil {
+			r.InstructionNotices = map[string]uint64{}
 		}
-	}
-	// Deterministic recipient ordering also makes the durable seq reproducible.
-	people := make([]string, 0, len(targets))
-	for to := range targets {
-		people = append(people, to)
-	}
-	slices.Sort(people)
-	notice := fmt.Sprintf("永久消息 %s 已更新至 v%d（%s）。按 GET /api/instructions/%s 核对当前版本。消息用于沟通和记录待办。", in.ID, in.Version, in.State, in.ID)
-	for _, to := range people {
-		id, now := s.uniqueIDLocked("m"), time.Now()
-		m := model.Message{ID: id, EventID: id, Seq: s.nextMessageSeqLocked(), FromParticipantID: in.CreatedBy, ToParticipantID: to, Kind: "instruction", Durable: true, InstructionID: in.ID, InstructionVersion: in.Version, Text: notice, IdempotencyKey: fmt.Sprintf("instruction:%s:%d:%s", in.ID, in.Version, to), Status: model.MessageQueued, CreatedAt: now, UpdatedAt: now}
-		if index := targets[to]; index >= 0 {
-			r := &s.db.Runs[index]
-			if r.InstructionNotices == nil {
-				r.InstructionNotices = map[string]uint64{}
-			}
-			r.InstructionNotices[in.ID] = in.Version
-			m.ToGeneration = r.Generation
-		}
-		s.db.Messages = append(s.db.Messages, m)
+		r.InstructionNotices[in.ID] = in.Version
 	}
 }
 
-func (s *Store) InstructionNotifications(id string, version uint64) []model.Message {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := []model.Message{}
-	for _, m := range s.db.Messages {
-		if m.InstructionID == id && m.InstructionVersion == version {
-			out = append(out, m)
-		}
-	}
-	return out
+// InstructionNoticeTargets is the participant set the API writes one instruction
+// notice to. Instructions are commander context (ApplicableInstructions returns
+// them only for the commander), so the notice is the commander's copy plus no
+// executor rows: the old per-running-intent notice announced a change the
+// executor prompt never carried.
+func InstructionNoticeTargets() []string {
+	return []string{collab.CommanderID}
 }
 
 func (s *Store) AcknowledgeInstruction(runID, instructionID string, version uint64) error {

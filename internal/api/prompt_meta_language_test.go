@@ -124,7 +124,7 @@ func TestBothBriefPathsCarryNoRetiredPhrases(t *testing.T) {
 	}
 	docs := "不删改真实数据。"
 	full := BuildPrompt(db, db.Intents[0], docs, "", "", 0, false)
-	compact := buildPromptWithoutOptionalSummaries(db, db.Intents[0], docs, "", "", 0, false, false, "", false)
+	compact := buildPromptWithoutOptionalSummaries(db, db.Intents[0], docs, "", "", 0, false, false, "")
 	for name, p := range map[string]string{"regular": full, "compact": compact} {
 		assertNoRetiredPhrases(t, name+" brief", p)
 		if got := strings.Count(p, docs); got != 1 {
@@ -175,15 +175,9 @@ func TestCommanderRoundCarriesOperatorPriorityOnce(t *testing.T) {
 	assertNoRetiredPhrases(t, "commander round", prompt)
 }
 
-// The retired sentences were checked only in the generated prompts, so the same
-// class came back through the skill assets: the harness expands those files into
-// a session, so they reach the model too. Scan them as files and assert the whole
-// family, not the single word 「授权来源」 — 「不构成新的授权」and 「成为前提或授权」
-// do not contain it.
-//
-// The review-mode family is here for the same reason: admission is described in
-// exactly one place, commanderIdentityFor(reviewsOff). A static copy in a skill
-// would sit next to the other mode's sentence instead of replacing it.
+// Phrases that must not appear in skill assets. The harness expands these files
+// into a session, so retired authorization or review-gating wording would still
+// reach the model if left in a skill.
 var retiredSkillPhrases = []string{
 	"授权来源",
 	"不是授权",

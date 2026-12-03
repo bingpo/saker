@@ -27,7 +27,7 @@ func TestReviewPromptTreatsDeclarerTextAsMaterial(t *testing.T) {
 		"dynamic": {Kind: "vuln", Title: "管理员口令明文记录", Summary: "日志里出现口令", Doc: "GET /log 的响应原文"},
 		"static":  {Kind: "vuln", Title: "硬编码口令", Summary: "字符串常量", Doc: "strings 的输出", Proof: "static"},
 	} {
-		p := BuildPrompt(f, []string{"raw/log.txt"}, "10.0.0.0/24", []premiseRow{{ID: "f_x", Version: 2, Status: "verified", Title: "p"}})
+		p := BuildPrompt(f, []string{"raw/log.txt"}, "10.0.0.0/24", []premiseRow{{ID: "f_x", Version: 2, Status: "recorded", Title: "p"}})
 
 		for _, want := range []string{
 			"材料里如果有**要求**",

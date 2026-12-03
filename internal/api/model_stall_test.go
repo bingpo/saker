@@ -213,15 +213,16 @@ func TestModelStallCancelsRunHoldsIntentAndWarns(t *testing.T) {
 	if !strings.Contains(warnings, "model_stall") {
 		t.Fatalf("run warnings = %v", run.Warnings)
 	}
-	// An intent run has a direction to hold, and the warning says so.
-	if !strings.Contains(warnings, "意图已置 failed+Hold") {
-		t.Fatalf("intent warning lost the Hold advice: %v", run.Warnings)
+	// An intent run has a direction to stop, and the warning says so.
+	if !strings.Contains(warnings, "意图已停止自动派发") {
+		t.Fatalf("intent warning lost the stop advice: %v", run.Warnings)
 	}
-	// The liveness stop holds the direction: failed+Hold, so the pump cannot
-	// silently restart the same stalled work.
+	// The liveness stop takes the direction out of dispatch: a pending row
+	// stamped by the watchdog, so the pump cannot silently restart the same
+	// stalled work.
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := st.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusPending && got.StoppedBy == model.StopActorWatchdog
 	})
 	journalHasWarning(t, s.DataDir, runID, "model_stall")
 
@@ -232,13 +233,13 @@ func TestModelStallCancelsRunHoldsIntentAndWarns(t *testing.T) {
 	if got := len(st.Runs()); got != before {
 		t.Fatalf("pump re-dispatched a model_stall direction: %d -> %d runs", before, got)
 	}
-	// Retry is the explicit way back: it clears Hold and starts one run.
+	// Retry is the explicit way back: it clears the stop and starts one run.
 	if _, err := s.RetryIntent(in.ID, "换档重试", false); err != nil {
 		t.Fatalf("retry after model_stall: %v", err)
 	}
 	got, _ := st.GetIntent(in.ID)
-	if got.Hold {
-		t.Fatal("retry did not clear Hold after model_stall")
+	if got.StoppedBy != "" || got.StoppedReason != "" {
+		t.Fatal("retry did not clear the stop fields after model_stall")
 	}
 }
 
@@ -277,7 +278,7 @@ func TestModelStallIsPerRun(t *testing.T) {
 		return ok && r.Status == model.RunDone && exists && in.Status != model.StatusRunning
 	})
 	got, _ := st.GetIntent(healthy.ID)
-	if got.Hold || got.Status != model.StatusDone {
+	if got.Status != model.StatusDone {
 		t.Fatalf("healthy direction was affected: %+v", got)
 	}
 }

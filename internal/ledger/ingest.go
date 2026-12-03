@@ -27,6 +27,21 @@ type Ingestor struct {
 	MaxEvidence int
 }
 
+// playbookSourceAlert records the warning for the settled run when a playbook's
+// sources do not qualify for the confirmed label.
+func (g *Ingestor) playbookSourceAlert(runID string, pb model.Playbook, facts map[string]model.Fact) {
+	if pb.Confirmed(facts) {
+		return
+	}
+	detail := pb.SourceProblem(facts)
+	if detail != "" {
+		detail = "（" + detail + "）"
+	}
+	g.recordWarnings(runID, []string{fmt.Sprintf(
+		"打法「%s」已落库，但来源缺失或无证据%s，召回/派发按候选显示；核实来源后自动恢复确认",
+		clipRunes(pb.Title, 80), detail)})
+}
+
 var errStopWalk = errors.New("stop")
 var errEvidenceStorage = errors.New("证据账本写入失败")
 
@@ -240,14 +255,14 @@ func (g *Ingestor) Settle(runID, intentID, caseRoot, workDir string, since time.
 			warn("刷新产出文件 note", err)
 		} else {
 			_, err := g.Store.AddFact(model.Fact{
-				IntentID:    intentID,
-				SourceRunID: runID,
-				Kind:        "note",
-				Title:       derivedProductsNote,
-				Summary:     summary,
-				Doc:         doc,
-				Confidence:  "observed",
-				Origin:      model.OriginDerived,
+				IntentID:           intentID,
+				SourceRunID:        runID,
+				Kind:               "note",
+				Title:              derivedProductsNote,
+				Summary:            summary,
+				Doc:                doc,
+				DeclaredConfidence: "observed",
+				Origin:             model.OriginDerived,
 			})
 			warn("落产出文件 note", err)
 		}
@@ -257,55 +272,30 @@ func (g *Ingestor) Settle(runID, intentID, caseRoot, workDir string, since time.
 	// the commander can only nominate candidates (D70).
 	//
 	// "Confirmed" is the writer's declaration, not a verdict: the sources admitted
-	// earlier in this settlement are unverified until the review runs later, and
-	// the review does not touch playbooks. Checking them here would freeze every
-	// legitimate tactic as a candidate forever, so the write stays as declared and
-	// the read side derives the label (model.Playbook.Confirmed). The warning is
-	// what tells the run why this tactic will be recalled as a candidate.
+	// earlier in this settlement carry whatever evidence they have, and reviewing
+	// a fact appends a record instead of changing it. The read side derives the
+	// label from existence, withdrawal and evidence (model.Playbook.Confirmed), so
+	// checking anything else here would freeze every legitimate tactic as a
+	// candidate forever; the warning is what tells the run why this tactic will be
+	// recalled as a candidate.
 	knownFacts := model.FactIndex(g.Store.Snapshot().Facts)
 	for _, df := range books {
-		valid := true
-		resolved := make([]string, 0, len(df.FromFactIDs))
-		for _, id := range df.FromFactIDs {
-			if factID, ok := ResolveFactReference(g.Store, intentID, id); ok {
-				resolved = append(resolved, factID)
-			} else {
-				g.recordWarnings(runID, []string{fmt.Sprintf("跳过打法「%s」：来源 %s 不是账本事实 ID，且 declaration_id/source_ref 未能唯一解析；用 GET /api/facts?intent=%s 查询 f_ ID；本意图候选：%s",
-					clipRunes(df.Title, 80), clipRunes(id, 120), intentID, factReferenceCandidates(g.Store, intentID))})
-				valid = false
-			}
+		resolved, sourceWarnings, valid := resolvePlaybookSources(g.Store, intentID, df.Title, df.FromFactIDs)
+		for _, warning := range sourceWarnings {
+			g.recordWarnings(runID, []string{warning})
 		}
 		if !valid {
 			continue
 		}
-		pb, _, err := g.Store.UpsertPlaybook(model.Playbook{
-			SourceRunID:  runID,
-			FromFactIDs:  resolved,
-			Pattern:      df.Pattern,
-			RequiredTags: df.RequiredTags,
-			Title:        df.Title,
-			When:         clipRunes(df.Summary, 300),
-			Doc:          clipRunes(df.Doc, 4000),
-			Tags:         df.Tags,
-			Outcome:      df.Outcome,
-			Origin:       model.PlaybookFromExecutor,
-			Status:       model.PlaybookConfirmed,
-			IntentID:     intentID,
-		})
+		pb, _, err := g.Store.UpsertPlaybook(playbookFromDeclaration(runID, intentID, df, resolved))
 		warn("落打法 "+df.Title, err)
 		if err != nil {
 			pendingFor(df).Reasons = append(pendingFor(df).Reasons, "落打法失败："+err.Error())
 		} else {
 			out.PersistedPlaybooks++
 		}
-		if err == nil && !pb.Confirmed(knownFacts) {
-			detail := pb.SourceProblem(knownFacts)
-			if detail != "" {
-				detail = "（" + detail + "）"
-			}
-			g.recordWarnings(runID, []string{fmt.Sprintf(
-				"打法「%s」已落库，但来源未核验或无证据%s，召回/派发按候选显示；核实来源后自动恢复确认",
-				clipRunes(pb.Title, 80), detail)})
+		if err == nil {
+			g.playbookSourceAlert(runID, pb, knownFacts)
 		}
 	}
 	// Only now: the run is settled, so the next turn starts after these lines.
@@ -429,8 +419,8 @@ func (g *Ingestor) harvest(runID, intentID, caseRoot, workDir string, since time
 // Preservation is the admission contract, not a best-effort side effect: if the
 // bytes cannot be copied into the immutable store we refuse the evidence and
 // return why. Falling back to the mutable working path would recreate the F2
-// failure — a later retry overwrites that path, the fact stays verified, and its
-// "original" silently becomes different bytes.
+// failure — a later retry overwrites that path, the fact keeps its version, and
+// its "original" silently becomes different bytes.
 func (g *Ingestor) addEvidenceFor(runID, intentID, caseRoot, workDir, rel, from string) (string, error) {
 	abs := filepath.Join(workDir, filepath.FromSlash(rel))
 	st, err := os.Stat(abs)
@@ -463,6 +453,46 @@ func (g *Ingestor) addEvidenceFor(runID, intentID, caseRoot, workDir, rel, from 
 		return "", fmt.Errorf("%w: %w", errEvidenceStorage, err)
 	}
 	return e.ID, nil
+}
+
+// resolvePlaybookSources maps a tactic's from_fact_ids to ledger facts. Aliases
+// are scoped to the declaring direction; every unresolved reference is reported
+// and the whole tactics row is skipped, because a tactic with a fabricated
+// premise is worse than no tactic. Both transports (file settlement and the
+// structured entry) use this one rule.
+func resolvePlaybookSources(st *store.Store, intentID, title string, ids []string) (resolved []string, warnings []string, valid bool) {
+	valid = true
+	resolved = make([]string, 0, len(ids))
+	for _, id := range ids {
+		if factID, ok := ResolveFactReference(st, intentID, id); ok {
+			resolved = append(resolved, factID)
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("跳过打法「%s」：来源 %s 不是账本事实 ID，且 declaration_id/source_ref 未能唯一解析；用 GET /api/facts?intent=%s 查询 f_ ID；本意图候选：%s",
+			clipRunes(title, 80), clipRunes(id, 120), intentID, factReferenceCandidates(st, intentID)))
+		valid = false
+	}
+	return resolved, warnings, valid
+}
+
+// playbookFromDeclaration builds the row both transports write. "Confirmed" is
+// the writer's declaration, not a verdict: the sources may be withdrawn or carry
+// no evidence, and the read side re-derives the label (model.Playbook.Confirmed).
+func playbookFromDeclaration(runID, intentID string, df DeclaredFact, resolved []string) model.Playbook {
+	return model.Playbook{
+		SourceRunID:  runID,
+		FromFactIDs:  resolved,
+		Pattern:      df.Pattern,
+		RequiredTags: df.RequiredTags,
+		Title:        df.Title,
+		When:         clipRunes(df.Summary, 300),
+		Doc:          clipRunes(df.Doc, 4000),
+		Tags:         df.Tags,
+		Outcome:      df.Outcome,
+		Origin:       model.PlaybookFromExecutor,
+		Status:       model.PlaybookConfirmed,
+		IntentID:     intentID,
+	}
 }
 
 // ResolveFactReference accepts an exact ledger identity first. Aliases are

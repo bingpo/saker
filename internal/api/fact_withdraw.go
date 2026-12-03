@@ -9,11 +9,11 @@ package api
 // receipt, a handoff reference or a report finding (model.Fact.Unusable), and
 // the work surfaces stop presenting it as project knowledge.
 //
-// Authority is authorship: a direction may retract its own assertion while it
-// is still unreviewed; the operator may retract any assertion. The commander
-// may not retract someone else's fact — it organizes work and does not own the
-// evidence — and a reviewed outcome (verified or rejected) outranks its author,
-// so only the operator may withdraw it.
+// Authority is authorship: a direction may retract its own assertion; the
+// operator may retract any assertion. A review record is not a state, so an
+// earlier pass or reject does not outrank the author's own withdrawal. The
+// commander may not retract someone else's fact — it organizes work and does not
+// own the evidence.
 
 import (
 	"encoding/json"
@@ -51,10 +51,6 @@ func (s *Server) withdrawFact(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.IntentID == "" || c.participant != collab.ParticipantID(f.IntentID) {
 			writeErr(w, http.StatusForbidden, "只能撤回自己意图声明的事实")
-			return
-		}
-		if f.Status == "verified" || f.Status == "rejected" {
-			writeErr(w, http.StatusConflict, "已核验或已否决的事实只能由操作员撤回：复核结论不由作者单方抹去")
 			return
 		}
 		actor, runID = c.participant, c.runID

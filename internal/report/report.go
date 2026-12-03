@@ -1,9 +1,9 @@
 // Package report builds the customer-facing artifact.
 //
-// The report is a directory, not a rendered string (docs/08, D26). A report run
-// writes index.md and findings.json; Go validates the invariants and refuses to
-// call the result ready when any of them fails. Nothing here formats prose —
-// that is the whole point of the split:排版交给模型，规则留给代码.
+// The report is a directory, not a rendered string. A report run writes index.md
+// (prose) and findings.json (machine-readable rows); Go validates evidence
+// integrity and refuses to call the result ready when it fails. Nothing here
+// formats prose — that is the whole point of the split:排版交给模型，规则留给代码.
 package report
 
 import (
@@ -23,6 +23,7 @@ import (
 	"github.com/kksty/saker/internal/evidence"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
+	"github.com/kksty/saker/internal/skills"
 	"github.com/kksty/saker/internal/store"
 )
 
@@ -34,7 +35,6 @@ const (
 	IndexFile   = "index.md"
 	Findings    = "findings.json"
 	ChecksFile  = "checks.json"
-	FindingsDir = "findings"
 	EvidenceDir = "evidence"
 )
 
@@ -46,25 +46,11 @@ const (
 	StatusStale      = "stale"
 )
 
-// Verdicts for one finding. Two states, not cyber-audit's four (D41):
-//
-//	candidate  the ledger has not proven it (status=unverified)
-//	confirmed  a verifier rerun proved it
-//
-// Their "dismissed" and "inconclusive" existed because cyber-audit has no ledger
-// to hold a negative result, so the report had to. Here "这个不成立" is
-// fact.status=rejected — such a fact never gets a row at all — and "定不了" is
-// the fact's doc plus the report's limitations section (D30).
-const (
-	VerdictCandidate = "candidate"
-	VerdictConfirmed = "confirmed"
-)
-
-// DefaultStaleAfter is how long evidence stays reportable. Upstream cyber-audit
-// defined stale_after and never compared it with now (D27); this one does.
-const DefaultStaleAfter = 30 * 24 * time.Hour
-
 // Finding is one line of findings.json: the machine-readable half of a report.
+// A report carries only the conclusion's description, how to reproduce it, the
+// evidence files it cites and the review record for the assertion it describes.
+// There is no report-side verdict and no grade: those were the report inventing a
+// state the ledger does not have.
 type Finding struct {
 	Fact string `json:"fact"`
 	// FactClaimVersion is the claim version the row was written against. It
@@ -72,18 +58,30 @@ type Finding struct {
 	// correction does not silently turn an old report into coverage of the new
 	// claim. Rows written before this field are version-unknown, never assumed
 	// current.
-	FactClaimVersion uint64 `json:"fact_claim_version,omitempty"`
-	Verdict          string `json:"verdict"`
-	Title            string `json:"title"`
-	// Severity is copied from the fact's current label, never invented by the
-	// writing run: the report may not grade a conclusion higher than the ledger.
-	// Empty means the fact is ungraded.
-	Severity      string   `json:"severity,omitempty"`
-	Location      string   `json:"location"`
-	Preconditions string   `json:"preconditions"`
-	Impact        string   `json:"impact"`
-	Trace         string   `json:"trace"`
-	Evidence      []string `json:"evidence"`
+	FactClaimVersion uint64   `json:"fact_claim_version,omitempty"`
+	Title            string   `json:"title"`
+	Description      string   `json:"description"`
+	Reproduction     string   `json:"reproduction"`
+	Evidence         []string `json:"evidence"`
+	// Review is the review record for the current assertion, copied from the
+	// snapshot. Older reports carry a different row shape (a report-side verdict
+	// and grade); those keys are ignored on read, and the new fields render with
+	// fallbacks.
+	Review *ReviewRecord `json:"review,omitempty"`
+}
+
+// ReviewRecord is one review of the assertion a finding row describes. It is a
+// record about a claim, not a state of the fact or of the report: "who looked,
+// when, at which assertion version, with what verdict and notes". The report
+// copies it; it never re-judges the conclusion.
+type ReviewRecord struct {
+	Verdict      string    `json:"verdict"` // pass|needs_evidence|reject
+	Notes        string    `json:"notes,omitempty"`
+	ClaimVersion uint64    `json:"claim_version"`
+	At           time.Time `json:"at"`
+	// By names the actor: "verifier" for a verifier run, otherwise the operator.
+	By          string `json:"by,omitempty"`
+	VerifierRun string `json:"verifier_run,omitempty"`
 }
 
 // Check is one invariant, verified or not.
@@ -96,31 +94,26 @@ type Check struct {
 // Meta is report.json: the index a reader (or the UI) can trust without
 // parsing prose.
 type Meta struct {
-	PremisePolicy string     `json:"premise_policy,omitempty"`
-	ID            string     `json:"id"`
-	Status        string     `json:"status"`
-	CreatedAt     time.Time  `json:"created_at"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	SourceDigest  string     `json:"source_digest"`
-	ScopeDigest   string     `json:"scope_digest,omitempty"`
-	Findings      int        `json:"findings"`
-	RunID         string     `json:"run_id,omitempty"`
-	Checks        []Check    `json:"checks,omitempty"`
+	ID           string     `json:"id"`
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	SourceDigest string     `json:"source_digest"`
+	ScopeDigest  string     `json:"scope_digest,omitempty"`
+	Findings     int        `json:"findings"`
+	RunID        string     `json:"run_id,omitempty"`
+	Checks       []Check    `json:"checks,omitempty"`
 }
 
 // Generator owns one report run at a time.
 type Generator struct {
-	ScopeFor        func() string
-	ReviewsDisabled func() bool
-	Policy          func() string
-	Admit           func(context.Context) (func(), error)
-	Store           *store.Store
-	Exec            executor.Executor
-	CaseRoot        string
-	Scope           string
-	Timeout         time.Duration
-	StaleAfter      time.Duration
-	Skills          []string
+	ScopeFor   func() string
+	Admit      func(context.Context) (func(), error)
+	Store      *store.Store
+	Exec       executor.Executor
+	CaseRoot   string
+	Scope      string
+	Timeout    time.Duration
 	// Node is where the report is written; empty means the executor's default.
 	Node string
 	// NodeFor overrides Node at generation time. The report is a documentation
@@ -131,12 +124,12 @@ type Generator struct {
 	// project is paused or deleted. The returned func is called after the
 	// executor settles and reports the structured cancel cause ("" when nobody
 	// canceled it). Without this the run kept writing into a project that was
-	// stopping, and its row said failed when the control plane stopped it (D73).
+	// stopping, and its row said failed when the control plane stopped it.
 	Track func(runID string, cancel context.CancelFunc) func() string
 	// Log opens the run's event journal and returns its appender and closer. It
 	// is optional: a generator without it still writes the report, it just keeps
 	// no `runs/<id>.jsonl`. The control plane supplies it so the writing pass is
-	// auditable from the console like any other run (D138).
+	// auditable from the console like any other run.
 	Log func(runID string) (func(executor.Event), func())
 
 	mu      sync.Mutex
@@ -159,13 +152,6 @@ func (g *Generator) scope() string {
 		return g.ScopeFor()
 	}
 	return g.Scope
-}
-
-func (g *Generator) staleAfter() time.Duration {
-	if g.StaleAfter > 0 {
-		return g.StaleAfter
-	}
-	return DefaultStaleAfter
 }
 
 // Dir returns the absolute directory of one report.
@@ -261,14 +247,9 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 	// ledger all come from this single locked clone. Before this, Generate took
 	// Snapshot() here and froze the instructions later, so a fact or instruction
 	// written in between produced a report whose snapshot, source digest and
-	// checks disagreed about the input the writer actually read (F3/F2).
-	policy := model.PremiseVerifiedOnly
+	// checks disagreed about the input the writer actually read.
 	scope := g.scope()
-	reviewsDisabled := g.ReviewsDisabled != nil && g.ReviewsDisabled()
-	if g.Policy != nil {
-		policy = g.Policy()
-	}
-	db, _, err := g.Store.PreparePurposeInput(run.ID, policy)
+	db, _, err := g.Store.PreparePurposeInput(run.ID)
 	if err != nil {
 		fail(err.Error())
 		return Meta{}, err
@@ -276,7 +257,7 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 
 	id := store.NewID("rp")
 	dir := g.Dir(id)
-	for _, sub := range []string{"", FindingsDir, EvidenceDir} {
+	for _, sub := range []string{"", EvidenceDir} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			fail(err.Error())
 			return Meta{}, err
@@ -296,25 +277,24 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 	copied, err := g.copyEvidence(dir, db, facts)
 	if err != nil {
 		// Nothing was produced: do not leave an empty report directory behind
-		// for List() to advertise (D45). The run row is settled failed so the
+		// for List() to advertise. The run row is settled failed so the
 		// generator does not keep looking like it is still writing.
 		fail(err.Error())
 		return Meta{}, err
 	}
-	if err := writeSnapshot(dir, db, copied, scope, nil, reviewsDisabled); err != nil {
+	if err := writeSnapshot(dir, db, copied, scope, nil); err != nil {
 		fail(err.Error())
 		return Meta{}, err
 	}
 
 	meta := Meta{
-		PremisePolicy: policy,
-		ID:            id,
-		Status:        StatusDraft,
-		CreatedAt:     time.Now(),
-		SourceDigest:  board.ContentDigest(board.BuildFromDB(db, 20)),
-		ScopeDigest:   ScopeDigest(scope),
-		Findings:      len(facts),
-		RunID:         run.ID,
+		ID:           id,
+		Status:       StatusDraft,
+		CreatedAt:    time.Now(),
+		SourceDigest: board.ContentDigest(board.BuildFromDB(db, 20)),
+		ScopeDigest:  ScopeDigest(scope),
+		Findings:     len(facts),
+		RunID:        run.ID,
 	}
 	if err := writeMeta(dir, meta); err != nil {
 		fail(err.Error())
@@ -323,7 +303,7 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 
 	// Journal the writing pass: the run row already counted its events, but with
 	// no `runs/<id>.jsonl` the console showed "no log for run" and the execution
-	// review was empty on the most expensive step of delivery (D138).
+	// review was empty on the most expensive step of delivery.
 	emit, closeLog := func(executor.Event) {}, func() {}
 	if g.Log != nil {
 		emit, closeLog = g.Log(run.ID)
@@ -368,13 +348,17 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 		}
 	}
 	if runErr == nil {
-		res, runErr = g.Exec.Run(ctx, executor.Request{
-			Prompt:  BuildPrompt(len(facts), scope),
-			WorkDir: dir,
-			Node:    run.Node,
-			Purpose: "report",
-			Skills:  g.Skills,
-		}, observe)
+		body, bodyErr := skills.Body(skills.Report)
+		if bodyErr != nil {
+			runErr = fmt.Errorf("读取报告体例：%w", bodyErr)
+		} else {
+			res, runErr = g.Exec.Run(ctx, executor.Request{
+				Prompt:  body + "\n\n" + BuildPrompt(len(facts), scope),
+				WorkDir: dir,
+				Node:    run.Node,
+				Purpose: "report",
+			}, observe)
+		}
 	}
 
 	now := time.Now()
@@ -427,10 +411,7 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 		recordRun(status, reason)
 		return Meta{}, fmt.Errorf("报告生成未成功结束：%s", reason)
 	}
-	checks := Validate(dir, db, g.staleAfter())
-	if policy == model.PremiseVerifiedOnly {
-		checks = append(checks, g.validatePremises(db, facts)...)
-	}
+	checks := Validate(dir, db)
 	meta.Checks = checks
 	meta.FinishedAt = &now
 	meta.Status = StatusReady
@@ -454,13 +435,14 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 }
 
 // reportable selects the facts that can appear as findings: conclusions, not
-// observations. host/service/note/loot stay in the ledger.
+// observations. host/service/note/loot stay in the ledger. Withdrawal is the only
+// state a fact records, and a withdrawn fact is kept for audit but never reported.
 func reportable(facts []model.Fact) []model.Fact {
 	out := make([]model.Fact, 0, len(facts))
 	for _, f := range facts {
 		switch f.Kind {
 		case "vuln", "cred":
-			if !f.Unusable() {
+			if !f.Withdrawn() {
 				out = append(out, f)
 			}
 		}
@@ -473,14 +455,14 @@ func reportable(facts []model.Fact) []model.Fact {
 // handed over as one folder. Returns fact id -> report-relative evidence paths.
 //
 // A missing original is a hard failure, not a thinner report. The whole promise
-// of the deliverable is "every conclusion opens its proof" (docs/08); quietly
-// copying what is left would produce a report that looks complete and is not.
-// The operator's way out is to restore the file or to reject the fact (D41).
+// of the deliverable is "every conclusion opens its proof"; quietly copying what
+// is left would produce a report that looks complete and is not. The operator's
+// way out is to restore the file or to withdraw the fact.
 //
 // A digest conflict is its own failure, reported separately: the original is
 // present but its bytes are not the admitted proof (the preserved copy was
 // altered). Copying them would turn tampering into a deliverable, so the report
-// refuses and names the evidence id/file (F2/D150).
+// refuses and names the evidence id/file.
 func (g *Generator) copyEvidence(dir string, db store.DB, facts []model.Fact) (map[string][]string, error) {
 	byID := make(map[string]model.Evidence, len(db.Evidence))
 	for _, e := range db.Evidence {
@@ -541,20 +523,14 @@ func evidenceCopyName(e model.Evidence) string {
 // snapshot is the input the report run reads. It is written by the control
 // plane, never by the model: the model may describe the ledger, not extend it.
 type snapshot struct {
-	ReviewsDisabled bool   `json:"reviews_disabled"`
-	Scope           string `json:"scope,omitempty"`
+	Scope string `json:"scope,omitempty"`
 	// Instructions is the effective persistent constraint set this run obeyed
 	// (the same rows whose versions the run row froze and whose text the prompt
 	// carried). A report is only answerable if a later reader can tell what it
-	// was told it may not do; the prose prompt is not a durable record (F3).
+	// was told it may not do; the prose prompt is not a durable record.
 	Instructions []instructionView `json:"instructions,omitempty"`
 	Facts        []factView        `json:"facts"`
 	Goals        []model.Goal      `json:"goals"`
-	// Rejected are the conclusions a verifier rejected. They have no findings
-	// row, but the writer needs their negative reason for §5.2 (§"止于何处"):
-	// without them the snapshot dropped the only material for that section
-	// while the prompt still asked for it (D105).
-	Rejected []rejectedView `json:"rejected,omitempty"`
 }
 
 // instructionView is one persistent instruction as the report run received it:
@@ -567,49 +543,24 @@ type instructionView struct {
 	Text     string `json:"text"`
 }
 
-// reviewView is the latest verifier verdict on one fact: why it is (or is not)
-// proven. The writer quotes the judgment, never the proof details.
-type reviewView struct {
-	Verdict     string    `json:"verdict"` // pass|needs_evidence|reject
-	Notes       string    `json:"notes,omitempty"`
-	VerifierRun string    `json:"verifier_run,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-}
-
-// rejectedView is one review-rejected conclusion. It only reaches §5.2; it
-// never gets a findings row (D41/D105).
-type rejectedView struct {
-	ID      string      `json:"id"`
-	Kind    string      `json:"kind"`
-	Title   string      `json:"title"`
-	Summary string      `json:"summary"`
-	Review  *reviewView `json:"review,omitempty"`
-}
-
 type factView struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
 	// ClaimVersion is the assertion the report writer saw. The finding row must
 	// copy it so the citation stays bound to the content it described.
-	ClaimVersion uint64 `json:"claim_version"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary"`
-	Doc          string `json:"doc,omitempty"`
-	Surface      string `json:"surface,omitempty"`
-	Status       string `json:"status"`
-	// Severity is the fact's current label, carried into the snapshot so the
-	// writer copies it instead of judging the conclusion itself.
-	Severity string   `json:"severity,omitempty"`
-	Evidence []string `json:"evidence"`
-	// Review is this fact's latest verifier verdict. §4 must say why a
-	// candidate has not passed, and the reason is the verifier's, not the
-	// writer's (D105).
-	Review *reviewView `json:"review,omitempty"`
+	ClaimVersion uint64   `json:"claim_version"`
+	Title        string   `json:"title"`
+	Summary      string   `json:"summary"`
+	Doc          string   `json:"doc,omitempty"`
+	Surface      string   `json:"surface,omitempty"`
+	Evidence     []string `json:"evidence"`
+	// Review is the review record bound to the current assertion. The report
+	// attaches it as-is; it is not a ledger state.
+	Review *ReviewRecord `json:"review,omitempty"`
 	// Refs are citations the ledger could not turn into bytes — a url, an
 	// artifact id, or a file the run named that is gone. They cannot be
-	// evidence, but the writer must put them in "scope and limitations":
-	// "we saw it at this URL, we can no longer replay it" is information the
-	// client is entitled to (D44).
+	// evidence, but the writer must not silently drop them: "we saw it at this
+	// URL, we can no longer replay it" is information the client is entitled to.
 	Refs []model.Ref `json:"refs,omitempty"`
 }
 
@@ -621,30 +572,23 @@ func reviewsByFact(reviews []model.Review) map[string][]model.Review {
 	return out
 }
 
-func viewOf(r model.Review) *reviewView {
-	return &reviewView{Verdict: r.Verdict, Notes: r.Notes, VerifierRun: r.VerifierRun, CreatedAt: r.CreatedAt}
-}
-
-// rejectedFacts selects the conclusions a review rejected. They are not
-// reportable (no row, no page), but their negative reason is required material
-// for §5.2.
-func rejectedFacts(facts []model.Fact) []model.Fact {
-	out := make([]model.Fact, 0, len(facts))
-	for _, f := range facts {
-		switch f.Kind {
-		case "vuln", "cred":
-			if f.Status == "rejected" {
-				out = append(out, f)
-			}
-		}
+// viewOf narrows a ledger review into the record a report carries. The actor is
+// derived from the record itself: a verifier run is named as such, anything else
+// is the operator.
+func viewOf(r model.Review) *ReviewRecord {
+	by := "operator"
+	if r.VerifierRun != "" {
+		by = "verifier"
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	return &ReviewRecord{
+		Verdict: r.Verdict, Notes: r.Notes, ClaimVersion: r.ClaimVersion,
+		At: r.CreatedAt, By: by, VerifierRun: r.VerifierRun,
+	}
 }
 
-func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope string, instructions []model.Instruction, reviewsDisabled bool) error {
+func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope string, instructions []model.Instruction) error {
 	reviews := reviewsByFact(db.Reviews)
-	s := snapshot{Scope: scope, Goals: db.Goals, ReviewsDisabled: reviewsDisabled}
+	s := snapshot{Scope: scope, Goals: db.Goals}
 	for _, in := range instructions {
 		s.Instructions = append(s.Instructions, instructionView{
 			ID: in.ID, Version: in.Version, IntentID: in.IntentID, Text: in.Text,
@@ -653,20 +597,12 @@ func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope 
 	for _, f := range reportable(db.Facts) {
 		v := factView{
 			ID: f.ID, ClaimVersion: f.ClaimVersion, Kind: f.Kind, Title: f.Title, Summary: f.Summary,
-			Doc: f.Doc, Status: f.Status, Severity: f.Severity,
-			Evidence: evidence[f.ID], Refs: f.Refs,
+			Doc: f.Doc, Evidence: evidence[f.ID], Refs: f.Refs,
 		}
 		if r, ok := model.LatestReviewForClaim(f, reviews[f.ID]); ok {
 			v.Review = viewOf(r)
 		}
 		s.Facts = append(s.Facts, v)
-	}
-	for _, f := range rejectedFacts(db.Facts) {
-		v := rejectedView{ID: f.ID, Kind: f.Kind, Title: f.Title, Summary: f.Summary}
-		if r, ok := model.LatestReviewForClaim(f, reviews[f.ID]); ok {
-			v.Review = viewOf(r)
-		}
-		s.Rejected = append(s.Rejected, v)
 	}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -709,7 +645,7 @@ const (
 
 // EvidenceIssue is one reason a report could not carry a cited proof. FactIDs
 // names every conclusion that rests on the broken evidence, so the operator can
-// fix (or reject) the right facts without reading the report writer's log.
+// fix or withdraw the right facts without reading the report writer's log.
 type EvidenceIssue struct {
 	Evidence string   `json:"evidence,omitempty"`
 	URI      string   `json:"uri,omitempty"`
@@ -831,7 +767,7 @@ func (g *Generator) preflight() error {
 		return fmt.Errorf("还没有可写进报告的结论（vuln / cred）")
 	}
 	// Checked here, synchronously, so the operator sees it as a 409 instead of
-	// a line in the server log while the request returns 202 (D45).
+	// a line in the server log while the request returns 202.
 	missing, conflicts := EvidenceIssues(g.CaseRoot, db)
 	if len(conflicts) > 0 {
 		return digestConflictError(issueTexts(conflicts))
@@ -853,21 +789,21 @@ func issueTexts(issues []EvidenceIssue) []string {
 // missingEvidenceError is the one sentence both the preflight and the copy path
 // say, so the operator gets the same two ways out wherever they hit it.
 func missingEvidenceError(missing []string) error {
-	return fmt.Errorf("证据原件不在，报告不能出：%s；补回文件，或把对应事实判为不成立（review reject）后再出报告",
+	return fmt.Errorf("证据原件不在，报告不能出：%s；补回文件，或撤回对应事实后再出报告",
 		strings.Join(missing, "；"))
 }
 
 // digestConflictError refuses a report whose cited bytes no longer hash to the
 // ledger's digest. It names the evidence id and address, and it does not offer
 // "restore the working file" as the way out: the preserved proof itself is what
-// changed, so the operator must restore the original bytes (or reject the fact).
+// changed, so the operator must restore the original bytes (or withdraw the fact).
 func digestConflictError(conflicts []string) error {
-	return fmt.Errorf("%w，报告不能出：%s；保全副本已被改动，需从备份恢复该原件（不要用工作路径的新内容顶替），或把对应事实判为不成立（review reject）后再出报告",
+	return fmt.Errorf("%w，报告不能出：%s；保全副本已被改动，需从备份恢复该原件（不要用工作路径的新内容顶替），或撤回对应事实后再出报告",
 		evidence.ErrDigestMismatch, strings.Join(conflicts, "；"))
 }
 
 // ReadMeta loads one report's index from disk. The directory is the record;
-// there is no reports table to drift away from it (docs/08, D26).
+// there is no reports table to drift away from it.
 func ReadMeta(dir string) (Meta, error) {
 	b, err := os.ReadFile(filepath.Join(dir, MetaFile))
 	if err != nil {
@@ -898,11 +834,4 @@ func List(caseRoot string) []Meta {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
-}
-
-func head(in []string, n int) []string {
-	if len(in) <= n {
-		return in
-	}
-	return in[:n]
 }

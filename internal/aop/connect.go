@@ -1,16 +1,22 @@
 package aop
 
 // The management RPCs are Connect unary calls. Over HTTP/1.1 the harness serves
-// them as plain JSON (the browser console and `agent/connectrpc` examples use
+// them as Connect JSON (the browser console and `agent/connectrpc` examples use
 // the same transport), so the control plane can read canonical session history,
 // list a session's native commands, reset a session and push a config without
 // linking the whole harness module or opening a second AOP stream.
 //
 // This file is deliberately separate from client.go: the WebSocket client above
 // is the execution path (turns, events, PTY), while these calls are reads and
-// one bounded config write. Request fields are the proto JSON names
-// (lowerCamelCase); a rejection is a Connect error response, not a broken
-// document, and is surfaced with the host's own code and message.
+// one bounded config write. Requests and responses are the vendored generated
+// RPC messages (internal/aop/types) encoded with protojson — the codec Connect
+// JSON uses — so a harness field change is caught by the vendoring gate instead
+// of a hand-copied field name. ListEvents decodes the generated response and
+// re-marshals each event, because callers relay that proto JSON onwards (history
+// JSONL for /resume, the observation projection, the console); the message shape
+// is generated, the payload stays the harness's own JSON. A rejection is a
+// Connect error response, not a broken document, and is surfaced with the host's
+// own code and message.
 
 import (
 	"bytes"
@@ -20,8 +26,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/kksty/saker/internal/aop/pb"
+	types "github.com/kksty/saker/internal/aop/types"
 )
 
 // Connect paths. They are the generated service names from
@@ -90,7 +102,9 @@ type SessionEvents struct {
 
 // SessionEvent is one delivered event. The event payload stays raw JSON for the
 // caller to relay: it is the harness's proto JSON, and rebuilding a second
-// projection here would drift from the session store.
+// projection here would drift from the session store. It was decoded from the
+// generated ListEvents response and re-marshalled, so the document is still the
+// harness's own field set, not a hand-written subset.
 type SessionEvent struct {
 	Cursor string          `json:"cursor"`
 	Event  json.RawMessage `json:"event"`
@@ -120,94 +134,31 @@ type SessionReset struct {
 // its effective runtime; explicit values probe a candidate connection without
 // saving it, which is what the settings page's "test" button needs.
 type LLMProbe struct {
-	ProfileID string `json:"profileId,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	BaseURL   string `json:"baseUrl,omitempty"`
-	APIKey    string `json:"apiKey,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Proxy     string `json:"proxy,omitempty"`
+	ProfileID string
+	Provider  string
+	BaseURL   string
+	APIKey    string
+	Model     string
+	Proxy     string
 }
 
 // LLMProbeResult is the host's TestLLM answer.
 type LLMProbeResult struct {
-	OK        bool   `json:"ok"`
-	Provider  string `json:"provider,omitempty"`
-	Model     string `json:"model,omitempty"`
-	LatencyMS int64  `json:"latencyMs,omitempty"`
-	Reply     string `json:"reply,omitempty"`
-	Error     string `json:"error,omitempty"`
-}
-
-// UnmarshalJSON reads the host's TestLLM answer tolerantly. The host serves
-// Connect's JSON through protojson, which writes 64-bit integers as decimal
-// strings — {"latencyMs":"1608"} — so decoding the field as a plain int64 failed
-// on every real answer. encoding/json then discarded the whole document, and a
-// cosmetic latency field turned the host's definite verdict (provider, served
-// model, its own error text) into "the probe could not be read", which made the
-// settings page fall back to a second, different probe.
-//
-// A value the console cannot read is therefore 0, never an error: no field of a
-// probe answer may invalidate the rest of it.
-func (r *LLMProbeResult) UnmarshalJSON(raw []byte) error {
-	var wire struct {
-		OK        bool    `json:"ok"`
-		Provider  string  `json:"provider"`
-		Model     string  `json:"model"`
-		LatencyMS flexInt `json:"latencyMs"`
-		Reply     string  `json:"reply"`
-		Error     string  `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return err
-	}
-	*r = LLMProbeResult{
-		OK:        wire.OK,
-		Provider:  wire.Provider,
-		Model:     wire.Model,
-		LatencyMS: int64(wire.LatencyMS),
-		Reply:     wire.Reply,
-		Error:     wire.Error,
-	}
-	return nil
-}
-
-// flexInt is a 64-bit integer written either as protojson writes it (a decimal
-// string) or as a hand-built document may write it (a number). A unit suffix
-// ("1608ms") is dropped rather than rejected, and anything unreadable is 0.
-type flexInt int64
-
-func (v *flexInt) UnmarshalJSON(raw []byte) error {
-	*v = 0
-	text := strings.TrimSpace(string(raw))
-	if text == "" || text == "null" {
-		return nil
-	}
-	text = strings.TrimSpace(strings.Trim(text, `"`))
-	end := 0
-	for end < len(text) {
-		c := text[end]
-		if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
-			end++
-			continue
-		}
-		break
-	}
-	if end == 0 {
-		return nil
-	}
-	if n, err := strconv.ParseFloat(text[:end], 64); err == nil {
-		*v = flexInt(int64(n))
-	}
-	return nil
+	OK        bool
+	Provider  string
+	Model     string
+	LatencyMS int64
+	Reply     string
+	Error     string
 }
 
 // LLMModels is the host's ListModels answer. Supported=false means the provider
 // has no catalogue endpoint; that is not an error.
 type LLMModels struct {
-	OK        bool     `json:"ok"`
-	Supported bool     `json:"supported"`
-	Models    []string `json:"models,omitempty"`
-	Error     string   `json:"error,omitempty"`
+	OK        bool
+	Supported bool
+	Models    []string
+	Error     string
 }
 
 // ConnectJSON posts one Connect unary request and decodes its JSON answer. A
@@ -216,7 +167,7 @@ type LLMModels struct {
 // rewrites statuses cannot turn a refusal into a zero value.
 func (c *Client) ConnectJSON(ctx context.Context, service, method string, in, out any) error {
 	path := "/" + service + "/" + method
-	body, err := json.Marshal(in)
+	body, err := marshalConnectDocument(in)
 	if err != nil {
 		return fmt.Errorf("aop: %s 请求无法编码：%w", method, err)
 	}
@@ -252,10 +203,32 @@ func (c *Client) ConnectJSON(ctx context.Context, service, method string, in, ou
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("aop: %s 回复不是 JSON：%w", method, err)
+	if err := unmarshalConnectDocument(raw, out); err != nil {
+		return fmt.Errorf("aop: %s 回复无法解码：%w", method, err)
 	}
 	return nil
+}
+
+// marshalConnectDocument encodes one Connect unary request: generated protocol
+// messages go through protojson (Connect's JSON codec), a plain value falls back
+// to encoding/json for callers that hand-build a document.
+func marshalConnectDocument(in any) ([]byte, error) {
+	if message, ok := in.(proto.Message); ok {
+		return protojson.Marshal(message)
+	}
+	return json.Marshal(in)
+}
+
+// unmarshalConnectDocument decodes one Connect unary answer. A generated message
+// is decoded with protojson and unknown fields are discarded: this process is
+// built together with the harness checkout, so a field it does not know means
+// the binary pair drifted — the vendoring gate reports that — and a read path
+// should still use the fields it does know.
+func unmarshalConnectDocument(raw []byte, out any) error {
+	if message, ok := out.(proto.Message); ok {
+		return protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(raw, message)
+	}
+	return json.Unmarshal(raw, out)
 }
 
 // decodeConnectError extracts {"code","message"} from a Connect JSON error
@@ -278,32 +251,49 @@ func decodeConnectError(raw []byte) (code, message string) {
 	return code, message
 }
 
+// SessionCreatedAt returns the Hub's creation timestamp for exactly this session.
+func (c *Client) SessionCreatedAt(ctx context.Context, sessionID string) (time.Time, error) {
+	request := &types.GetSessionRequest{SessionId: sessionID}
+	var response types.GetSessionResponse
+	if err := c.ConnectJSON(ctx, connectSessionService, "GetSession", request, &response); err != nil {
+		return time.Time{}, err
+	}
+	record := response.GetSession()
+	if record.GetSession().GetId() != sessionID || record.GetCreatedAt() == nil {
+		return time.Time{}, errors.New("aop: GetSession 未返回匹配的会话与创建时间")
+	}
+	return record.GetCreatedAt().AsTime(), nil
+}
+
 // Events reads canonical history for one session, after a cursor. The control
 // plane relays these events read-only; it never dispatches or replays them.
 func (c *Client) Events(ctx context.Context, sessionID, afterCursor string, limit int) (*SessionEvents, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, errors.New("aop: ListEvents 缺少 session_id")
 	}
-	request := map[string]any{"sessionId": sessionID}
-	if strings.TrimSpace(afterCursor) != "" {
-		request["afterCursor"] = afterCursor
-	}
+	request := &pb.ListEventsRequest{SessionId: sessionID, AfterCursor: strings.TrimSpace(afterCursor)}
 	if limit > 0 {
-		request["limit"] = limit
+		request.Limit = uint32(limit)
 	}
-	var out struct {
-		Events []struct {
-			Cursor string          `json:"cursor"`
-			Event  json.RawMessage `json:"event"`
-		} `json:"events"`
-		NextCursor string `json:"nextCursor"`
-	}
-	if err := c.ConnectJSON(ctx, connectSessionService, "ListEvents", request, &out); err != nil {
+	var response pb.ListEventsResponse
+	if err := c.ConnectJSON(ctx, connectSessionService, "ListEvents", request, &response); err != nil {
 		return nil, err
 	}
-	page := &SessionEvents{NextCursor: out.NextCursor, Events: make([]SessionEvent, 0, len(out.Events))}
-	for _, item := range out.Events {
-		page.Events = append(page.Events, SessionEvent{Cursor: item.Cursor, Event: item.Event})
+	next := response.GetNextCursor()
+	if next != "" && next == afterCursor {
+		return nil, errors.New("aop: ListEvents 返回的游标未推进")
+	}
+	page := &SessionEvents{NextCursor: next, Events: make([]SessionEvent, 0, len(response.GetEvents()))}
+	for _, delivery := range response.GetEvents() {
+		event := json.RawMessage("null")
+		if payload := delivery.GetEvent(); payload != nil {
+			encoded, err := protojson.Marshal(payload)
+			if err != nil {
+				return nil, fmt.Errorf("aop: ListEvents 事件无法编码：%w", err)
+			}
+			event = encoded
+		}
+		page.Events = append(page.Events, SessionEvent{Cursor: delivery.GetCursor(), Event: event})
 	}
 	return page, nil
 }
@@ -313,16 +303,21 @@ func (c *Client) Commands(ctx context.Context, sessionID string) ([]SessionComma
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, errors.New("aop: ListCommands 缺少 session_id")
 	}
-	var out struct {
-		Commands []SessionCommand `json:"commands"`
-	}
-	if err := c.ConnectJSON(ctx, connectSessionService, "ListCommands", map[string]any{"sessionId": sessionID}, &out); err != nil {
+	request := &types.ListCommandsRequest{SessionId: sessionID}
+	var response types.ListCommandsResponse
+	if err := c.ConnectJSON(ctx, connectSessionService, "ListCommands", request, &response); err != nil {
 		return nil, err
 	}
-	if out.Commands == nil {
-		return []SessionCommand{}, nil
+	commands := make([]SessionCommand, 0, len(response.GetCommands()))
+	for _, command := range response.GetCommands() {
+		commands = append(commands, SessionCommand{
+			Name:        command.GetName(),
+			Aliases:     command.GetAliases(),
+			Usage:       command.GetUsage(),
+			Description: command.GetDescription(),
+		})
 	}
-	return out.Commands, nil
+	return commands, nil
 }
 
 // ResetSession replaces a session with a fresh one on the same node. The
@@ -330,74 +325,93 @@ func (c *Client) Commands(ctx context.Context, sessionID string) ([]SessionComma
 // replays the receipt instead of opening a second session. The old session must
 // still be known to the host (a NOT_FOUND rejection is returned as such).
 func (c *Client) ResetSession(ctx context.Context, requestID, sessionID, newSessionID, title string) (SessionReset, error) {
-	request := map[string]any{"requestId": requestID, "sessionId": sessionID}
-	if strings.TrimSpace(newSessionID) != "" {
-		request["newSessionId"] = newSessionID
+	request := &types.ResetSessionRequest{
+		RequestId: requestID, SessionId: sessionID, NewSessionId: newSessionID, Title: title,
 	}
-	if strings.TrimSpace(title) != "" {
-		request["title"] = title
-	}
-	var out struct {
-		RequestID string `json:"requestId"`
-		Accepted  *struct {
-			Previous struct {
-				ID string `json:"id"`
-			} `json:"previous"`
-			Current struct {
-				Session struct {
-					ID string `json:"id"`
-				} `json:"session"`
-			} `json:"current"`
-		} `json:"accepted"`
-		Rejected *struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"rejected"`
-	}
+	var response types.ResetSessionResponse
 	outcome := SessionReset{RequestID: requestID}
-	if err := c.ConnectJSON(ctx, connectSessionService, "ResetSession", request, &out); err != nil {
+	if err := c.ConnectJSON(ctx, connectSessionService, "ResetSession", request, &response); err != nil {
 		return outcome, err
 	}
-	if out.Rejected != nil {
-		outcome.Code, outcome.Message = out.Rejected.Code, out.Rejected.Message
-		return outcome, &ConnectError{RPC: "ResetSession", Code: out.Rejected.Code, Message: out.Rejected.Message, Status: http.StatusOK}
+	if rejected := response.GetRejected(); rejected != nil {
+		outcome.Code, outcome.Message = rejected.GetCode(), rejected.GetMessage()
+		return outcome, &ConnectError{RPC: "ResetSession", Code: outcome.Code, Message: outcome.Message, Status: http.StatusOK}
 	}
-	if out.Accepted == nil {
+	accepted := response.GetAccepted()
+	if accepted == nil {
 		return outcome, errors.New("aop: ResetSession 回复既没有 accepted 也没有 rejected")
 	}
 	outcome.Accepted = true
-	outcome.Previous = out.Accepted.Previous.ID
-	outcome.Current = out.Accepted.Current.Session.ID
+	outcome.Previous = accepted.GetPrevious().GetId()
+	outcome.Current = accepted.GetCurrent().GetSession().GetId()
 	return outcome, nil
 }
 
 // ProbeLLM runs the host's own lightweight inference probe. An explicit
 // candidate connection is tested without saving it.
 func (c *Client) ProbeLLM(ctx context.Context, probe LLMProbe) (LLMProbeResult, error) {
-	var out LLMProbeResult
-	if err := c.ConnectJSON(ctx, connectConfigService, "TestLLM", probe, &out); err != nil {
-		return out, err
+	request := &types.LLMProbeRequest{
+		ProfileId: probe.ProfileID, Provider: probe.Provider, BaseUrl: probe.BaseURL,
+		ApiKey: probe.APIKey, Model: probe.Model, Proxy: probe.Proxy,
 	}
-	return out, nil
+	var response types.LLMProbeResult
+	if err := c.ConnectJSON(ctx, connectConfigService, "TestLLM", request, &response); err != nil {
+		return LLMProbeResult{}, err
+	}
+	return LLMProbeResult{
+		OK:        response.GetOk(),
+		Provider:  response.GetProvider(),
+		Model:     response.GetModel(),
+		LatencyMS: response.GetLatencyMs(),
+		Reply:     response.GetReply(),
+		Error:     response.GetError(),
+	}, nil
 }
 
 // ListModels asks the host's endpoint for its catalogue.
 func (c *Client) ListModels(ctx context.Context, probe LLMProbe) (LLMModels, error) {
-	var out LLMModels
-	if err := c.ConnectJSON(ctx, connectConfigService, "ListModels", probe, &out); err != nil {
-		return out, err
+	request := &types.LLMProbeRequest{
+		ProfileId: probe.ProfileID, Provider: probe.Provider, BaseUrl: probe.BaseURL,
+		ApiKey: probe.APIKey, Model: probe.Model, Proxy: probe.Proxy,
 	}
-	return out, nil
+	var response types.ListModelsResult
+	if err := c.ConnectJSON(ctx, connectConfigService, "ListModels", request, &response); err != nil {
+		return LLMModels{}, err
+	}
+	return LLMModels{
+		OK:        response.GetOk(),
+		Supported: response.GetSupported(),
+		Models:    response.GetModels(),
+		Error:     response.GetError(),
+	}, nil
 }
 
 // UpdateConfig pushes one shared configuration document (llm/agent/traffic) and
 // returns the host's view. Product sections (mcp/search/guardrail/jev) are not
 // shared: they are read by the scan node from its own file, so they are not
 // pushed here.
+//
+// The document is a map because callers build it from the operator's settings;
+// it is decoded into the generated cyber.config.DistributeConfig before it is
+// sent, so a section or field the harness does not define fails here with the
+// field named instead of being pushed and silently ignored. The host's view is
+// returned as the same proto JSON shape the endpoint answered with.
 func (c *Client) UpdateConfig(ctx context.Context, config map[string]any) (json.RawMessage, error) {
-	var out json.RawMessage
-	if err := c.ConnectJSON(ctx, connectConfigService, "UpdateConfig", map[string]any{"config": config}, &out); err != nil {
+	document, err := json.Marshal(map[string]any{"config": config})
+	if err != nil {
+		return nil, fmt.Errorf("aop: UpdateConfig 请求无法编码：%w", err)
+	}
+	request := &types.UpdateConfigRequest{}
+	if err := (protojson.UnmarshalOptions{}).Unmarshal(document, request); err != nil {
+		return nil, fmt.Errorf("aop: UpdateConfig 请求不符合 cyber.config.DistributeConfig：%w", err)
+	}
+	var response types.UpdateConfigResponse
+	if err := c.ConnectJSON(ctx, connectConfigService, "UpdateConfig", request, &response); err != nil {
 		return nil, err
 	}
-	return out, nil
+	view, err := protojson.Marshal(&response)
+	if err != nil {
+		return nil, fmt.Errorf("aop: UpdateConfig 回复无法编码：%w", err)
+	}
+	return view, nil
 }

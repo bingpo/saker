@@ -52,9 +52,28 @@ func TestTimeoutIsRecordedAsAWatchdogCause(t *testing.T) {
 		t.Fatalf("exit reason = %q", r.ExitReason)
 	}
 	// A timeout is our policy, not the executor's failure: the direction goes
-	// back to pending and is held, so it cannot re-dispatch itself forever.
+	// back to pending stamped by the watchdog, so it cannot re-dispatch itself
+	// forever.
 	got, ok := st.GetIntent(in.ID)
-	if !ok || got.Status != model.StatusPending || !got.Hold {
+	if !ok || got.Status != model.StatusPending || got.StoppedBy != model.StopActorWatchdog || got.StoppedReason == "" {
 		t.Fatalf("intent after timeout = %+v", got)
 	}
+
+	// The watchdog stamp keeps the automatic paths away: a scheduler tick and
+	// the redispatch sweep must both leave the direction alone. Only an
+	// explicit retry clears the stop.
+	before := len(st.Runs())
+	s.pump()
+	s.redispatchAfterCancel(runID, in.ID)
+	time.Sleep(150 * time.Millisecond)
+	if runs := len(st.Runs()); runs != before {
+		t.Fatalf("an automatic path restarted a timed-out direction: %d -> %d runs", before, runs)
+	}
+	if _, err := s.RetryIntent(in.ID, "换预算再试", false); err != nil {
+		t.Fatalf("retry after timeout: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		got, ok := st.GetIntent(in.ID)
+		return ok && got.Status == model.StatusRunning && got.StoppedBy == "" && got.StoppedReason == ""
+	})
 }

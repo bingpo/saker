@@ -375,11 +375,10 @@ test('wrapText keeps Latin words whole, breaks CJK, caps lines and ellipsises', 
 // --- relation encoding ---------------------------------------------------
 //
 // edgeStyle is the one contract the painter and the legend describe: solid blue
-// is the hard gate, a blocked gate is dotted red, and a reviewing direction's
-// produced-fact edge is dashed and teal so a solid blue line can only mean one
-// thing. These are pure assertions on that contract; `paint` calls the same
-// function and the painter picks the exact dash pattern (dotted for a blocked
-// gate, long dashes for live execution).
+// is the mounted-fact edge, a non-standing mounted-fact edge is dotted red, and
+// pre-run / waiting / parked intent edges are dashed while done stays solid.
+// `paint` calls the same function and picks the exact dash pattern (dotted for
+// a blocked gate, long dashes for live execution).
 
 function relation(over: Partial<GraphEdge> = {}): GraphEdge {
   return { id: 'e', source: 'f:x', target: 's:in_x', kind: 'premise', ...over }
@@ -399,72 +398,28 @@ test('a normal (satisfied) premise stays the solid hard-gate blue', () => {
   assert.equal(style.color, EDGE_COLORS.premise)
 })
 
-test('a reviewing intent has its own verification hue and a dashed edge', () => {
-  const reviewing = edgeStyle(relation({ kind: 'intent', status: 'reviewing' }))
-  assert.equal(reviewing.dashed, true)
-  assert.equal(reviewing.color, INTENT_COLORS.reviewing)
-  assert.equal(INTENT_COLORS.reviewing, CANVAS.review)
-  // The whole point: "复核中" must not read as a necessary-premise gate, and it
-  // must not read as a finished (green) direction either.
-  assert.notEqual(INTENT_COLORS.reviewing, EDGE_COLORS.premise)
-  assert.notEqual(INTENT_COLORS.reviewing, INTENT_COLORS.done)
-  assert.notEqual(INTENT_COLORS.reviewing, CANVAS.info)
-  // Running uses marching dashes painted from the live animation, not the
-  // static dashed family; its colour is the one red in the picture.
-  const running = edgeStyle(relation({ kind: 'intent', status: 'running' }))
-  assert.equal(running.dashed, false)
-  assert.equal(running.color, INTENT_COLORS.running)
-})
-
-test('a step in review is not coloured like the premise gate', () => {
-  const node: GraphNode = {
-    id: 's:in_review',
-    type: 'step',
-    label: '等待复核的意图',
-    status: 'reviewing',
-    x: 0,
-    y: 0,
-    vx: 0,
-    vy: 0,
-    degree: 2,
-    w: 40,
-    h: 10,
-    depth: 3,
-  }
-  // nodeColor is the painter's single choice; the legend imports the same table.
-  assert.equal(nodeColor(node), INTENT_COLORS.reviewing)
-  assert.notEqual(nodeColor(node), EDGE_COLORS.premise)
-})
-
 test('the blocked flag only dashes the premise it belongs to', () => {
   const done = edgeStyle(relation({ kind: 'intent', status: 'done', blocked: true }))
   assert.equal(done.dashed, false, 'a blocked flag must not leak into another relation')
   assert.equal(done.color, INTENT_COLORS.done)
 })
 
-test('every intent status has a colour; pre-run states share amber and review_failed is not claimed', () => {
+test('every intent status has a colour; pre-run states share amber', () => {
   const statuses = [
     'pending',
-    'claimed',
     'waiting',
     'running',
-    'reviewing',
     'done',
-    'failed',
-    'review_failed',
     'parked',
   ]
   for (const status of statuses) {
     assert.ok(INTENT_COLORS[status], `${status} must have a graph colour`)
   }
-  // Claiming and waiting for a child are both "not executing yet"; the panel
-  // labels separate them, but the graph deliberately keeps them in one family.
-  assert.equal(INTENT_COLORS.claimed, INTENT_COLORS.pending)
+  assert.equal(INTENT_COLORS.claimed, undefined)
+  assert.equal(INTENT_COLORS.failed, undefined)
+  // Waiting and pending are both "not executing yet"; the panel labels separate
+  // them, while the graph keeps them in one amber family.
   assert.equal(INTENT_COLORS.waiting, INTENT_COLORS.pending)
-  // The old map painted claimed and review_failed with the same orange; a
-  // rejected review must not look like a direction that just got claimed.
-  assert.notEqual(INTENT_COLORS.review_failed, INTENT_COLORS.claimed)
-  assert.notEqual(INTENT_COLORS.review_failed, INTENT_COLORS.pending)
 })
 
 test('a waiting direction is amber, not the parked grey', () => {
@@ -486,15 +441,14 @@ test('a waiting direction is amber, not the parked grey', () => {
   assert.notEqual(nodeColor(node), INTENT_COLORS.parked)
 })
 
-// The confusion this fixes: a direction stopped by the commander/operator was
-// painted with the same purple as a failed attempt. Held directions now have
-// their own hue, so "被叫停" and "真失败" are separable at a glance.
-test('an explicitly stopped direction is not painted as a failed one', () => {
+// A stopped pending direction (stopped_by or last-run failure) takes its own
+// hue instead of looking like plain queued pending work.
+test('a stopped pending direction is painted distinct from plain pending', () => {
   const stopped: GraphNode = {
     id: 's:in_stopped',
     type: 'step',
     label: '已停止的意图',
-    status: 'failed',
+    status: 'pending',
     stopped: true,
     x: 0,
     y: 0,
@@ -507,25 +461,21 @@ test('an explicitly stopped direction is not painted as a failed one', () => {
   }
   assert.ok(INTENT_COLORS.stopped, 'stopped needs its own graph colour')
   assert.equal(nodeColor(stopped), INTENT_COLORS.stopped)
-  assert.notEqual(nodeColor(stopped), INTENT_COLORS.failed)
+  assert.notEqual(nodeColor(stopped), INTENT_COLORS.pending)
 
-  const failed: GraphNode = { ...stopped, id: 's:in_failed', stopped: false }
-  assert.equal(nodeColor(failed), INTENT_COLORS.failed)
+  const plain: GraphNode = { ...stopped, id: 's:in_pending', stopped: false }
+  assert.equal(nodeColor(plain), INTENT_COLORS.pending)
 
-  // The produced edge follows the direction it stands for; a stop is terminal,
-  // so it keeps a solid line.
-  const edge = edgeStyle(relation({ kind: 'intent', status: 'failed', stopped: true }))
+  const edge = edgeStyle(relation({ kind: 'intent', status: 'pending', stopped: true }))
   assert.equal(edge.color, INTENT_COLORS.stopped)
-  assert.equal(edge.dashed, false)
+  assert.equal(edge.dashed, true)
 })
 
-test('pre-run and waiting intent edges are dashed, not solid', () => {
-  for (const status of ['pending', 'claimed', 'waiting'] as const) {
+test('pre-run, waiting and parked intent edges are dashed; done is solid', () => {
+  for (const status of ['pending', 'waiting', 'parked'] as const) {
     assert.equal(edgeStyle(relation({ kind: 'intent', status })).dashed, true, status)
   }
-  // Terminal states keep a solid produced edge.
   assert.equal(edgeStyle(relation({ kind: 'intent', status: 'done' })).dashed, false)
-  assert.equal(edgeStyle(relation({ kind: 'intent', status: 'review_failed' })).dashed, false)
 })
 
 test('graph colors adopt semantic theme tokens without changing relation encoding', () => {
@@ -554,10 +504,9 @@ test('no accidental duplicate colour inside one channel', () => {
   // variants are deliberate, but the literal values must stay distinct).
   const edgeColors = Object.values(EDGE_COLORS)
   assert.equal(new Set(edgeColors).size, edgeColors.length, 'two relations share a colour')
-  // Intent families: the three pre-run states are one deliberate amber family;
-  // every other status is its own hue. `stopped` is the held pseudo-status and
-  // must not borrow `failed` (or any other family).
-  const families = ['pending', 'running', 'reviewing', 'done', 'failed', 'stopped', 'review_failed', 'parked'].map(
+  // Intent families: pending/waiting share amber; running, done, stopped and
+  // parked each keep their own distinct hue.
+  const families = ['pending', 'running', 'done', 'stopped', 'parked'].map(
     (status) => INTENT_COLORS[status],
   )
   assert.equal(new Set(families).size, families.length, 'two intent families share a colour')

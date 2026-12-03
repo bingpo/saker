@@ -26,7 +26,6 @@ before(async () => {
   api.children = async () => []
   api.intentUsage = async () => null
   api.intentReadiness = async () => null
-  api.premisePolicy = async () => ({mode: 'recorded'})
   Object.defineProperty(globalThis, 'window', {configurable: true, value: {
     location: {pathname: '/p/fixture/', search: '', hash: ''},
     setInterval, clearInterval,
@@ -95,7 +94,7 @@ test('a newer context version with unchanged contents advances the save token an
 })
 
 test('switching graph nodes retires the previous fact detail while the next request is pending', async () => {
-  const fact = (id: string) => ({id, title: id, kind: 'note', status: 'unverified', confidence: 'observed', created_at: ''})
+  const fact = (id: string) => ({id, title: id, kind: 'note', declared_confidence: 'observed', created_at: ''})
   api.fact = async (id: string) => id === 'a'
     ? {fact: fact(id), evidence: [{id: 'e_a', name: 'proof-for-a', uri: 'a.txt'}], reviews: []}
     : new Promise(() => {})
@@ -112,7 +111,7 @@ test('switching graph nodes retires the previous fact detail while the next requ
 })
 
 test('the node panel renders at the shared dock width and exposes its resize handle', async () => {
-  const fact = {id: 'a', title: 'a', kind: 'note', status: 'unverified', confidence: 'observed', created_at: ''}
+  const fact = {id: 'a', title: 'a', kind: 'note', declared_confidence: 'observed', created_at: ''}
   api.fact = async () => ({fact, evidence: [], reviews: []})
   const dock = {width: 520, min: 300, max: 760, resizing: false, onResizeStart() {}, onResizeKey() {}}
   const props = {

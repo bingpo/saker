@@ -2,19 +2,54 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
+	"github.com/kksty/saker/internal/evidence"
 	"github.com/kksty/saker/internal/ledger"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
 
+// goalEvidenceProblem is the goal-completion evidence rule: the first problem
+// with the cited facts, in citation order. A goal may only be closed on facts
+// that exist, stand (not withdrawn), are assertions rather than notes, and carry
+// their own evidence whose registered originals still hash to their digest. An
+// empty result means the receipt can be written. This is not premise admission:
+// mounting a fact never runs it, closing a goal on it does.
+func (s *Server) goalEvidenceProblem(factIDs []string) string {
+	for _, id := range factIDs {
+		f, ok := s.Store.FactByID(id)
+		if !ok {
+			return fmt.Sprintf("引用事实 %s 不存在", id)
+		}
+		if f.Unusable() {
+			return fmt.Sprintf("引用事实 %s 已撤回，不能支持目标达成", id)
+		}
+		if !model.ReviewableKind(f.Kind) {
+			return fmt.Sprintf("引用事实 %s 是线索（%s），不能支持目标达成", id, f.Kind)
+		}
+		if len(f.EvidenceIDs) == 0 {
+			return fmt.Sprintf("引用事实 %s 没有证据，不能支持目标达成", id)
+		}
+		for _, eid := range f.EvidenceIDs {
+			e, exists := s.Store.EvidenceByID(eid)
+			if !exists || !store.EvidenceVerifiable(e) {
+				return fmt.Sprintf("引用事实 %s 的原件 %s 不在账本里或没有保全摘要", id, eid)
+			}
+			if err := evidence.Verify(s.CaseRoot, e); err != nil {
+				return fmt.Sprintf("引用事实 %s 的原件 %s 校验失败：%v", id, eid, err)
+			}
+		}
+	}
+	return ""
+}
+
 // completeGoal is the commander's evidence-gated close. The operator's
 // POST /api/goals/{id}/met pins by hand; this one enforces the same rule the
-// decider always had: cite facts, at least one with evidence, and a vuln/cred
-// citation needs a verified fact (D55, D78). It also requires the one-line
-// reason (note), because the ledger and the console have to be able to answer
-// "why is this met" long after the commander's session is gone (D96).
+// decider always had: cite facts that stand and carry their own evidence, plus
+// the one-line reason (note), because the ledger and the console have to be
+// able to answer "why is this met" long after the commander's session is gone.
 func (s *Server) completeGoal(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
@@ -25,12 +60,9 @@ func (s *Server) completeGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid json: "+err.Error())
 		return
 	}
-	if s.premisePolicy() == model.PremiseVerifiedOnly {
-		ready := s.readiness(s.Store.Snapshot(), model.Intent{FromFactIDs: req.From}, s.premisePolicy(), true)
-		if !ready.Ready {
-			writeErr(w, 400, "目标依据缺少当前证明或原件校验失败，请先核验")
-			return
-		}
+	if problem := s.goalEvidenceProblem(req.From); problem != "" {
+		writeErr(w, 400, "目标依据未通过证据校验，请先核验："+problem)
+		return
 	}
 	// A commander session reaches this route with its run identity attached by
 	// the auth gate; the operator's console does not. Recording which of the two
@@ -40,8 +72,7 @@ func (s *Server) completeGoal(w http.ResponseWriter, r *http.Request) {
 	if who, ok := identityOf(r); ok {
 		byRun = who.RunID
 	}
-	g, err := ledger.CompleteGoalByRunGate(s.Store, id, req.From, req.Note, byRun,
-		store.GoalGate{ReviewsOff: s.ReviewsDisabled()}, s.premisePolicy())
+	g, err := ledger.CompleteGoalByRun(s.Store, id, req.From, req.Note, byRun)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

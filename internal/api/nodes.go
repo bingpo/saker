@@ -79,6 +79,12 @@ func (s *Server) setNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if len(req.Nodes) == 0 {
+		if nodes, ok := s.Exec.(executor.NodeAware); ok && len(nodes.Nodes()) == 1 {
+			writeErr(w, http.StatusConflict, "单节点部署需要保留唯一的执行节点")
+			return
+		}
+	}
 	if err := s.Project.SetNodeBinding(req.Nodes, req.Default); err != nil {
 		writeErr(w, 400, err.Error())
 		return

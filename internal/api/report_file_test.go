@@ -117,11 +117,11 @@ func TestReportFileRefusesReportsThatFailedTheirChecks(t *testing.T) {
 	root := t.TempDir()
 	failed := report.Meta{
 		Status: report.StatusIncomplete,
-		Checks: []report.Check{{Rule: "fact_exists", Detail: "f_bogus"}, {Rule: "freshness", OK: true}},
+		Checks: []report.Check{{Rule: "fact_exists", Detail: "f_bogus"}, {Rule: "evidence_inside", OK: true}},
 	}
 	writeReportDir(t, root, "r-bad", failed, map[string]string{
 		"index.md":      "# 报告\n\n这条结论是编的\n",
-		"findings.json": `[{"fact":"f_bogus","verdict":"confirmed"}]`,
+		"findings.json": `[{"fact":"f_bogus","fact_claim_version":1,"title":"x","description":"d","reproduction":"r"}]`,
 		"checks.json":   `[{"rule":"fact_exists","ok":false}]`,
 	})
 	writeReportDir(t, root, "r-draft", report.Meta{Status: report.StatusDraft}, map[string]string{
@@ -142,7 +142,7 @@ func TestReportFileRefusesReportsThatFailedTheirChecks(t *testing.T) {
 		return rec
 	}
 
-	for _, rel := range []string{"index.md", "", "findings.json", "findings/f_x.md"} {
+	for _, rel := range []string{"index.md", "", "findings.json", "snapshot.json"} {
 		res := serve("r-bad", rel)
 		if res.Code != http.StatusConflict {
 			t.Fatalf("incomplete %q = %d %s, want 409", rel, res.Code, res.Body.String())
@@ -191,7 +191,7 @@ func TestReportFileRefusesReportsThatFailedTheirChecks(t *testing.T) {
 // once the ledger moved. The list says stale, so the file handler must agree.
 func TestReportFileRefusesStaleReport(t *testing.T) {
 	s, st, _ := newBatchServer(t, &batchExec{})
-	addVerifyFact(t, st, "vuln", "verified")
+	addVerifyFact(t, st, "vuln")
 	writeReportDir(t, s.CaseRoot, "r-stale", report.Meta{
 		Status:       report.StatusReady,
 		SourceDigest: "digest-of-an-older-ledger",
@@ -238,13 +238,18 @@ func TestReportFileRefusesStaleReport(t *testing.T) {
 	}
 }
 
-// A report written with earlier project documents stays on disk but is no longer deliverable.
+// A report written with earlier project documents stays on disk but is no longer
+// deliverable: the scope fingerprint it was written against no longer matches.
+// Elapsed time alone does not expire a report; only a content-digest difference
+// makes a ready report stale.
 func TestReportFileBecomesStaleAfterConstraintsChange(t *testing.T) {
 	s, _ := newBindingServer(t)
 	s.SetProjectSettings("Starting point", "Old constraints")
 	writeReportDir(t, s.CaseRoot, "r-scope", report.Meta{
 		Status: report.StatusReady, SourceDigest: s.contentDigest(), ScopeDigest: report.ScopeDigest(s.ReportScope()),
 	}, map[string]string{"index.md": "# Previous constraints"})
+	// An old report with no scope fingerprint is not expired by time: with no
+	// digest difference it stays deliverable.
 	writeReportDir(t, s.CaseRoot, "r-legacy-scope", report.Meta{
 		Status: report.StatusReady, SourceDigest: s.contentDigest(), CreatedAt: time.Now().Add(-time.Minute),
 	}, map[string]string{"index.md": "# Previous constraints"})
@@ -261,9 +266,10 @@ func TestReportFileBecomesStaleAfterConstraintsChange(t *testing.T) {
 			t.Fatalf("%s = %d %s", path, got.Code, got.Body.String())
 		}
 	}
-	for _, path := range []string{"/api/reports/r-scope/file", "/api/reports/r-legacy-scope/file"} {
-		if got := call(t, s, http.MethodGet, path, nil); got.Code != http.StatusConflict {
-			t.Fatalf("%s = %d %s", path, got.Code, got.Body.String())
-		}
+	if got := call(t, s, http.MethodGet, "/api/reports/r-scope/file", nil); got.Code != http.StatusConflict {
+		t.Fatalf("stale scope file = %d %s", got.Code, got.Body.String())
+	}
+	if got := call(t, s, http.MethodGet, "/api/reports/r-legacy-scope/file", nil); got.Code != http.StatusOK {
+		t.Fatalf("a ready report with no scope digest must not expire by time: %d %s", got.Code, got.Body.String())
 	}
 }

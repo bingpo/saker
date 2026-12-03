@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,14 +51,14 @@ type Runner struct {
 	// failed: its actions already count, and the next wake decides again on a
 	// fresh board with the same session (D91).
 	RoundTimeout time.Duration
+	// RetryBase is the wait before the first automatic retry of a round that did
+	// not deliver its input. It doubles with each further failure and never
+	// exceeds Heartbeat (retryBackoff). 0 means the 30s default; tests shorten it.
+	RetryBase time.Duration
 	// OnWake reports one commander round's reasons to the Phase 1 sidecar. It
 	// runs before the model call and must not block; nil disables it.
 	OnWake  func(reasons []string, heartbeat bool, promptBytes int)
 	LogPath string
-	// ReviewsOff reports the instance-level review switch. The commander prompt
-	// and the board projection use it: with review disabled there is no verdict
-	// to wait for, so unverified fact text is shown and may seed directions.
-	ReviewsOff func() bool
 	// DispatchReady gates rounds before spending tokens, preserving the actual
 	// execution/model failure for the operator. nil disables the gate.
 	DispatchReady func() error
@@ -143,6 +145,27 @@ type Runner struct {
 	now     func() time.Time
 	wake    chan string
 	started bool
+	// resched asks the loop to recompute its timer without buying a round: the
+	// commander's deadline changed while the loop was sleeping.
+	resched chan struct{}
+	// retryPending is "the loop owes one automatic retry". It is set only by a
+	// round the loop itself ran and that did not deliver its input (the round
+	// already moved retryAfter), and cleared when that retry has been attempted.
+	// A round that returned before the model (paused, host not ready) sets
+	// nothing, so a dead host is left to the heartbeat instead of a timer that
+	// fires at once, again and again.
+	retryPending bool
+	// retryFailures counts consecutive rounds that did not deliver. The backoff
+	// grows with it and resets with retryAfter.
+	retryFailures int
+	// deadlineAnnounced is the deadline instant the commander has already been
+	// woken for, or has seen as due in a round. A deadline is announced once per
+	// instant: moving it arms a new wake, and a quiet project is not woken in a
+	// loop for the same moment.
+	deadlineAnnounced time.Time
+	// done closes when the started loop has exited. Tests use Wait so a
+	// temporary ledger is not removed while the loop is still writing.
+	done chan struct{}
 	// activity is what the console's live card shows: the phase of the round
 	// in flight, not a guess reconstructed from the decision log.
 	activity     Activity
@@ -195,6 +218,7 @@ func NewRunner(st *store.Store, mem *state.File, logPath string) *Runner {
 		Heartbeat:    5 * time.Minute,
 		RoundTimeout: 15 * time.Minute,
 		wake:         make(chan string, 1),
+		resched:      make(chan struct{}, 1),
 	}
 	if st != nil {
 		// Continue a stall that began before this process started.
@@ -281,6 +305,20 @@ type Status struct {
 	// retired by D78). Kept because the console's bundle reads them; always 0.
 	SessionRounds  int `json:"session_rounds,omitempty"`
 	SessionDropped int `json:"session_dropped,omitempty"`
+	// Deadline is the time box the commander set for itself, when it has one.
+	Deadline *store.CommanderDeadline `json:"deadline,omitempty"`
+	// WaitingOperator is the structured form of "the goal is open, nothing is in
+	// flight and the next step is the operator's": the requests that wait and
+	// since when. The console shows it as the project's blocked state with its
+	// age instead of a bare "running"; it buys no round.
+	WaitingOperator *OperatorWait `json:"waiting_operator,omitempty"`
+}
+
+// OperatorWait names the requests a blocked project waits on and how long the
+// oldest of them has been waiting.
+type OperatorWait struct {
+	Requests []string  `json:"requests"`
+	Since    time.Time `json:"since"`
 }
 
 // Activity is the "what is it doing right now" record behind the graph's live
@@ -317,9 +355,15 @@ func (r *Runner) Status() Status {
 		return Status{Enabled: false}
 	}
 	pending := store.AttentionBatch{}
+	var deadline *store.CommanderDeadline
 	if r.Store != nil {
 		pending = r.Store.CommanderAttention()
+		if d, ok := r.Store.CommanderDeadline(); ok {
+			deadline = &d
+		}
 	}
+	// Store reads happen before the lock, like every other runner read.
+	waiting := r.operatorWait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	st := Status{
@@ -339,6 +383,8 @@ func (r *Runner) Status() Status {
 		PausedReason:    r.pauseReason,
 		Activity:        r.activity,
 		RunTokensHour:   hourlyRunTokens(r.Store, time.Now().Add(-time.Hour)),
+		Deadline:        deadline,
+		WaitingOperator: waiting,
 	}
 	if r.Heartbeat > 0 {
 		st.HeartbeatSeconds = int(r.Heartbeat / time.Second)
@@ -438,6 +484,8 @@ func (r *Runner) Resume() {
 	r.paused = false
 	r.selfPaused = false
 	r.retryAfter = time.Time{}
+	r.retryFailures = 0
+	r.retryPending = false
 	r.pauseReason = ""
 	r.idleRequested = false
 	r.mu.Unlock()
@@ -507,10 +555,30 @@ func (r *Runner) Start(ctx context.Context) {
 	}
 	r.started = true
 	r.startedAt = time.Now()
+	r.done = make(chan struct{})
+	done := r.done
 	r.mu.Unlock()
 	r.seedContext()
 	r.setActivity("idle", "等待第一次唤醒")
-	go r.loop(ctx)
+	go func() {
+		defer close(done)
+		r.loop(ctx)
+	}()
+}
+
+// Wait blocks until a started loop has exited. It is a no-op before Start and
+// is meant for tests and orderly shutdowns that need the loop's last ledger
+// write to finish before removing its storage.
+func (r *Runner) Wait() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	done := r.done
+	r.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // windowLocked is the window pressure is measured against: the harness's
@@ -593,40 +661,294 @@ func (r *Runner) seedContext() {
 	r.mu.Unlock()
 }
 
-func (r *Runner) loop(ctx context.Context) {
-	hb := r.Heartbeat
-	if hb <= 0 {
-		hb = 5 * time.Minute
+// waitKind says what the loop's timer was set for.
+type waitKind int
+
+const (
+	waitRetry waitKind = iota
+	waitDeadline
+	waitBeat
+)
+
+// wakeRetry is the loop's own retry of a round that did not deliver its input.
+// It is not forced: the journal still holds the undelivered demand, and only
+// that admits the round.
+const wakeRetry = "retry"
+
+// heartbeatInterval is the idle cadence the loop runs with.
+func (r *Runner) heartbeatInterval() time.Duration {
+	if r.Heartbeat > 0 {
+		return r.Heartbeat
 	}
-	tick := time.NewTicker(hb)
-	defer tick.Stop()
+	return 5 * time.Minute
+}
+
+// loop is the scheduler. Besides the wake channel it keeps exactly one timer,
+// set for whichever comes first: the idle heartbeat, the automatic retry of a
+// round that did not deliver, or the commander's own deadline. The heartbeat is
+// anchored to the real clock; the retry is a duration on the runner's clock
+// (the one retryAfter is compared against), so a test walking that clock sees
+// the waits production does.
+func (r *Runner) loop(ctx context.Context) {
+	hb := r.heartbeatInterval()
+	nextBeat := time.Now().Add(hb + beatJitter(hb))
 	r.refreshIdleOperatorRequest()
 	for {
+		wait, armed := r.untilNext(nextBeat)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-tick.C:
+		case <-r.resched:
+			// The deadline moved: only the timer is recomputed.
+			timer.Stop()
+		case <-timer.C:
 			if r.Paused() {
+				nextBeat = time.Now().Add(hb + beatJitter(hb))
 				continue
 			}
-			r.refreshIdleOperatorRequest()
-			if r.needsAttention() && r.heartbeatWorthwhile() {
-				r.Run(ctx, "heartbeat", false)
-			} else {
-				r.setActivity("idle", r.heartbeatIdleDetail())
+			var d *Decision
+			switch armed {
+			case waitBeat:
+				nextBeat = time.Now().Add(hb + beatJitter(hb))
+				r.refreshIdleOperatorRequest()
+				if r.needsAttention() && r.heartbeatWorthwhile() {
+					d = r.Run(ctx, "heartbeat", false)
+				} else {
+					r.setActivity("idle", r.heartbeatIdleDetail())
+				}
+				r.settleIfDone()
+			case waitDeadline:
+				r.wakeForDeadline()
+			default:
+				// The owed retry is spent by this attempt whatever it finds;
+				// a round that fails again owes the next one.
+				r.mu.Lock()
+				r.retryPending = false
+				r.mu.Unlock()
+				d = r.Run(ctx, wakeRetry, false)
+				r.refreshIdleOperatorRequest()
+				r.settleIfDone()
 			}
-			r.settleIfDone()
+			r.scheduleRetry(d)
 		case reason := <-r.wake:
+			timer.Stop()
 			r.setActivity("debounce", "去抖：等这一阵变化安静下来")
 			reason, ok := r.debounce(ctx, reason)
 			if !ok {
 				return
 			}
-			r.Run(ctx, reason, isForced(reason))
+			d := r.Run(ctx, reason, isForced(reason))
 			r.refreshIdleOperatorRequest()
 			r.settleIfDone()
+			r.scheduleRetry(d)
 		}
 	}
+}
+
+// untilNext says how long the loop may sleep and what for. While paused only
+// the heartbeat is timed: a paused decider retries and announces nothing.
+func (r *Runner) untilNext(nextBeat time.Time) (time.Duration, waitKind) {
+	var deadline store.CommanderDeadline
+	hasDeadline := false
+	if r.Store != nil {
+		// Read outside r.mu, like every other store read in the runner.
+		deadline, hasDeadline = r.Store.CommanderDeadline()
+	}
+	now := time.Now()
+	wait, kind := nextBeat.Sub(now), waitBeat
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.paused {
+		if r.retryPending && !r.retryAfter.IsZero() {
+			if w := r.retryAfter.Sub(r.clock()); w < wait {
+				wait, kind = w, waitRetry
+			}
+		}
+		if hasDeadline && !r.deadlineAnnounced.Equal(deadline.DueAt) {
+			if w := deadline.DueAt.Sub(now); w < wait {
+				wait, kind = w, waitDeadline
+			}
+		}
+	}
+	if wait < 0 {
+		wait = 0
+	}
+	return wait, kind
+}
+
+// scheduleRetry records whether the loop owes a round's retry. Only a round that
+// reached the end of Run sets it: that is where retryAfter is moved. The wait
+// must still lie ahead on the runner's clock — an early-failing round (a note
+// that cannot be read) leaves an older retryAfter behind, and a zero wait would
+// fire at once, again and again.
+func (r *Runner) scheduleRetry(d *Decision) {
+	if d == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.retryPending = !d.AttentionDelivered && !r.retryAfter.IsZero() && r.clock().Before(r.retryAfter)
+}
+
+// wakeForDeadline buys the one round a due deadline owes. Every round carries
+// the deadline line (deadlineSection), so a wake is needed only while the
+// project is too quiet to have shown it yet.
+func (r *Runner) wakeForDeadline() {
+	if r.Store == nil || r.Paused() {
+		return
+	}
+	deadline, ok := r.Store.CommanderDeadline()
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	due := !time.Now().Before(deadline.DueAt) && !r.deadlineAnnounced.Equal(deadline.DueAt)
+	if due {
+		r.deadlineAnnounced = deadline.DueAt
+	}
+	r.mu.Unlock()
+	if due {
+		r.Wake(wakeDeadline)
+	}
+}
+
+// Reschedule asks the loop to recompute its timer. The commander's deadline is
+// the one schedule the loop cannot learn from a round of its own; the nudge buys
+// no round.
+func (r *Runner) Reschedule() {
+	if r == nil {
+		return
+	}
+	select {
+	case r.resched <- struct{}{}:
+	default:
+	}
+}
+
+// deadlineSection is the one line a self-set deadline adds to a round, next to
+// the current time the prompt already carries: when it is due, and the note the
+// commander left for itself. It states the fact and nothing else — whether to
+// set a deadline, and what to do when it arrives, is the commander's judgement.
+// A round that shows the deadline as due has announced it, so the loop does not
+// buy a separate wake for a moment the commander has already seen.
+func (r *Runner) deadlineSection() string {
+	if r.Store == nil {
+		return ""
+	}
+	deadline, ok := r.Store.CommanderDeadline()
+	if !ok {
+		return ""
+	}
+	now := time.Now()
+	line := "指挥官自设截止时间：" + deadline.DueAt.Format(time.RFC3339) +
+		"（" + remainingText(now, deadline.DueAt) + "）。"
+	if note := strings.TrimSpace(deadline.Note); note != "" {
+		line += "备注：" + note
+	}
+	if !now.Before(deadline.DueAt) {
+		r.mu.Lock()
+		r.deadlineAnnounced = deadline.DueAt
+		r.mu.Unlock()
+	}
+	return line + "\n"
+}
+
+// deadlineDetail names the due deadline among a round's reasons, for the wake
+// the loop buys when nothing else would have shown it.
+func (r *Runner) deadlineDetail() string {
+	detail := "指挥官自设的截止时间已到"
+	if r.Store == nil {
+		return detail
+	}
+	if deadline, ok := r.Store.CommanderDeadline(); ok {
+		detail += "：" + deadline.DueAt.Format(time.RFC3339) + "（" + remainingText(time.Now(), deadline.DueAt) + "）"
+		if note := strings.TrimSpace(deadline.Note); note != "" {
+			detail += "。" + note
+		}
+	}
+	return detail
+}
+
+// remainingText is the distance to a deadline in whole minutes, forwards or
+// back, in the words a person reads at a glance.
+func remainingText(now, due time.Time) string {
+	lead, at := "剩余 ", due.Sub(now)
+	if at < 0 {
+		lead, at = "已到，超过 ", -at
+	}
+	minutes := int(at / time.Minute)
+	if minutes < 1 {
+		return lead + "不到 1 分钟"
+	}
+	if hours := minutes / 60; hours > 0 {
+		return fmt.Sprintf("%s%d 小时 %d 分", lead, hours, minutes%60)
+	}
+	return fmt.Sprintf("%s%d 分钟", lead, minutes)
+}
+
+// OperatorWait is Status.WaitingOperator for a caller outside the round loop:
+// the operator-facing project contract reads it under its own lock, where a
+// full Status would be wasted.
+func (r *Runner) OperatorWait() *OperatorWait {
+	if r == nil {
+		return nil
+	}
+	return r.operatorWait()
+}
+
+// operatorWait is Status.WaitingOperator: the idle-operator state with the
+// requests behind it and the age of the oldest. The idle card has always said
+// "等操作员"; this is the same judgement as data, so the operator-facing
+// contract can name a blocked project as blocked without parsing that sentence.
+func (r *Runner) operatorWait() *OperatorWait {
+	if r.Store == nil || !r.idleGoalNeedsOperator() {
+		return nil
+	}
+	reqs := r.Store.PendingOperatorRequests()
+	if len(reqs) == 0 {
+		return nil
+	}
+	wait := &OperatorWait{Since: reqs[0].CreatedAt}
+	for _, req := range reqs {
+		wait.Requests = append(wait.Requests, req.ID)
+		if req.CreatedAt.Before(wait.Since) {
+			wait.Since = req.CreatedAt
+		}
+	}
+	return wait
+}
+
+// beatJitter spreads the heartbeat of projects attached at the same moment (a
+// hub boots every project together) over the first tenth of the interval, so
+// their idle checks do not land on one instant.
+func beatJitter(hb time.Duration) time.Duration {
+	if hb <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(max(int64(hb/10), 1)))
+}
+
+// retryBackoff is the wait before the automatic retry of a round that did not
+// deliver its input. It doubles from the base with every further failure and is
+// capped at the heartbeat: a gateway that stays down is then polled no more
+// often than the idle cadence the project already had.
+func retryBackoff(failures int, base, heartbeat time.Duration) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	d := base
+	for i := 1; i < failures && (heartbeat <= 0 || d < heartbeat); i++ {
+		if d > math.MaxInt64/2 {
+			break
+		}
+		d *= 2
+	}
+	if heartbeat > 0 && d > heartbeat {
+		d = heartbeat
+	}
+	return d
 }
 
 // refreshIdleOperatorRequest materialises the idle state as one structured
@@ -749,9 +1071,15 @@ const wakeHandoffContinue = "handoff"
 // gate would otherwise skip the round that re-plans after the crash.
 const wakeRestart = "restart"
 
+// wakeDeadline is the commander's own deadline arriving. It is forced for the
+// same reason the restart recovery is: the board may be unchanged (work in
+// flight, or a quiet project), and the moment the commander asked to be woken
+// for is not an event the attention journal holds.
+const wakeDeadline = "deadline"
+
 func isForced(reason string) bool {
 	return reason == "operator" || reason == "manual" || reason == "hint" || reason == "idle" ||
-		reason == wakeHandoffContinue || reason == wakeRestart
+		reason == wakeHandoffContinue || reason == wakeRestart || reason == wakeDeadline
 }
 
 // idleReplanSection asks for a next step or a specific blocker when a goal is
@@ -872,15 +1200,20 @@ func (r *Runner) heartbeatIdleDetail() string {
 	if !open {
 		return "心跳：没有需要处理的变化"
 	}
-	// Only a direction that can still move by itself is work in flight. failed and
-	// review_failed are settled (model.Settled): they need a decision, not a
-	// wait, so they must not hide the idle state from the operator. Counting them
-	// as in flight made the card claim "没有需要处理的变化" while the goal was open
-	// and nothing was running.
+	// Only a direction that can still move by itself is work in flight. A
+	// settled or stopped direction (including a failed pending row waiting on
+	// its failure) needs a decision, not a wait, so it must not hide the idle
+	// state from the operator. Counting them as in flight made the card claim
+	// "没有需要处理的变化" while the goal was open and nothing was running.
 	for _, in := range r.Store.ListIntents() {
-		if !model.Settled(in.Status) {
+		if intentInFlight(in) {
 			return "心跳：没有需要处理的变化"
 		}
+	}
+	// Name the row the project is blocked on. "等操作员下发" is true but generic;
+	// after a concrete request exists the operator needs its id to find it.
+	if reqs := r.Store.PendingOperatorRequests(); len(reqs) > 0 {
+		return "目标未达成，没有在办意图：等操作员处理请求 " + reqs[0].ID
 	}
 	return "目标未达成，没有在办意图：等操作员下发或新意图"
 }
@@ -909,12 +1242,30 @@ func (r *Runner) idleGoalNeedsOperator() bool {
 	}
 	// A settled direction is not in flight: a failed one was attempted but cannot
 	// move by itself, so the idle decision still belongs to the operator. Treating
-	// failed/review_failed as live work suppressed the structured idle request
-	// exactly when the project was stuck.
+	// failed as live work suppressed the structured idle request exactly when the
+	// project was stuck.
 	for _, in := range intents {
-		if !model.Settled(in.Status) {
+		if intentInFlight(in) {
 			return false
 		}
+	}
+	return true
+}
+
+// intentInFlight reports whether a direction can still move by itself. A
+// stopped pending direction waits on a decision, so it is not in flight even
+// though its status is still pending: the failure shape raises attention (that
+// is who decides), the actor-stamped shape does not, and counting either as in
+// flight made the idle card say "没有需要处理的变化" and suppressed the idle
+// fallback while the goal was open and nothing could move.
+func intentInFlight(in model.Intent) bool {
+	if model.Settled(in.Status) {
+		return false
+	}
+	// A stop only parks a direction that has not started. A live run is in
+	// flight whatever the row says, matching needsAttention's boundary.
+	if in.Status == model.StatusPending && (in.StoppedBy != "" || in.StoppedReason != "") {
+		return false
 	}
 	return true
 }
@@ -976,16 +1327,16 @@ func (r *Runner) needsAttention() bool {
 	}
 	for _, in := range r.Store.ListIntents() {
 		switch in.Status {
-		case model.StatusPending, model.StatusFailed, model.StatusReviewFailed:
-			if !in.Hold {
+		case model.StatusPending:
+			// Queued work needs a round — dispatching it is this loop's job. A
+			// direction whose last run failed also waits here, with the failure
+			// recorded for the decision. A direction someone stopped (the stop
+			// actor is on the row) is a decision already made.
+			if in.StoppedBy == "" {
 				return true
 			}
-		case model.StatusRunning, model.StatusClaimed, model.StatusWaiting:
+		case model.StatusRunning, model.StatusWaiting:
 			return true
-		case model.StatusReviewing:
-			// The fixed review phase owns its own wake when it finishes. Waking
-			// the commander merely because a review is running makes it poll a
-			// direction it must not act on yet.
 		}
 	}
 	// A message addressed to the commander wakes the loop directly (D88), so an
@@ -999,22 +1350,11 @@ func (r *Runner) needsAttention() bool {
 // engagement the operator is still setting up, and auto-pausing it would fight
 // the next click.
 func (r *Runner) workFinished() bool {
-	if r.Store == nil || r.needsAttention() || r.hasReviewing() {
+	if r.Store == nil || r.needsAttention() {
 		return false
 	}
 	for _, g := range r.Store.Goals() {
 		if !g.Closed {
-			return true
-		}
-	}
-	return false
-}
-
-// hasReviewing keeps completion/pause from firing while a fixed review phase is
-// still running. It does not wake the commander; the review completion does.
-func (r *Runner) hasReviewing() bool {
-	for _, in := range r.Store.ListIntents() {
-		if in.Status == model.StatusReviewing {
 			return true
 		}
 	}
@@ -1122,6 +1462,8 @@ func (r *Runner) Run(ctx context.Context, wake string, force bool) *Decision {
 			return nil
 		}
 	}
+	// Read outside r.mu, like every other store read in the runner.
+	deadlineDetail := r.deadlineDetail()
 
 	r.mu.Lock()
 	if (r.paused && !CloseoutRound(ctx)) || ctx.Err() != nil {
@@ -1148,6 +1490,8 @@ func (r *Runner) Run(ctx context.Context, wake string, force bool) *Decision {
 				code, detail = "handoff_continue", "交接轮已写回笔记，下一轮会核对笔记与当前账本"
 			case wakeRestart:
 				code, detail = "restart_recovery", "控制面重启后自动恢复：核对断点与当前账本后继续"
+			case wakeDeadline:
+				code, detail = "commander_deadline", deadlineDetail
 			}
 		}
 		d.Attention = []store.AttentionReason{{Code: code, Kind: "control", Detail: detail}}
@@ -1182,9 +1526,6 @@ func (r *Runner) Run(ctx context.Context, wake string, force bool) *Decision {
 	}
 	if r.State != nil {
 		rc.StatePath = r.State.Path()
-	}
-	if r.ReviewsOff != nil {
-		rc.ReviewsOff = r.ReviewsOff()
 	}
 	rc.NoteRead = d.NoteRead
 	rc.StaleNoteFacts = staleNoteFacts
@@ -1284,6 +1625,9 @@ func (r *Runner) Run(ctx context.Context, wake string, force bool) *Decision {
 	}
 	attentionJSON, _ := json.Marshal(d.Attention)
 	lead := "## 本轮需要全局判断的原因\n" + string(attentionJSON) + "\n局部任务由其承接者继续推进；以下事件标识可跨重试保持稳定，不改变本轮指派。调用中断后先核对已登记动作与结果，未知效果不能盲目重放。\n"
+	// The deadline is the commander's own schedule, not an operator event: it
+	// rides every round as one line of fact next to the current time.
+	lead += r.deadlineSection()
 	// A closeout round is the operator's explicit "judge, do not dispatch"; it
 	// must not carry the idle replan obligation.
 	if !CloseoutRound(ctx) {
@@ -1357,9 +1701,11 @@ func (r *Runner) Run(ctx context.Context, wake string, force bool) *Decision {
 		}
 	}
 	if !d.AttentionDelivered {
-		r.retryAfter = r.clock().Add(30 * time.Second)
+		r.retryFailures++
+		r.retryAfter = r.clock().Add(retryBackoff(r.retryFailures, r.RetryBase, r.heartbeatInterval()))
 	} else {
 		r.retryAfter = time.Time{}
+		r.retryFailures = 0
 	}
 	r.mu.Unlock()
 	r.mu.Lock()
@@ -1601,7 +1947,7 @@ func (r *Runner) observeStall(d *Decision) {
 			label string
 			count int
 		}{
-			{"新开", obs.Opened}, {"停放", obs.Parked}, {"失败", obs.Failed}, {"复核未通过", obs.ReviewFailed},
+			{"新开", obs.Opened}, {"停放", obs.Parked}, {"停止", obs.Stopped},
 		} {
 			if item.count > 0 {
 				changes = append(changes, fmt.Sprintf("%s %d 条", item.label, item.count))

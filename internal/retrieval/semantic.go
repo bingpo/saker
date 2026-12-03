@@ -210,6 +210,10 @@ func SemanticFacts(ctx context.Context, s *store.Store, q FactQuery, e Embedder)
 	if strings.TrimSpace(q.Q) == "" {
 		return FactPage{}, fmt.Errorf("semantic query is required")
 	}
+	matchStatus, err := factStatusFilter(q.Status)
+	if err != nil {
+		return FactPage{}, err
+	}
 	key := queryKey(struct {
 		Type, Provider string
 		Query          FactQuery
@@ -267,7 +271,10 @@ func SemanticFacts(ctx context.Context, s *store.Store, q FactQuery, e Embedder)
 		if q.Session && f.ClaimHash == "" {
 			continue
 		}
-		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && f.IntentID != q.Intent || q.Status != "" && f.Status != q.Status {
+		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && f.IntentID != q.Intent {
+			continue
+		}
+		if matchStatus != nil && !matchStatus(f) {
 			continue
 		}
 		if q.Tag != "" {

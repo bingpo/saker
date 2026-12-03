@@ -127,7 +127,7 @@ func TestReviewRefusesDigestTamperedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	f, err := st.AddFact(model.Fact{
-		IntentID: "in_1", Kind: "vuln", Title: "越权", Status: "unverified",
+		IntentID: "in_1", Kind: "vuln", Title: "越权",
 		EvidenceIDs: []string{ev.ID}, Origin: model.OriginDeclared,
 	})
 	if err != nil {
@@ -166,7 +166,7 @@ func TestReviewRefusesDigestTamperedEvidence(t *testing.T) {
 	if run.ExitReason == "" || !strings.Contains(run.ExitReason, ev.ID) {
 		t.Fatalf("run exit reason = %q, want the digest refusal", run.ExitReason)
 	}
-	if got, _ := st.FactByID(f.ID); got.Status != "unverified" {
-		t.Fatalf("a tampered proof changed the fact status to %q", got.Status)
+	if got, _ := st.FactByID(f.ID); got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("a tampered proof changed the fact: %+v", got)
 	}
 }

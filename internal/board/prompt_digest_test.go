@@ -105,18 +105,20 @@ func TestPromptDigestLabelsTopNAndPointsAtCompleteEnumeration(t *testing.T) {
 	}
 }
 
-// The digest totals come from the same snapshot counts as the board. A held
-// direction is counted once in Pending and once in Held: the open total must not
-// double-count it.
-func TestPromptDigestDoesNotDoubleCountHeldOrClaimed(t *testing.T) {
+// The digest totals come from the same snapshot counts as the board. A stopped
+// direction is counted once in Pending and once in Stopped: the open total must
+// not double-count it.
+func TestPromptDigestDoesNotDoubleCountStopped(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	pending, _ := st.CreateIntent(model.Intent{Title: "pending"})
-	held, _ := st.CreateIntent(model.Intent{Title: "held"})
-	if _, err := st.UpdateIntent(held.ID, func(in *model.Intent) { in.Hold = true }); err != nil {
+	stopped, _ := st.CreateIntent(model.Intent{Title: "stopped"})
+	if _, err := st.UpdateIntent(stopped.ID, func(in *model.Intent) {
+		in.StoppedBy, in.StoppedReason = model.StopActorOperator, "操作员停止"
+	}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = st.CreateIntent(model.Intent{Title: "another pending"})
@@ -127,16 +129,16 @@ func TestPromptDigestDoesNotDoubleCountHeldOrClaimed(t *testing.T) {
 	for _, b := range v.PromptDigest.Bounded {
 		byList[b.List] = b
 	}
-	if got := byList["held_intents"]; got.Shown != 1 || got.Total != 1 {
-		t.Fatalf("held digest = %+v", got)
+	if got := byList["stopped_intents"]; got.Shown != 1 || got.Total != 1 {
+		t.Fatalf("stopped digest = %+v", got)
 	}
-	// 3 pending intents, one held: 2 open + 0 claimed.
+	// 3 pending intents, one stopped: 2 open.
 	if got := byList["open_intents"]; got.Shown != 2 || got.Total != 2 {
-		t.Fatalf("open digest = %+v, want no double count of the held direction", got)
+		t.Fatalf("open digest = %+v, want no double count of the stopped direction", got)
 	}
-	// The frontier is not the open set: it includes the held pending direction
-	// (Build shows why it is stopped), so its total is 3 shows 3.
+	// The frontier is not the open set: it includes the stopped pending
+	// direction (Build shows why it is stopped), so its total shows 3.
 	if got := byList["frontier"]; got.Shown != 3 || got.Total != 3 {
-		t.Fatalf("frontier digest = %+v, want the held direction included once", got)
+		t.Fatalf("frontier digest = %+v, want the stopped direction included once", got)
 	}
 }

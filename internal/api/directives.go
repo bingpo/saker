@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -162,117 +161,74 @@ func directiveMessageKey(kind, recipient, key string) string {
 	return "directive:" + key + ":" + kind + ":" + recipient
 }
 
-// writeDirectiveMessageError maps the message-admission errors of one-shot
-// directives: idempotency conflict is 409, a full queue is the existing 429
-// backpressure shape, and anything else is a real 500. It reports whether the
-// response was written (always, for this path).
-func (s *Server) writeDirectiveMessageError(w http.ResponseWriter, recipient string, err error) bool {
-	switch {
-	case errors.Is(err, store.ErrIdempotencyConflict):
-		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "directive_idempotency_conflict"})
-	case errors.Is(err, store.ErrMessageBackpressure):
-		s.writeBackpressure(w, recipient, err)
-	default:
-		writeErr(w, http.StatusInternalServerError, err.Error())
-	}
+// writeDirectiveMessageError maps one outbound failure to the same status the
+// peer send path uses: a reused key with different content is 409, a missing
+// transport is 503, any other IOA refusal is 502.
+func (s *Server) writeDirectiveMessageError(w http.ResponseWriter, _ string, err error) bool {
+	s.writeOutboundError(w, err)
 	return true
 }
 
 func (s *Server) writeCommanderDirective(w http.ResponseWriter, r *http.Request, text, idem string) {
-	msg, isNew, err := s.Store.AddMessage(model.Message{
-		ProjectID:         s.projectID(),
-		FromParticipantID: collab.OperatorID,
-		ToParticipantID:   collab.CommanderID,
-		Kind:              "directive",
-		Text:              text,
-		Durable:           true,
-		IdempotencyKey:    directiveMessageKey("commander", "commander", idem),
-		Status:            model.MessageQueued,
+	msg, err := s.sendOutgoing(r.Context(), outgoingMessage{
+		To: collab.CommanderID, From: collab.OperatorID, Kind: "directive", Text: text,
+		EventID: messageEventID("directive\x00" + s.projectID() + "\x00commander\x00" + idem),
 	})
 	if err != nil {
 		s.writeDirectiveMessageError(w, collab.CommanderID, err)
 		return
 	}
-	if isNew {
-		msg = s.deliverToCommander(r.Context(), msg)
-	}
 	s.recordAction("directive", collab.CommanderID, text)
 	writeJSON(w, http.StatusAccepted, directiveResult{
-		Kind: "message", Target: "commander", Created: isNew, Delivery: msg.Status, Message: &msg,
+		Kind: "message", Target: "commander", Created: true, Delivery: msg.Status, Message: &msg,
 	})
 }
 
 func (s *Server) writeIntentDirective(w http.ResponseWriter, r *http.Request, text string, target model.Intent, idem string) {
-	var escalation *directiveEscalation
-	if target.Status == model.StatusDone || target.Status == model.StatusFailed || target.Status == model.StatusReviewFailed || target.Status == model.StatusParked {
+	if target.Status == model.StatusDone || target.Status == model.StatusParked {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "目标意图已结束（" + target.Status + "）：显式 retry/reopen 之后再下发，一次性提示不能复活它",
 			"code":  "directive_target_finished",
 		})
 		return
 	}
-	msg, isNew, err := s.Store.AddMessage(model.Message{
-		ProjectID:         s.projectID(),
-		FromParticipantID: collab.OperatorID,
-		ToParticipantID:   collab.ParticipantID(target.ID),
-		ToGeneration:      target.Attempts,
-		Kind:              "directive",
-		Text:              text,
-		Durable:           true,
-		IdempotencyKey:    directiveMessageKey("intent", target.ID, idem),
-		Status:            model.MessageQueued,
+	msg, err := s.sendOutgoing(r.Context(), outgoingMessage{
+		To: collab.ParticipantID(target.ID), From: collab.OperatorID, Kind: "directive", Text: text,
+		EventID: messageEventID("directive\x00" + s.projectID() + "\x00" + target.ID + "\x00" + idem),
 	})
 	if err != nil {
 		s.writeDirectiveMessageError(w, collab.ParticipantID(target.ID), err)
 		return
 	}
-	if isNew {
-		msg = s.deliverMessage(r.Context(), target, msg)
-	}
-	if isNew {
-		// A message sent straight to one direction is not an operator instruction
-		// the commander gave: record a structured escalation so the commander can
-		// decide, and so "was this escalated" is answerable from the ledger
-		// afterwards. The row points at the original message instead of restating
-		// it, and the receipt carries its id.
-		if esc, _, escErr := s.escalateDirectionDirective(r.Context(), target, msg); escErr != nil {
-			log.Printf("directive %s: 上报指挥官失败：%v", msg.ID, escErr)
-		} else {
-			escalation = &directiveEscalation{ID: esc.ID, IntentID: target.ID}
-		}
+	// A message sent straight to one direction is not an operator instruction
+	// the commander gave: record a structured escalation so the commander can
+	// decide. The escalation text points at the original application id instead
+	// of restating it, and the receipt carries that id.
+	var escalation *directiveEscalation
+	if esc, escErr := s.escalateDirectionDirective(r.Context(), target, msg); escErr != nil {
+		log.Printf("directive %s: 上报指挥官失败：%v", msg.ID, escErr)
+	} else {
+		escalation = &directiveEscalation{ID: esc.ID, IntentID: target.ID}
 	}
 	s.recordAction("directive", target.ID, text)
 	writeJSON(w, http.StatusAccepted, directiveResult{
-		Kind: "message", Target: "intent", IntentID: target.ID, Created: isNew, Delivery: msg.Status, Message: &msg,
+		Kind: "message", Target: "intent", IntentID: target.ID, Created: true, Delivery: msg.Status, Message: &msg,
 		Escalation: escalation,
 	})
 }
 
 // escalateDirectionDirective writes the structured hand-off for one operator
-// message that went to a single direction. It is a ledger row (kind=escalation,
-// in_reply_to=<message id>, notice_intent_id=<direction>) — not a prompt
-// template, and not a second authorization path: it only makes the commander
-// aware so it can adjudicate.
-func (s *Server) escalateDirectionDirective(ctx context.Context, target model.Intent, src model.Message) (model.Message, bool, error) {
-	esc, isNew, err := s.Store.AddMessage(model.Message{
-		ProjectID:         s.projectID(),
-		FromParticipantID: collab.OperatorID,
-		ToParticipantID:   collab.CommanderID,
-		Kind:              "escalation",
-		Text:              "操作员给意图 " + target.ID + " 直发了一条消息（" + src.ID + "），原文：\n" + src.Text,
-		Durable:           true,
-		InReplyTo:         src.ID,
-		NoticeIntentID:    target.ID,
-		IdempotencyKey:    "escalation:" + src.ID,
-		Status:            model.MessageQueued,
+// message that went to a single direction. It is an IOA record (kind=escalation,
+// content in_reply_to=<application id>) — not a prompt template, and not a
+// second authorization path: it only makes the commander aware so it can
+// adjudicate.
+func (s *Server) escalateDirectionDirective(ctx context.Context, target model.Intent, src model.Message) (model.Message, error) {
+	return s.sendOutgoing(ctx, outgoingMessage{
+		To: collab.CommanderID, From: collab.OperatorID, Kind: "escalation",
+		Text:     "操作员给意图 " + target.ID + " 直发了一条消息（" + src.ID + "），原文：\n" + src.Text,
+		EventID:  messageEventID("escalation\x00" + s.projectID() + "\x00" + src.ID),
+		InReplyTo: src.ID,
 	})
-	if err != nil {
-		return model.Message{}, false, err
-	}
-	if isNew {
-		esc = s.deliverToCommander(ctx, esc)
-	}
-	return esc, isNew, nil
 }
 
 func (s *Server) writePersistentDirective(w http.ResponseWriter, r *http.Request, text, target, intentID, idem string) {

@@ -1,5 +1,5 @@
-// saker-repair repairs cursors or derived confidence labels offline. Run with
-// the control plane stopped; dry-run is default.
+// saker-repair repairs an intent's handoff cursor or its unfinished fact/evidence
+// ingest offline. Run with the control plane stopped; dry-run is default.
 package main
 
 import (
@@ -31,8 +31,6 @@ func run(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("saker-repair", flag.ContinueOnError)
 	dir := fs.String("project", "", "暂停项目的绝对目录（先停止 saker）")
 	intent := fs.String("intent", "", "精确的意图 ID")
-	confidence := fs.Bool("confidence", false, "校对全项目的有效置信度")
-	proposals := fs.Bool("proposals", false, "补记历史遗留的提议派发回执（只补归属明确的）")
 	ingest := fs.Bool("ingest", false, "幂等补写该意图最近一次未完成的事实/证据入账（不重跑执行者）")
 	commit := fs.Bool("commit", false, "执行已校对的修复；默认只预览")
 	if err := fs.Parse(args); err != nil {
@@ -40,18 +38,8 @@ func run(args []string, stdout io.Writer) error {
 	}
 	// The directory must be absolute because the fix edits it while saker is
 	// stopped; cursor repair takes a single direction directory name.
-	if *confidence || *proposals {
-		if !filepath.IsAbs(*dir) || *intent != "" {
-			return fmt.Errorf("--confidence/--proposals 需要 --project 的绝对目录，并且不能与 --intent 同用")
-		}
-		if *confidence && *proposals {
-			return fmt.Errorf("--confidence 与 --proposals 不能同用")
-		}
-	} else if !filepath.IsAbs(*dir) || !filepath.IsLocal(*intent) || *intent == "." || filepath.Base(*intent) != *intent || strings.ContainsAny(*intent, "/\\") {
+	if !filepath.IsAbs(*dir) || !filepath.IsLocal(*intent) || *intent == "." || filepath.Base(*intent) != *intent || strings.ContainsAny(*intent, "/\\") {
 		return fmt.Errorf("必须提供 --project 和精确的 --intent")
-	}
-	if *ingest && (*confidence || *proposals) {
-		return fmt.Errorf("--ingest 只与 --intent 同用")
 	}
 	raw, err := os.ReadFile(filepath.Join(*dir, project.ManifestFile))
 	if err != nil {
@@ -68,68 +56,6 @@ func run(args []string, stdout io.Writer) error {
 	db, err := store.ReadSnapshot(ledgerPath)
 	if err != nil {
 		return err
-	}
-	if *proposals {
-		plan := store.PlanProposalReceipts(db)
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(plan); err != nil || !*commit {
-			return err
-		}
-		if len(plan) == 0 {
-			return nil
-		}
-		st, err := store.OpenSQLite(ledgerPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-		backup := filepath.Join(*dir, "ledger-before-proposals-"+time.Now().Format("20060102-150405.000000000")+".sqlite")
-		if err := st.BackupTo(backup); err != nil {
-			return err
-		}
-		applied, err := st.ApplyProposalReceipts()
-		if err != nil {
-			return err
-		}
-		filled, unresolved := 0, 0
-		for _, p := range applied {
-			if p.Status == store.ProposalReceiptFill {
-				filled++
-			} else {
-				unresolved++
-			}
-		}
-		fmt.Fprintf(stdout, "提议派发回执已补记 %d 条，%d 条归属不明保留原因。修复前备份 %s\n", filled, unresolved, backup)
-		return nil
-	}
-	if *confidence {
-		plan := store.PlanConfidenceRepair(db)
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(plan); err != nil || !*commit {
-			return err
-		}
-		if len(plan.Blocked) > 0 {
-			return fmt.Errorf("有 %d 条事实需单独核对断言，置信度未修复", len(plan.Blocked))
-		}
-		if len(plan.Changes) == 0 {
-			return nil
-		}
-		st, err := store.OpenSQLite(ledgerPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-		backup := filepath.Join(*dir, "ledger-before-confidence-"+time.Now().Format("20060102-150405.000000000")+".sqlite")
-		if err := st.BackupTo(backup); err != nil {
-			return err
-		}
-		if err := st.RepairConfidence(plan.Version); err != nil {
-			return err
-		}
-		fmt.Fprintln(stdout, "置信度已重算。修复前备份", backup)
-		return nil
 	}
 	known := false
 	for _, in := range db.Intents {

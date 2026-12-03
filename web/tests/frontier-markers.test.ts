@@ -28,9 +28,9 @@ test('a direction created without hard premises is marked, and context does not 
   const markers = frontierMarkers(frontier({ prerequisites: 0, no_premise: true }))
   assert.deepEqual(markers.map((m) => m.key), ['no_premise'])
   assert.equal(markers[0].label, '无前提')
-  // The explanation must not present a reference/pin as a premise.
+  // The explanation must not present a reference/pin as a mounted fact.
   assert.match(markers[0].detail, /引用\/固定/)
-  assert.match(markers[0].detail, /不是前提/)
+  assert.match(markers[0].detail, /阅读参考/)
   // prerequisites: 0 alone (without no_premise) never invents a "无前提" badge.
   assert.deepEqual(frontierMarkers(frontier({ prerequisites: 0 })), [])
 })
@@ -57,7 +57,7 @@ test('changed premise ids are counted, listed in the tooltip, and capped readabl
 test('the prerequisite count is shown only when the direction actually has premises', () => {
   const marked = frontierMarkers(frontier({ prerequisites: 3 }))
   assert.deepEqual(marked.map((m) => m.key), ['prerequisites'])
-  assert.equal(marked[0].label, '前提 3')
+  assert.equal(marked[0].label, '挂载事实 3')
   assert.match(marked[0].detail, /from_fact_ids/)
   assert.deepEqual(frontierMarkers(frontier({ prerequisites: 0 })), [])
 })
@@ -73,7 +73,7 @@ test('a mixed row keeps a stable, urgency-first badge order', () => {
   )
   assert.deepEqual(
     markers.map((m) => m.label),
-    ['前提已变 1', '前提 2'],
+    ['前提已变 1', '挂载事实 2'],
   )
   // Tones separate urgent revision from neutral counts.
   assert.equal(markers[0].tone, 'warning')

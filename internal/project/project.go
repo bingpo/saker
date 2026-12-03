@@ -3,7 +3,7 @@
 // One process serves several engagements. Each one is a directory under
 // <data>/projects/<id> and owns its ledger, decider memory, workspaces, imports
 // and bundles. Two projects share no state: a fact declared in one is invisible
-// to the other because each decider reads only its own store (docs/02, D33).
+// to the other because each decider reads only its own store.
 //
 // The instance-level directories stay shared on purpose: arsenal (tools),
 // pocs (templates) and skills (house style) are tooling, not findings. A tool
@@ -93,18 +93,10 @@ type Manifest struct {
 	// 0, which is a deliberate "uncapped". It is a dispatch knob, not a fact:
 	// changing it never touches the ledger.
 	MaxRuns *int `json:"max_runs,omitempty"`
-	// ReviewsDisabled is the operator's runtime review switch for this project.
-	// A pointer distinguishes "never toggled" (follow the instance boot value)
-	// from a deliberate false, so a restart does not re-close a review the
-	// operator opened.
-	ReviewsDisabled *bool `json:"reviews_disabled,omitempty"`
 	// VerifyAuto is retired and kept only so an existing manifest still parses:
-	// it is read, ignored and never rewritten with a new meaning. Reviewing is
-	// fixed by PremisePolicy (verified_only): a direction's own conclusions are
-	// reviewed at settlement and the pump serves cited premises, so there is no
-	// instance value to inherit and no per-project switch. Nothing in the control
-	// plane reads this field, and the settings endpoint rejects it rather than
-	// storing a value that would look configurable and do nothing (D100 retired).
+	// it is read, ignored and never rewritten with a new meaning. Nothing in
+	// the control plane reads this field, and the settings endpoint rejects it
+	// rather than storing a value that would look configurable and do nothing.
 	VerifyAuto *bool `json:"verify_auto,omitempty"`
 	// RoundTimeout overrides the instance --round-timeout for this engagement:
 	// a Go duration ("15m", "90s"). Empty means "inherit the instance default";
@@ -135,12 +127,6 @@ type Manifest struct {
 	// (the commander is the operator's channel, and self-messages are refused
 	// before authorization is consulted).
 	PeerPolicy *PeerPolicy `json:"peer_policy,omitempty"`
-	// PremisePolicy is always "verified_only" (证明优先): every necessary premise
-	// must be a reviewable kind, verified (a pass review bound to its current
-	// claim version) with intact original evidence, before the direction can be
-	// dispatched. Legacy standard/strict manifests are migrated to this value
-	// when loaded and are no longer served as a read-only mode.
-	PremisePolicy string `json:"premise_policy,omitempty"`
 }
 
 // Peer rule modes. Open is the default when the manifest has no policy.
@@ -181,9 +167,9 @@ type Project struct {
 	// (settings update) against the one that ends its life (delete). Both end
 	// up writing this manifest and pushing into the same kit, and without this
 	// lock a settings save can write project.json into a directory the delete
-	// already removed or re-arm the review pump of a runtime it canceled. It
-	// guards existence for the duration of one hub operation, not the fields
-	// that mu guards, so ordinary readers stay unaffected.
+	// already removed. It guards existence for the duration of one hub
+	// operation, not the fields that mu guards, so ordinary readers stay
+	// unaffected.
 	lifecycleMu sync.Mutex
 }
 
@@ -261,40 +247,6 @@ func (p *Project) SetPausedWithKind(paused bool, kind string) error {
 	return p.writeOrRestore(func() { p.Paused, p.PauseKind = before.Paused, before.PauseKind })
 }
 
-// ReviewsDisabledOf returns the persisted review switch. ok=false means the
-// operator has never toggled it, so the instance boot value applies.
-func (p *Project) ReviewsDisabledOf() (bool, bool) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.ReviewsDisabled == nil {
-		return false, false
-	}
-	return *p.ReviewsDisabled, true
-}
-
-// SetReviewsDisabled persists the operator's review switch so a restart keeps
-// the project's state instead of re-deriving it from the instance default.
-func (p *Project) SetReviewsDisabled(disabled bool) error {
-	v := disabled
-	return p.setReviewsDisabled(&v)
-}
-
-// ClearReviewsDisabled drops the project's own value so the project follows the
-// instance default again. It is the third state of the switch: distinct from a
-// stored false, which means "this project reviews even if the instance default is
-// closed".
-func (p *Project) ClearReviewsDisabled() error {
-	return p.setReviewsDisabled(nil)
-}
-
-func (p *Project) setReviewsDisabled(v *bool) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	before := p.Manifest
-	p.ReviewsDisabled = v
-	return p.writeOrRestore(func() { p.ReviewsDisabled = before.ReviewsDisabled })
-}
-
 // PauseKindOf returns the persisted pause cause ("" for a legacy pause or a
 // running project). It is a machine code, never display prose.
 func (p *Project) PauseKindOf() string {
@@ -355,8 +307,8 @@ func (p *Project) MaxRunsOverride() (int, bool) {
 }
 
 // VerifyAutoOverride is gone on purpose: nothing may derive a review policy
-// from the retired verify_auto field. Reviewing is fixed by PremisePolicy, and
-// the only legitimate reader of the legacy value is the JSON decoder above.
+// from the retired verify_auto field. The only legitimate reader of the legacy
+// value is the JSON decoder above.
 
 // RoundTimeoutRaw is the project's own commander round wall clock, as stored
 // (a duration string). Empty means "inherit the instance --round-timeout";
@@ -614,7 +566,6 @@ func load(root, dir string, pooled bool) (*Project, error) {
 		return nil, fmt.Errorf("project %s requires a current SQLite ledger: %w", dir, err)
 	}
 	p := &Project{Dir: d, CaseDir: filepath.Join(d, "cases")}
-	migrated := false
 	// A directory without project.json is not an engagement: it is what a
 	// creation or manifest write that failed halfway leaves behind. Writing a
 	// fresh manifest here (name=id, empty brief) used to turn that wreck into a
@@ -631,14 +582,6 @@ func load(root, dir string, pooled bool) (*Project, error) {
 		return nil, fmt.Errorf("project %s 缺少 %s：目录不完整（创建或写清单失败留下的），不会自动补写；从备份恢复清单或删除该目录", dir, ManifestFile)
 	default:
 		return nil, fmt.Errorf("读取 %s：%w", filepath.Join(d, ManifestFile), err)
-	}
-	// One-way, one-time migration: standard/strict/no policy all mean
-	// verified_only now. The old value is not served as a compatibility mode;
-	// writing it here makes the migration explicit in the manifest and keeps the
-	// in-memory project consistent with disk before any dispatch.
-	if strings.TrimSpace(p.PremisePolicy) != PremisePolicyVerifiedOnly {
-		p.PremisePolicy = PremisePolicyVerifiedOnly
-		migrated = true
 	}
 	// The directory name is the address the console uses; trust it over a
 	// manifest that may have been copied from another project.
@@ -665,13 +608,6 @@ func load(root, dir string, pooled bool) (*Project, error) {
 	if err := os.MkdirAll(p.CaseDir, 0o755); err != nil {
 		_ = st.Close()
 		return nil, err
-	}
-	if migrated {
-		if err := p.write(); err != nil {
-			_ = st.Close()
-			return nil, fmt.Errorf("migrate %s to verified_only: %w", d, err)
-		}
-		log.Printf("project %s: premise_policy migrated to verified_only", p.ID)
 	}
 	return p, nil
 }
@@ -771,7 +707,7 @@ func (m *Manager) createWith(id, name, scope string, writeManifest func(*Project
 		return nil, discard(fmt.Errorf("创建案件目录：%w", err))
 	}
 	p := &Project{
-		Manifest: Manifest{ID: id, Name: name, Scope: strings.TrimSpace(scope), Created: time.Now(), PremisePolicy: PremisePolicyVerifiedOnly},
+		Manifest: Manifest{ID: id, Name: name, Scope: strings.TrimSpace(scope), Created: time.Now()},
 		Dir:      d,
 		CaseDir:  filepath.Join(d, "cases"),
 	}

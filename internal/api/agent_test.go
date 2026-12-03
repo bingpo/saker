@@ -32,7 +32,7 @@ type fakeSayCall struct {
 	text    string
 }
 
-func (f *fakeSay) fn(_ context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool) (string, error) {
+func (f *fakeSay) fn(_ context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, _ DeliveryMeta) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeSayCall{intent: in.ID, session: sess.Session, text: text})
@@ -65,6 +65,17 @@ type agentFixture struct {
 	target model.Intent
 	srcID  collab.Identity
 	tgtID  collab.Identity
+	// posts records the IOA writes this fixture observed. Peers no longer get a
+	// ledger row, so the record request is the only proof of what was sent.
+	posts []PostMessageRequest
+}
+
+func (f *agentFixture) lastPost(t *testing.T) PostMessageRequest {
+	t.Helper()
+	if len(f.posts) == 0 {
+		t.Fatal("no IOA write was made")
+	}
+	return f.posts[len(f.posts)-1]
 }
 
 func newAgentFixture(t *testing.T) *agentFixture {
@@ -73,6 +84,11 @@ func newAgentFixture(t *testing.T) *agentFixture {
 	s.Collab = collab.NewRegistry(time.Hour)
 	say := &fakeSay{}
 	s.Say = say.fn
+	fix := &agentFixture{srv: s, p: p, say: say}
+	s.PostMessage = func(_ context.Context, req PostMessageRequest) (string, error) {
+		fix.posts = append(fix.posts, req)
+		return "ioa-" + req.EventID, nil
+	}
 	src, err := p.Store.CreateIntent(model.Intent{Title: "来源意图", Description: "d"})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +115,8 @@ func newAgentFixture(t *testing.T) *agentFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &agentFixture{srv: s, p: p, say: say, src: src, target: target, srcID: srcID, tgtID: tgtID}
+	fix.src, fix.target, fix.srcID, fix.tgtID = src, target, srcID, tgtID
+	return fix
 }
 
 func (f *agentFixture) makeLive(t *testing.T) model.Run {
@@ -147,7 +164,7 @@ func sendBody(to, key, text string) map[string]any {
 	}
 }
 
-func TestAgentSendDeliversToLiveRun(t *testing.T) {
+func TestAgentSendWritesOneIOARecord(t *testing.T) {
 	f := newAgentFixture(t)
 	f.makeLive(t)
 	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", sendBody(collab.ParticipantID(f.target.ID), "k1", "你测的端口是多少？"))
@@ -163,36 +180,46 @@ func TestAgentSendDeliversToLiveRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !resp.Created || resp.Delivery != model.MessageAccepted || resp.Message.Status != model.MessageAccepted ||
-		resp.Message.DeliveryID == "" || resp.Message.Seq == 0 {
+		resp.Message.DeliveryID == "" {
 		t.Fatalf("resp = %+v", resp)
 	}
-	if f.say.count() != 1 {
-		t.Fatalf("say calls = %d", f.say.count())
+	post := f.lastPost(t)
+	if post.ToParticipantID != collab.ParticipantID(f.target.ID) ||
+		post.From != f.srcID.ParticipantID || post.Kind != "question" || post.Text != "你测的端口是多少？" ||
+		post.EventID == "" {
+		t.Fatalf("IOA write = %+v", post)
 	}
-	call := f.say.last()
-	if call.intent != f.target.ID || call.session != "s_target" {
-		t.Fatalf("delivery = %+v", call)
+	if f.say.count() != 0 {
+		t.Fatalf("send-time write also used the live Say seam: %d", f.say.count())
 	}
-	for _, want := range []string{"message_id=" + resp.Message.ID, "from=" + f.srcID.ParticipantID, "kind=question", "你测的端口是多少？"} {
-		if !strings.Contains(call.text, want) {
-			t.Fatalf("peer text missing %q:\n%s", want, call.text)
-		}
+	if len(f.p.Store.Messages(10)) != 0 {
+		t.Fatal("peer message wrote a ledger row")
 	}
 }
 
-func TestAgentSendRetryDoesNotDeliverTwice(t *testing.T) {
+func TestAgentSendRetryIsIdempotentAndDifferentTextConflicts(t *testing.T) {
 	f := newAgentFixture(t)
 	f.makeLive(t)
 	body := sendBody(collab.ParticipantID(f.target.ID), "same", "hello")
 	if rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", body); rec.Code != http.StatusAccepted {
 		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
 	}
+	first := f.lastPost(t)
+	// The retry is answered by the projection, which is where the application id
+	// lives once the ledger row is gone.
+	f.srv.NativeMessageLookup = func(id string) (NativeMessage, bool) {
+		if id != first.EventID {
+			return NativeMessage{}, false
+		}
+		return NativeMessage{IOAMessageID: "ioa-" + first.EventID, EventID: first.EventID,
+			From: first.From, To: first.ToParticipantID, Kind: first.Kind, Text: first.Text}, true
+	}
 	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", body)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"created":false`) {
 		t.Fatalf("retry: %d %s", rec.Code, rec.Body.String())
 	}
-	if f.say.count() != 1 {
-		t.Fatalf("retry delivered again: %d", f.say.count())
+	if len(f.posts) != 1 {
+		t.Fatalf("retry wrote IOA again: %d writes", len(f.posts))
 	}
 	other := sendBody(collab.ParticipantID(f.target.ID), "same", "different")
 	if rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", other); rec.Code != http.StatusConflict {
@@ -200,19 +227,73 @@ func TestAgentSendRetryDoesNotDeliverTwice(t *testing.T) {
 	}
 }
 
-func TestAgentSendQueuesWhenTargetIsNotRunning(t *testing.T) {
+func TestAgentSendToAnIdleTargetIsASavedIOARecord(t *testing.T) {
 	f := newAgentFixture(t)
 	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", sendBody(collab.ParticipantID(f.target.ID), "k", "晚点看"))
-	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"delivery":"queued"`) {
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"delivery":"accepted"`) {
 		t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
 	}
 	if f.say.count() != 0 {
-		t.Fatal("queued message was delivered into a session")
+		t.Fatal("idle target was delivered into a session")
 	}
-	// The target sees it on its next read; nothing silently started a turn.
-	rec = f.call(t, f.tgtID, http.MethodGet, "/api/messages?after=0", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "晚点看") {
-		t.Fatalf("target read: %d %s", rec.Code, rec.Body.String())
+	post := f.lastPost(t)
+	if post.ToParticipantID != collab.ParticipantID(f.target.ID) {
+		t.Fatalf("IOA target = %q", post.ToParticipantID)
+	}
+}
+
+// A reply may quote a harness-native message that was never in the ledger. The
+// prompt showed its application identity (the v1 envelope event id); the write
+// path resolves it through the projection, keeps that id in content, and points
+// the transport reply edge at the IOA transport id. Unverifiable quotes are
+// still refused rather than accepted blind.
+func TestAgentSendMayReplyToANativeMessageByItsPromptIdentity(t *testing.T) {
+	f := newAgentFixture(t)
+	f.srv.NativeMessageLookup = func(id string) (NativeMessage, bool) {
+		if id != "evt-native" && id != "ioa-native-1" {
+			return NativeMessage{}, false
+		}
+		return NativeMessage{
+			IOAMessageID: "ioa-native-1", EventID: "evt-native",
+			From: collab.ParticipantID(f.target.ID), To: f.srcID.ParticipantID,
+			Kind: "question", Text: "原问题",
+		}, true
+	}
+	body := sendBody(collab.ParticipantID(f.target.ID), "reply-native", "回答")
+	body["in_reply_to"] = "evt-native"
+	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("reply to a native message: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Message model.Message `json:"message"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Message.InReplyTo != "evt-native" {
+		t.Fatalf("shown in_reply_to = %q, want the application id", resp.Message.InReplyTo)
+	}
+	post := f.lastPost(t)
+	if post.ReplyTo != "ioa-native-1" || post.InReplyTo != "evt-native" {
+		t.Fatalf("IOA reply identity = %+v, want transport edge and application id", post)
+	}
+
+	// A quote the projection cannot attribute to these two parties is refused.
+	f.srv.NativeMessageLookup = func(string) (NativeMessage, bool) {
+		return NativeMessage{IOAMessageID: "ioa-third", EventID: "evt-third", From: "pt_third", To: f.srcID.ParticipantID}, true
+	}
+	other := sendBody(collab.ParticipantID(f.target.ID), "reply-third", "引用第三方")
+	other["in_reply_to"] = "evt-third"
+	if rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", other); rec.Code != http.StatusBadRequest {
+		t.Fatalf("third-party native quote accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	// An id nobody can resolve is still refused.
+	f.srv.NativeMessageLookup = func(string) (NativeMessage, bool) { return NativeMessage{}, false }
+	unknown := sendBody(collab.ParticipantID(f.target.ID), "reply-unknown", "引用未知")
+	unknown["in_reply_to"] = "evt-missing"
+	if rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", unknown); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unresolvable quote accepted: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -255,51 +336,6 @@ func TestAgentSendValidatesFactsRepliesAndTarget(t *testing.T) {
 	}
 }
 
-func TestAgentReadAndAck(t *testing.T) {
-	f := newAgentFixture(t)
-	run := f.makeLive(t)
-	// The identity is issued for the run that is actually live; the fixture's
-	// placeholder id would be a previous-session receipt.
-	f.tgtID.RunID = run.ID
-	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages", sendBody(collab.ParticipantID(f.target.ID), "k", "看下这个"))
-	var sent struct {
-		Message model.Message `json:"message"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &sent); err != nil {
-		t.Fatal(err)
-	}
-	// The target reads what was addressed to it; the sender reads its own.
-	rec = f.call(t, f.tgtID, http.MethodGet, "/api/messages?after=0", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), sent.Message.ID) {
-		t.Fatalf("target read: %d %s", rec.Code, rec.Body.String())
-	}
-	// Only the receiver can confirm.
-	if rec := f.call(t, f.srcID, http.MethodPost, "/api/messages/"+sent.Message.ID+"/ack", nil); rec.Code != http.StatusForbidden {
-		t.Fatalf("sender ack: %d %s", rec.Code, rec.Body.String())
-	}
-	rec = f.call(t, f.tgtID, http.MethodPost, "/api/messages/"+sent.Message.ID+"/ack", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"confirmed"`) {
-		t.Fatalf("ack: %d %s", rec.Code, rec.Body.String())
-	}
-	got, _ := f.p.Store.MessageByID(sent.Message.ID)
-	if got.Status != model.MessageConfirmed || got.AckedAt == nil {
-		t.Fatalf("acked = %+v", got)
-	}
-	firstAt := *got.AckedAt
-	// The same receipt is idempotent: a second call must not move the first
-	// confirmation time or the delivery it was bound to.
-	rec = f.call(t, f.tgtID, http.MethodPost, "/api/messages/"+sent.Message.ID+"/ack", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("repeat ack: %d %s", rec.Code, rec.Body.String())
-	}
-	again, _ := f.p.Store.MessageByID(sent.Message.ID)
-	if again.AckedAt == nil || !again.AckedAt.Equal(firstAt) {
-		t.Fatalf("repeat ack moved the first confirmation time: %v -> %v", firstAt, again.AckedAt)
-	}
-	if again.AckedRunID != f.tgtID.RunID {
-		t.Fatalf("receipt bound to run %q, want %q", again.AckedRunID, f.tgtID.RunID)
-	}
-}
 
 func TestAgentParticipantsAndSelf(t *testing.T) {
 	f := newAgentFixture(t)
@@ -379,26 +415,26 @@ func TestAgentFactsSummaryAndDetail(t *testing.T) {
 	}
 	fact, err := f.p.Store.AddFact(model.Fact{
 		IntentID: f.src.ID, Kind: "vuln", Title: "测试结论", Summary: "摘要",
-		Doc: "完整正文", Confidence: "observed", Origin: "declared", Status: "unverified",
+		Doc: "完整正文", DeclaredConfidence: "observed", Origin: "declared",
 		EvidenceIDs: []string{ev.ID},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec := f.call(t, f.srcID, http.MethodGet, "/api/facts?intent="+f.src.ID, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) || strings.Contains(rec.Body.String(), "测试结论") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) || !strings.Contains(rec.Body.String(), "测试结论") {
 		t.Fatalf("facts: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "完整正文") {
 		t.Fatal("list leaked the fact body")
 	}
 	rec = f.call(t, f.srcID, http.MethodGet, "/api/facts/"+fact.ID, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) || strings.Contains(rec.Body.String(), "完整正文") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) || !strings.Contains(rec.Body.String(), "完整正文") {
 		t.Fatalf("detail: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = f.call(t, f.srcID, http.MethodGet, "/api/facts?q="+url.QueryEscape("完整正文"), nil)
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), fact.ID) {
-		t.Fatalf("search matched withheld prose: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) {
+		t.Fatalf("search did not match unverified fact: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = f.call(t, f.srcID, http.MethodGet, "/api/facts/"+fact.ID+"/history", nil)
 	if rec.Code != http.StatusNotFound {

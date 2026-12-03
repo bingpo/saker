@@ -62,7 +62,10 @@ func (s *Server) embeddingReader() retrieval.Embedder {
 	return trackedEmbedder{s.Embedder, s}
 }
 func (s *Server) searchFacts(r *http.Request) (retrieval.FactPage, error) {
-	q := factQuery(r)
+	q, err := factQuery(r)
+	if err != nil {
+		return retrieval.FactPage{}, err
+	}
 	switch q.Mode {
 	case "", "lexical":
 		return retrieval.Facts(s.Store, q)

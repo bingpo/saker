@@ -1,15 +1,10 @@
 package model
 
-import "fmt"
-
-// Premise admission has exactly one mode: verified_only (证明优先). Legacy
-// manifests are migrated to it when loaded; there is no standard/read-only
-// compatibility path in the model anymore.
-const PremiseVerifiedOnly = "verified_only"
-
-func ValidPremisePolicy(policy string) bool {
-	return policy == PremiseVerifiedOnly
-}
+// Read-side helpers around a fact's independent reviews. ReviewableKind says
+// which kinds an independent read-only proof can establish; LatestReviewForClaim
+// and CurrentProof resolve the record bound to a fact's current assertion;
+// FactPlaceholder is the session-visible identity of an assertion whose content
+// is withheld.
 
 // ReviewableKind describes assertions an independent read-only proof can
 // establish. Notes remain reference material; preserving bytes never verifies
@@ -22,41 +17,9 @@ func ReviewableKind(kind string) bool {
 	return false
 }
 
-// PremiseIssue is the shared logical admission rule. Filesystem integrity is
-// checked separately against the frozen evidence rows before model dispatch.
-// PremiseIssueReviewOnly reports whether the only thing standing between this
-// fact and admission is the verdict gate: its recorded status is unverified and
-// its kind is reviewable. With review disabled no verdict can arrive, so that
-// gate is dropped; every other reason (withdrawn, rejected, a non-reviewable
-// kind) still stands. Keeping the distinction in one place is what stops the
-// readiness check and the input freeze from drifting apart.
-func PremiseIssueReviewOnly(f Fact) bool {
-	return f.Status == "unverified" && ReviewableKind(f.Kind)
-}
-
-// A necessary premise must be a reviewable kind, verified at its current claim
-// version. Evidence bytes are a separate, recorded gap (dispatch_gap), not an
-// admission rule here. The policy parameter is retained only so callers that
-// freeze the mode still compile; the mode itself is now always verified_only.
-func PremiseIssue(f Fact, _ string) string {
-	if f.Status == "withdrawn" {
-		return "事实已撤回"
-	}
-	if f.Status == "rejected" {
-		return "事实已被否定"
-	}
-	if !ReviewableKind(f.Kind) {
-		return "此类记录仅作参考，不能作为必要前提"
-	}
-	if f.Status != "verified" {
-		return fmt.Sprintf("断言 v%d 尚未通过独立核验", f.ClaimVersion)
-	}
-	return ""
-}
-
-// LatestReviewForClaim returns the newest verdict bound to the fact's current
-// assertion. A verdict for an older claim version is history, not the current
-// review state.
+// LatestReviewForClaim returns the newest review bound to the fact's current
+// assertion. A record for an older claim version is history, not a review of
+// the current content.
 //
 // The slice order is deliberately not part of the contract: store.Reviews
 // returns newest-first, the persisted ledger keeps append order, and both are
@@ -77,21 +40,27 @@ func LatestReviewForClaim(f Fact, reviews []Review) (Review, bool) {
 	return latest, found
 }
 
+// CurrentProof returns the newest passing review of the fact's current
+// assertion. Reviews are records, not ledger state, so the fact itself is never
+// required to carry a verdict: a pass from an independent read-only run is
+// proof of the assertion it was bound to, and nothing more.
 func CurrentProof(f Fact, reviews []Review) (Review, bool) {
-	if f.Status != "verified" {
-		return Review{}, false
-	}
-	for i := len(reviews) - 1; i >= 0; i-- {
-		r := reviews[i]
-		if r.FactID == f.ID && r.ClaimVersion == f.ClaimVersion && r.ClaimHash == f.ClaimHash && r.Verdict == "pass" && r.VerifierRun != "" {
-			return r, true
+	var latest Review
+	found := false
+	for _, r := range reviews {
+		if r.FactID != f.ID || r.ClaimVersion != f.ClaimVersion || r.ClaimHash != f.ClaimHash || r.Verdict != "pass" || r.VerifierRun == "" {
+			continue
+		}
+		if !found || !r.CreatedAt.Before(latest.CreatedAt) {
+			latest, found = r, true
 		}
 	}
-	return Review{}, false
+	return latest, found
 }
 
-// FactPlaceholder is the session-visible identity of an assertion whose
-// content is withheld.
+// FactPlaceholder is the session-visible identity of an assertion whose content
+// is withheld. The withdrawal fields are kept so a reader can tell a withheld
+// row from an active one.
 func FactPlaceholder(f Fact) Fact {
-	return Fact{ID: f.ID, Kind: f.Kind, Status: f.Status}
+	return Fact{ID: f.ID, Kind: f.Kind, RetractedAt: f.RetractedAt}
 }

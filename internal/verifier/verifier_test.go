@@ -65,27 +65,46 @@ func setup(t *testing.T) (*store.Store, *model.Fact, string) {
 	return st, &f, root
 }
 
-func TestEligible(t *testing.T) {
+// CanReview is the only admission rule: a report-bound finding (vuln/cred) that
+// is not withdrawn and not already running. A note or observation is not a
+// report finding, and a withdrawn fact has nothing a reviewer may re-prove.
+func TestCanReviewAdmission(t *testing.T) {
+	withdrawnAt := time.Now()
 	cases := []struct {
+		name string
 		f    model.Fact
+		busy bool
 		want bool
 	}{
-		{model.Fact{Kind: "vuln", Status: "unverified"}, true},
-		{model.Fact{Kind: "cred", Status: "unverified"}, true},
-		{model.Fact{Kind: "vuln", Status: "verified"}, false},
-		{model.Fact{Kind: "host", Status: "unverified"}, false},
-		{model.Fact{Kind: "service", Status: "unverified"}, false},
-		{model.Fact{Kind: "note", Status: "unverified"}, false},
-		{model.Fact{Kind: "loot", Status: "unverified"}, false},
+		{"active vuln", model.Fact{ID: "f_1", Kind: "vuln"}, false, true},
+		{"active cred", model.Fact{ID: "f_2", Kind: "cred"}, false, true},
+		{"withdrawn vuln", model.Fact{ID: "f_3", Kind: "vuln", RetractedAt: &withdrawnAt}, false, false},
+		{"note", model.Fact{ID: "f_4", Kind: "note"}, false, false},
+		{"host", model.Fact{ID: "f_5", Kind: "host"}, false, false},
+		{"service", model.Fact{ID: "f_6", Kind: "service"}, false, false},
+		{"loot", model.Fact{ID: "f_7", Kind: "loot"}, false, false},
+		{"in flight vuln", model.Fact{ID: "f_8", Kind: "vuln"}, true, false},
 	}
 	for _, c := range cases {
-		if got := Eligible(c.f); got != c.want {
-			t.Errorf("Eligible(%s/%s) = %v, want %v", c.f.Kind, c.f.Status, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			v := New(nil, nil, "")
+			if c.busy {
+				if !v.claim(c.f.ID) {
+					t.Fatal("fixture could not claim the fact")
+				}
+				defer v.release(c.f.ID)
+			}
+			if got := v.CanReview(c.f); got != c.want {
+				t.Fatalf("CanReview(%+v busy=%v) = %v, want %v", c.f, c.busy, got, c.want)
+			}
+		})
 	}
 }
 
-func TestRunPassMarksVerified(t *testing.T) {
+// A run appends one review record; it does not rewrite the fact. The fact keeps
+// its claim version and stays active, and a second run can only be admitted
+// after the first releases its claim.
+func TestRunPassAppendsRecordWithoutChangingFact(t *testing.T) {
 	st, f, root := setup(t)
 	ex := &stubExec{body: `{"verdict":"pass","notes":"重跑一致","proof":"curl -H Cookie:uid=2 /admin → 200"}`}
 	v := New(st, ex, root)
@@ -98,8 +117,12 @@ func TestRunPassMarksVerified(t *testing.T) {
 		t.Fatalf("review = %+v", rev)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "verified" {
-		t.Fatalf("fact status = %s", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != f.ClaimVersion || got.ClaimHash != f.ClaimHash {
+		t.Fatalf("review rewrote the fact: before=%+v after=%+v", f, got)
+	}
+	reviews := st.Reviews(f.ID)
+	if len(reviews) != 1 || reviews[0].Verdict != "pass" || reviews[0].ClaimVersion != f.ClaimVersion {
+		t.Fatalf("review record not bound to the judged version: %+v", reviews)
 	}
 	if ex.lastReq.WorkDir == "" || !strings.Contains(ex.lastReq.Prompt, "/admin 越权") {
 		t.Fatalf("prompt/workdir not built: %+v", ex.lastReq)
@@ -109,7 +132,9 @@ func TestRunPassMarksVerified(t *testing.T) {
 	}
 }
 
-func TestRunNeedsEvidenceKeepsUnverified(t *testing.T) {
+// needs_evidence is a record, not a fact state: the fact is unchanged and the
+// finding can be re-reviewed later.
+func TestRunNeedsEvidenceOnlyAppendsRecord(t *testing.T) {
 	st, f, root := setup(t)
 	ex := &stubExec{body: `{"verdict":"needs_evidence","notes":"重跑 403，结论不成立"}`}
 	v := New(st, ex, root)
@@ -117,12 +142,18 @@ func TestRunNeedsEvidenceKeepsUnverified(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "unverified" {
-		t.Fatalf("status = %s", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("needs_evidence changed the fact: %+v", got)
+	}
+	if reviews := st.Reviews(f.ID); len(reviews) != 1 || reviews[0].Verdict != "needs_evidence" {
+		t.Fatalf("review record = %+v", reviews)
 	}
 }
 
-func TestRunRejectMarksRejected(t *testing.T) {
+// A reject is recorded; it does not mark the fact rejected because a fact has no
+// such state. Only withdrawal makes it unusable, and that is the author's or
+// operator's act.
+func TestRunRejectOnlyAppendsRecord(t *testing.T) {
 	st, f, root := setup(t)
 	ex := &stubExec{body: `{"verdict":"reject","notes":"明确否定"}`}
 	v := New(st, ex, root)
@@ -130,11 +161,16 @@ func TestRunRejectMarksRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "rejected" {
-		t.Fatalf("status = %s", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("reject changed the fact: %+v", got)
+	}
+	if reviews := st.Reviews(f.ID); len(reviews) != 1 || reviews[0].Verdict != "reject" {
+		t.Fatalf("review record = %+v", reviews)
 	}
 }
 
+// A run that ends normally without writing a verdict is an honest judgement
+// about the evidence; it is recorded as needs_evidence and leaves the fact alone.
 func TestRunWithoutVerdictIsNeedsEvidence(t *testing.T) {
 	st, f, root := setup(t)
 	ex := &stubExec{}
@@ -150,19 +186,25 @@ func TestRunWithoutVerdictIsNeedsEvidence(t *testing.T) {
 
 func TestRunRejectsIneligible(t *testing.T) {
 	st, f, root := setup(t)
+	// An observation is not a report-bound finding: CanReview refuses it before
+	// any run is bought.
 	host, _ := st.AddFact(model.Fact{IntentID: "in_1", Kind: "host", Title: "10.0.0.5"})
 	v := New(st, &stubExec{}, root)
-	if _, err := v.Run(context.Background(), host.ID); err == nil {
-		t.Fatal("observational facts must not be verified")
+	if _, err := v.Run(context.Background(), host.ID); err == nil || !strings.Contains(err.Error(), "vuln/cred") {
+		t.Fatalf("an observation was admitted to review: %v", err)
 	}
-	// Second run on the same fact is refused once it is verified.
+	// A completed review releases the claim, so the same assertion can be
+	// reviewed again: records are append-only and do not retire the finding.
 	ex := &stubExec{body: `{"verdict":"pass","notes":"ok"}`}
 	v2 := New(st, ex, root)
 	if _, err := v2.Run(context.Background(), f.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v2.Run(context.Background(), f.ID); err == nil {
-		t.Fatal("already verified fact must not be re-run")
+	if _, err := v2.Run(context.Background(), f.ID); err != nil {
+		t.Fatalf("second review of the same active finding was refused: %v", err)
+	}
+	if reviews := st.Reviews(f.ID); len(reviews) != 2 {
+		t.Fatalf("append-only reviews = %+v", reviews)
 	}
 }
 
@@ -203,22 +245,28 @@ func TestStaticFindingGetsReplayBrief(t *testing.T) {
 }
 
 // The brief must name the direction's registered premises with their current
-// assertion version and status. A review only re-runs a command: without these
-// rows it cannot notice that the premise the conclusion was derived under has
-// been withdrawn or rewritten.
-func TestReviewBriefCarriesPremisesWithVersionAndStatus(t *testing.T) {
+// assertion version and recorded state. A review only re-runs a command: without
+// these rows it cannot notice that the premise the conclusion was derived under
+// has been withdrawn or rewritten. The three states are recorded/withdrawn/missing;
+// none of them is a verdict, and none gates the reviewer's own judgement.
+func TestReviewBriefCarriesPremisesWithVersionAndState(t *testing.T) {
 	p := BuildPrompt(model.Fact{Kind: "vuln", Title: "读订单", Doc: "GET /admin"}, []string{"evidence/x.html"}, "10.0.0.0/24", []premiseRow{
-		{ID: "f_a", Title: "管理员会话", Version: 3, Status: "verified"},
+		{ID: "f_a", Title: "管理员会话", Version: 3, Status: "recorded"},
 		{ID: "f_b", Title: "内网可达", Version: 1, Status: "withdrawn"},
 		{ID: "f_c", Version: 1, Status: "missing"},
 	})
 	for _, want := range []string{
-		"## 本意图登记的前提", "f_a", "断言 v3", "已核验（可作为前提）",
-		"f_b", "已撤回（不可作为前提）", "f_c", "不在账本里（不可作为前提）",
-		"不能按", "needs_evidence",
+		"## 本意图登记的前提", "f_a", "断言 v3", "未撤回",
+		"f_b", "已撤回", "f_c", "不在账本里",
+		"复核只看证据与断言版本", "判定仍按证据给出",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("review brief missing %q:\n%s", want, p)
+		}
+	}
+	for _, banned := range []string{"未核验", "已否定", "不可作为前提", "needs_evidence 说明"} {
+		if strings.Contains(p, banned) {
+			t.Fatalf("review brief still names the removed premise state %q:\n%s", banned, p)
 		}
 	}
 }
@@ -230,7 +278,7 @@ func TestReviewBriefSaysWhenNoPremiseIsRegistered(t *testing.T) {
 	if !strings.Contains(p, "## 本意图登记的前提") {
 		t.Fatalf("premise section vanished:\n%s", p)
 	}
-	for _, want := range []string{"没有登记结构化前提", "needs_evidence"} {
+	for _, want := range []string{"没有登记结构化前提", "在 notes 里写明这一点"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("empty premise list reads as silence (%q missing):\n%s", want, p)
 		}
@@ -287,7 +335,7 @@ func TestReviewPromptShowsAWithdrawnPremise(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := ex.lastReq.Prompt
-	for _, want := range []string{"## 本意图登记的前提", prem.ID, "断言 v1", "已撤回（不可作为前提）"} {
+	for _, want := range []string{"## 本意图登记的前提", prem.ID, "断言 v1", "已撤回"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, p)
 		}
@@ -313,8 +361,8 @@ func TestReadVerdictRejectsBadValues(t *testing.T) {
 }
 
 // Start claims before returning: two concurrent requests must not both get 202
-// and then have one silently lose inside Run. The completion callback is what
-// wakes the decider, so it must fire after the verdict is stored.
+// and then have one silently lose inside Run. The completion callback fires after
+// the record is stored; the fact itself is only read, never rewritten.
 func TestStartClaimsBeforeReturning(t *testing.T) {
 	st, f, root := setup(t)
 	ex := &stubExec{body: `{"verdict":"pass","notes":"重跑一致"}`}
@@ -323,7 +371,7 @@ func TestStartClaimsBeforeReturning(t *testing.T) {
 	if err := v.Start(context.Background(), f.ID, func() { close(done) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.Start(context.Background(), f.ID, nil); err == nil || !strings.Contains(err.Error(), "正在复核") {
+	if err := v.Start(context.Background(), f.ID, nil); err == nil || !(strings.Contains(err.Error(), "正在复核") || strings.Contains(err.Error(), "只复核")) {
 		t.Fatalf("second Start = %v, want a busy refusal", err)
 	}
 	select {
@@ -332,7 +380,10 @@ func TestStartClaimsBeforeReturning(t *testing.T) {
 		t.Fatal("review did not finish")
 	}
 	got, ok := st.FactByID(f.ID)
-	if !ok || got.Status != "verified" {
-		t.Fatalf("verdict not applied: %+v", got)
+	if !ok || got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("review rewrote the fact: %+v", got)
+	}
+	if reviews := st.Reviews(f.ID); len(reviews) != 1 || reviews[0].Verdict != "pass" {
+		t.Fatalf("verdict not recorded: %+v", reviews)
 	}
 }

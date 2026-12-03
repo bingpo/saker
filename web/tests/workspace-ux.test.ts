@@ -170,7 +170,7 @@ test('report polling continues past the first refresh and finds a completed repo
   let rows: any[] = [], runs: any[] = [], running = false, posts = 0
   api.reports = async () => rows
   api.runs = async () => runs
-  api.reportPrecheck = async () => ({running, unverified: 0})
+  api.reportPrecheck = async () => ({running})
   api.createReport = async () => { posts++; return {queued: true, run_id: 'new-run'} }
   await act(async () => { renderer = create(React.createElement(Reports)) })
   const generate = () => renderer!.root.findAllByType('button').find(node => node.children.includes('生成报告'))!
@@ -199,7 +199,7 @@ test('report preview drops the old body when a report changes status or the oper
   const delayedBody = new Promise<string>((_, reject) => { rejectBody = reject })
   api.reports = async () => rows
   api.runs = async () => []
-  api.reportPrecheck = async () => ({running: false, unverified: 0})
+  api.reportPrecheck = async () => ({running: false})
   api.reportFindings = async () => []
   api.reportFileText = async (id: string) => {
     if (id === 'report-b') return 'Body of report B'
@@ -310,7 +310,7 @@ test('the precheck names the facts no report cites and the reports it could not 
   api.reports = async () => []
   api.runs = async () => []
   api.reportPrecheck = async () => ({
-    reportable: 3, unverified: 0, rejected: 0, running: false,
+    reportable: 3, running: false,
     unreported: {
       total: 2, limit: 20,
       items: [
@@ -337,9 +337,13 @@ test('the precheck names the facts no report cites and the reports it could not 
 test('a linked report opens from ?report=, so Back from a fact lands on that report', async () => {
   api.reports = async () => [{id: 'rep_live', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
   api.runs = async () => []
-  api.reportPrecheck = async () => ({running: false, unverified: 0, reportable: 1, rejected: 0})
+  api.reportPrecheck = async () => ({running: false, reportable: 1})
   api.reportFileText = async () => 'REPORT BODY'
-  api.reportFindings = async () => [{fact: 'f_a', verdict: 'confirmed', title: '示例结论'}]
+  api.reportFindings = async () => [{
+    fact: 'f_a', fact_claim_version: 2, title: '示例结论',
+    description: '示例描述', reproduction: '示例复现', evidence: [],
+    review: { verdict: 'pass', claim_version: 2, at: '2026-11-20T02:00:00Z', verifier_run: 'vr_1' },
+  }]
   const before = window.location.search
   window.location.search = '?view=reports&report=rep_live'
   try {
@@ -347,6 +351,12 @@ test('a linked report opens from ?report=, so Back from a fact lands on that rep
     await act(async () => { for (const tick of timers.values()) tick() })
     const text = JSON.stringify(renderer!.toJSON())
     assert.ok(text.includes('REPORT BODY'), 'the linked report must open its preview')
+    // The unfinished notice travels with the deep link: the page header alone is
+    // not enough when the sheet opens straight from the URL.
+    assert.ok(
+      renderer!.root.findByProps({'data-testid': 'report-unfinished-preview'}),
+      'the preview header must repeat the unfinished notice',
+    )
     const row = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_live'))!
     assert.equal(row.props['aria-expanded'], true, 'the list row must show which report is open')
   } finally {
@@ -354,11 +364,56 @@ test('a linked report opens from ?report=, so Back from a fact lands on that rep
   }
 })
 
+test('the report page marks the feature unfinished and renders only the narrowed finding shape', async () => {
+  api.reports = async () => [{id: 'rep_shape', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
+  api.runs = async () => []
+  api.reportPrecheck = async () => ({running: false, reportable: 1, cited: 1})
+  api.reportFileText = async () => 'REPORT BODY'
+  api.reportFindings = async () => [{
+    fact: 'f_shape',
+    fact_claim_version: 3,
+    title: '示例结论',
+    description: '描述正文：管理端口暴露。',
+    reproduction: 'curl http://10.0.0.5:9000/actuator/env',
+    evidence: ['evidence/e_1-actuator.txt'],
+    review: {
+      verdict: 'pass', notes: '在测试实例复现成功', claim_version: 3,
+      at: '2026-11-20T02:00:00Z', by: 'operator', verifier_run: 'vr_1',
+    },
+  }]
+  await act(async () => { renderer = create(React.createElement(Reports)) })
+  // The page-level notice stands before any preview is opened, with the exact
+  // copy the operator is told: the narrowed four-item deliverable and what is
+  // still being settled.
+  assert.ok(renderer!.root.findByProps({'data-testid': 'report-unfinished'}))
+  const notice = '报告功能未完善：当前仅输出每条漏洞的描述、复现方式、证据文件与核验记录，章节体例、严重度与交付形态仍在收窄中'
+  assert.ok(JSON.stringify(renderer!.toJSON()).includes(notice))
+
+  const open = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_shape'))!
+  await act(async () => { open.props.onClick() })
+  const text = JSON.stringify(renderer!.toJSON())
+  // A 4.1b finding row is exactly: description, reproduction, evidence files and
+  // the review record of that assertion (word + time + claim version + run).
+  assert.ok(text.includes('描述正文：管理端口暴露。'))
+  assert.ok(text.includes('curl http://10.0.0.5:9000/actuator/env'))
+  assert.ok(text.includes('e_1-actuator.txt'))
+  assert.ok(text.includes('pass（通过）'))
+  assert.ok(text.includes('断言 v3'))
+  assert.ok(text.includes('vr_1'))
+  assert.ok(text.includes('在测试实例复现成功'))
+  // No report-side grade, no confirmed/candidate state, no fixed-section tally.
+  assert.ok(!text.includes('分级'))
+  assert.ok(!text.includes('confirmed'))
+  assert.ok(!text.includes('candidate'))
+  const link = renderer!.root.findAllByType('a').find(node => String(node.props.href).includes('evidence%2Fe_1-actuator.txt'))
+  assert.ok(link, 'the finding must link its evidence file through the report file endpoint')
+})
+
 test('a report id that is not in the list says so instead of opening the first report', async () => {
   const fetched: string[] = []
   api.reports = async () => [{id: 'rep_first', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
   api.runs = async () => []
-  api.reportPrecheck = async () => ({running: false, unverified: 0, reportable: 1, rejected: 0})
+  api.reportPrecheck = async () => ({running: false, reportable: 1})
   api.reportFileText = async (id: string) => { fetched.push(id); return 'FIRST BODY' }
   api.reportFindings = async () => []
   const before = window.location.search
@@ -378,20 +433,6 @@ test('a report id that is not in the list says so instead of opening the first r
   } finally {
     window.location.search = before
   }
-})
-
-// Explicit review-off mode still produces a report, with candidates kept unverified.
-test('report generation can queue unverified candidates when reviews are disabled', async () => {
-  let posts = 0
-  api.reports = async () => []
-  api.runs = async () => []
-  api.reportPrecheck = async () => ({running: false, unverified: 2, reviews_disabled: true})
-  api.createReport = async () => { posts++; return {queued: true, run_id: 'candidates-run'} }
-  await act(async () => { renderer = create(React.createElement(Reports)) })
-  const generate = renderer!.root.findAllByType('button').find(node => node.children.includes('生成报告'))!
-  await act(async () => { await generate.props.onClick() })
-  assert.equal(posts, 1)
-  assert.match(JSON.stringify(renderer!.toJSON()), /已排队/)
 })
 
 // Candidates from an executor can already have an execution record. The detail

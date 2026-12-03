@@ -3,7 +3,8 @@
 // 文案必须与 render.ts 的绘制一致：颜色、线型、虚线环都是承诺，不是装饰。
 // 因此这里不重新声明色值，而是直接 import render.ts 的绘制色表——改画笔时
 // 图例自动跟着改，不会再出现「图例说青色、画布画绿色」的漂移。
-import { ChevronDown } from 'lucide-react'
+import { useId } from 'react'
+import { ChevronDown, Map } from 'lucide-react'
 import { useSessionState } from '@/lib/session-state'
 import { DEFAULT_GRAPH_PALETTE, type GraphPalette } from '@/graph/palette'
 
@@ -12,14 +13,11 @@ const FACT_KINDS = ['vuln', 'cred', 'host', 'service', 'loot', 'artifact', 'note
 /** 中文状态名 → render.ts 的意图状态色键。标签尽量短：两列宽度有限，
  *  详情放在 title 里，图例先保证「一眼扫得完」。 */
 const INTENT_STATUSES: readonly [string, string, string?][] = [
-  ['排队/认领/等待', 'pending', '排队、认领（claimed）和等待意图（waiting）都还没有执行，统一用琥珀色；等待意图不是停放，它会被唤醒。'],
+  ['排队/等待', 'pending', '排队（pending）和等待意图（waiting）都还没有执行，统一用琥珀色；等待意图不是停放，它会被唤醒。'],
   ['执行中', 'running'],
-  ['复核中', 'reviewing', '复核中（reviewing）：复核者正在为这条结论跑一次独立复核，青色 + 缓慢呼吸框；产出边是青色虚线。必要前提仍是蓝色实线，两者不同色。'],
-  ['失败', 'failed'],
-  ['已停止', 'stopped', '账本里是 failed 或 pending 加 hold：被指挥官/操作员显式叫停，不会自动重派，要 retry 才恢复；不等于执行失败。'],
-  ['复核未通过', 'review_failed', '复核未通过（判定 / 没跑完）：工作跑完了，但至少一条结论没能被证明；可原地重试。'],
+  ['已停止', 'stopped', 'pending 且带停止字段：上一轮运行失败或被叫停，不自动派发，需显式派发、重试或续跑。'],
   ['完成', 'done'],
-  ['停放', 'parked'],
+  ['停放', 'parked', '已停放，不再出现在工作视图；需要时可显式重开。'],
 ]
 
 function Dot({ color }: { color: string }) {
@@ -56,7 +54,7 @@ function StatusLine({ intents }: { intents: GraphPalette['intents'] }) {
     <span
       className="h-0.5 w-4 shrink-0 rounded-full"
       style={{
-        background: `linear-gradient(90deg, ${intents.pending}, ${intents.running}, ${intents.reviewing}, ${intents.done})`,
+        background: `linear-gradient(90deg, ${intents.pending}, ${intents.running}, ${intents.done})`,
       }}
       aria-hidden="true"
     />
@@ -86,7 +84,7 @@ function DoubleRing({ color }: { color: string }) {
   )
 }
 
-/** 已否定/已撤回的事实：保留事实本身的颜色，但画一到叉。 */
+/** 已撤回的事实：保留事实本身的颜色，但画一到叉。 */
 function CrossedDot({ color, crossColor }: { color: string; crossColor: string }) {
   return (
     <span
@@ -125,24 +123,6 @@ function OriginGlyph({ shape, color }: { shape: 'diamond' | 'double-ring'; color
   )
 }
 
-/** 助手卫星点：最多 3 颗 + “助×N”。 */
-function HelperGlyph({ color }: { color: string }) {
-  return (
-    <span className="relative flex h-4 w-6 shrink-0 items-center" aria-hidden="true">
-      {[0, 1, 2].map((i) => (
-        <span
-          key={i}
-          className="h-1 w-1 shrink-0 rounded-full"
-          style={{ background: color, marginLeft: i === 0 ? 0 : 2 }}
-        />
-      ))}
-      <span className="ml-0.5 text-[9px] leading-none" style={{ color }}>
-        助×3
-      </span>
-    </span>
-  )
-}
-
 /** A legend row reads as a quiet reference line, but still responds to hover. */
 function Row({ children, title }: { children: React.ReactNode; title?: string }) {
   return (
@@ -156,7 +136,7 @@ function Row({ children, title }: { children: React.ReactNode; title?: string })
 }
 
 function GroupTitle({ children }: { children: React.ReactNode }) {
-  return <div className="saker-eyebrow mb-1 mt-2 first:mt-0">{children}</div>
+  return <div className="mb-1 mt-2.5 border-t border-hairline pt-2 text-[11px] font-semibold text-ink first:mt-0 first:border-0 first:pt-0">{children}</div>
 }
 
 function Hint({ children }: { children: React.ReactNode }) {
@@ -166,6 +146,7 @@ function Hint({ children }: { children: React.ReactNode }) {
 export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { className?: string; palette?: GraphPalette }) {
   const { colors, boundaries, edges, facts, goals, intents, rings } = palette
   const [open, setOpen] = useSessionState('graph.legendOpen', false)
+  const bodyID = useId()
 
   return (
     // The card is a column: the title row (with the collapse control) is pinned,
@@ -178,7 +159,7 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
     // that scrolled a few pixels instead of the stack scrolling. The stack is the
     // scroll container; each card keeps its full height inside it.
     <div
-      className={`saker-graph-dock flex min-h-10 w-full flex-col overflow-hidden rounded-xl border border-hairline bg-card/95 text-caption shadow-lifted backdrop-blur ${
+      className={`saker-graph-dock flex min-h-10 w-full flex-col overflow-hidden rounded-xl border border-hairline bg-card text-caption shadow-lifted ${
         open ? 'min-h-40 flex-1' : 'shrink-0'
       } ${className ?? ''}`}
       data-testid="graph-legend"
@@ -187,17 +168,23 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
         type="button"
         onClick={() => setOpen(value => !value)}
         aria-expanded={open}
+        aria-controls={open ? bodyID : undefined}
         className="flex min-h-10 w-full shrink-0 items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
-        <ChevronDown
-          className={`h-4 w-4 shrink-0 text-ink-3 transition-transform duration-150 ${open ? '' : '-rotate-90'}`}
-          aria-hidden="true"
-        />
+        <Map className="size-4 shrink-0 text-info" aria-hidden="true" />
         <span className="saker-section-title">图例</span>
+        {!open && (
+          <span className="ml-auto hidden items-center gap-2 whitespace-nowrap text-[11px] text-ink-3 @sm/graph:flex">
+            <span className="flex items-center gap-1"><Dot color={colors.info} />事实</span>
+            <span className="flex items-center gap-1"><span className="h-2 w-3 rounded-full border" style={{ borderColor: intents.running }} aria-hidden="true" />意图</span>
+          </span>
+        )}
+        <ChevronDown className={`ml-auto size-4 shrink-0 text-ink-3 ${open ? '' : '-rotate-90'}`} aria-hidden="true" />
       </button>
 
       {open && (
-        <div className="saker-scroll saker-graph-legend-body min-h-0 flex-1 overflow-y-auto border-t border-hairline px-3 py-2.5">          <GroupTitle>事实（节点）</GroupTitle>
+        <div id={bodyID} className="saker-scroll saker-graph-legend-body min-h-0 flex-1 overflow-y-auto border-t border-hairline px-3 py-2.5">
+          <GroupTitle>事实（节点）</GroupTitle>
           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
             {FACT_KINDS.map((name) => (
               <Row key={name}>
@@ -225,9 +212,9 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
               />
               目标（达成后）
             </Row>
-            <Row title="事实本身仍在账本里，但状态是 rejected（已否定）或 withdrawn（已撤回）：画布保留事实色，再画一个 ×。与「引用边界」的虚环不是同一件事">
+            <Row title="事实本身仍在账本里，但已被作者或操作员撤回（withdrawn）：画布保留事实色，再画一个 ×。与「引用边界」的虚环不是同一件事">
               <CrossedDot color={colors.ink2} crossColor={colors.background} />
-              否定/撤回
+              已撤回
             </Row>
           </div>
 
@@ -249,8 +236,8 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
             </Row>
           </div>
           <Hint>
-            排队/认领/等待同色（尚未执行）；复核中为青色呼吸框，产出边青色虚线；失败与已停止不同：
-            hold 是显式叫停，需重试恢复。
+            排队/等待同色（尚未执行）；已停止指 pending 且带停止字段（上一轮失败或被叫停），
+            不会自动派发，需显式派发、重试或续跑。
           </Hint>
 
           <GroupTitle>发起者（第二通道 · 形状）</GroupTitle>
@@ -309,13 +296,13 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
               <StatusLine intents={intents} />
               产出（颜色跟随意图状态）
             </Row>
-            <Row title="from_fact_ids：意图派发的硬门槛；蓝色实线是唯一「硬门槛」色。前提不可派发时会改成点线红（阻挡）">
+            <Row title="from_fact_ids：意图挂载的事实；蓝色实线">
               <Line color={edges.premise} style="solid" />
-              必要前提
+              挂载事实
             </Row>
-            <Row title="不可复核/未核验/缺失的前提都会挡住派发（与准入同源规则）；点线红，复核通过后恢复蓝色实线">
+            <Row title="挂载的事实已撤回、被否定或不存在：点线红，是标注，不拦派发；事实被更正后恢复蓝色实线">
               <Line color={edges.premiseBlocked} style="dotted" />
-              前提不满足（阻挡）
+              挂载事实失效
             </Row>
             <Row title="context_fact_ids：阅读选择，不是派发门槛；绿色虚线">
               <Line color={edges.reference} style="dashed" />
@@ -384,15 +371,15 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
               </span>
               警告数
             </Row>
-            <Row title="步骤 pill 右上角：最多 3 颗卫星点 + “助×N”。原生 subagent 是父回合内的临时助手（active>0 时慢脉冲），不单独开 run、不计独立 usage、不产生事实；结论仍由本意图声明">
-              <HelperGlyph color={palette.helperMarker} />
-              助手（临时）
+            <Row title="Subagent 节点通过虚线连接父运行所属的意图或项目。旧运行仅有调用次数时显示“助×N”">
+              <span className="h-3 w-4 shrink-0 rounded border" style={{ borderColor: colors.ai }} aria-hidden="true" />
+              Subagent
             </Row>
           </div>
 
           <Hint>
             选中、悬停、搜索和键盘焦点只加环，不改节点颜色；方块第二行显示实际使用的模型。
-            助手是本轮的临时调用记录，不是独立 run，也不代表产生了事实。
+            Subagent 卡片显示模式、状态和已上报的用量。
           </Hint>
 
           <GroupTitle>引用边界（虚环）</GroupTitle>
@@ -405,18 +392,14 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
               <Ring color={boundaries.missing} dashed />
               引用缺失
             </Row>
-            <Row title="引用的事实被明确否定：仍然存在于账本，但不应作为当前依据">
-              <Ring color={boundaries.rejected} dashed />
-              已否定引用
-            </Row>
             <Row title="引用的事实已被作者或操作员撤回：记录与证据仍在账本里，但不作为结论或前提">
               <Ring color={boundaries.withdrawn} dashed />
               已撤回引用
             </Row>
           </div>
           <Hint>
-            引用边界是「指向的记录不在图上」，四种状态由后端 boundary.state 给出；
-            只有「未载入」能点开加载邻域，缺失、已否定、已撤回都不会点出内容。
+            引用边界是「指向的记录不在图上」，三种状态由后端 boundary.state 给出；
+            只有「未载入」能点开加载邻域，缺失、已撤回都不会点出内容。
           </Hint>
           <Hint>悬停看详情 · 滚轮缩放 · 拖拽节点（位置保留，重新布局复位） · 右侧面板左缘可拖动调宽</Hint>
         </div>

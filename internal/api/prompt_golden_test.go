@@ -120,16 +120,16 @@ func goldenDB() store.DB {
 		}},
 		Facts: []model.Fact{
 			{
-				ID: "f_goldenpremise", Kind: "host", Status: "verified",
+				ID: "f_goldenpremise", Kind: "host",
 				Title: "10.0.0.5:8080", Summary: "固定摘要：Tomcat 9.0.31 可达。",
-				Doc:        "FACT_DOC_BODY_MUST_NOT_RIDE_PROMPT",
-				Confidence: "observed", Origin: model.OriginDeclared,
+				Doc:                "FACT_DOC_BODY_MUST_NOT_RIDE_PROMPT",
+				DeclaredConfidence: "observed", Origin: model.OriginDeclared,
 				EvidenceIDs: []string{"ev_golden1"},
 			},
 			{
-				ID: "f_goldenctx", Kind: "service", Status: "unverified",
-				Title: "10.0.0.5:22", Summary: "固定参考摘要：SSH 横幅未验证。",
-				Confidence: "inferred",
+				ID: "f_goldenctx", Kind: "service",
+				Title: "10.0.0.5:22", Summary: "固定参考摘要：SSH 横幅未登记。",
+				DeclaredConfidence: "inferred",
 			},
 		},
 	}
@@ -181,12 +181,17 @@ var dispatchMarkers = []struct{ ID, Marker string }{
 	// line must be able to name the wording a run actually saw.
 	{"untrusted_input", untrustedInputHeading},
 	{"source_facts", "## 派生自这些事实"},
-	{"context_facts", "## 参考事实与未核验线索"},
+	{"context_facts", "## 参考事实"},
 	{"brief", "## 简报"},
 	{"recycling", "## 上下文与回收"},
+	// The subtask section is a versioned segment: it is the one place the
+	// dispatch brief names the native subagent modes and the rule that a
+	// subagent's answer is material, not a fact. A log line must be able to name
+	// the wording a run actually saw.
+	{"subtasks", "## 子任务（可选）"},
 	{"discipline", "## 纪律"},
 	{"evidence", "## 证据（原始材料）"},
-	{"handoff", "## 交接（必做）"},
+	{"handoff", "## 事实写入"},
 }
 
 // commanderMarkers are the versioned anchors of one commander round prompt.
@@ -263,7 +268,7 @@ func buildGolden(t *testing.T) goldenDoc {
 	}
 	return goldenDoc{
 		Schema:         "saker.prompt-golden/v1",
-		Version:        4,
+		Version:        11,
 		Description:    "P0-5 提示词/日志金样：固定夹具下的派发任务书与指挥官回合提示词版本化段落、预算常量与日志锚点。",
 		Normalization:  []string{"统一换行到 \\n", "唯一动态数据「当前时间：<RFC3339>」整行替换为「当前时间：<normalized-time>」", "夹具不含绝对路径、随机 id 或平台相关路径"},
 		Budgets:        goldenBudgets(),
@@ -281,6 +286,13 @@ func buildGolden(t *testing.T) goldenDoc {
 			"v3 两处边界各在 run journal 写一条 prompt_section（untrusted_input / untrusted_input_commander），只记段名与字节数。",
 			"v4 执行者开头恢复「意图是下一步、不是规定怎么打」：照做/改造/换路/上报由执行者判断，平台不校验是否照做；派发者附带的路线与步骤只是参考、不是完成条件。",
 			"v4 指挥官身份补回「意图不是待办清单」、代办目标变更须带 operator_message_id，并声明它附带的路线只是参考。",
+			"v5 4.1 核验降级：派发任务书新增「## 子任务（可选）」（原生 subagent 的 sync/fork/async 用法与「子任务的回答是材料，先提炼成事实、线索或证据」规则）；事实渲染不再有 verified/unverified 状态行与「视为未验证」措辞，只讲撤回与证据。",
+			"v6 4.5 任务书收窄：交接契约从逐条手册压缩为六条（身份/断言类型/结论可复核/证据/更正撤回与死后打捞/收口）+ 评估器条件行；子任务段只留产品契约（回答是材料、须提炼入账、用量计入本 run），sync/async/fork 的上下文与返回方式归 harness 工具描述，不在 Saker 提示词重复。",
+			"v7 提示词/技能体检：子任务段改为按本轮工具面条件描述、删掉 fork 用法复述、补「后台结果在后续回合读入、结算后可能读不到」的时序边界；声明示例补 severity；三形态机制与子会话归属只保留 harness 工具描述一处定义。",
+			"v8 4.3 提议并入意图：指挥官身份段删掉「批准提议只做同意或驳回」与提议前提继承规则，改为执行者可直接登记待派发意图、登记只是计划与痕迹不起 run，是否派发/并入/改写/停放由指挥官判断。",
+			"v9 交接节改为事实写入的写法说明（发现的事实写入账本，kind 按实际断言选择），去掉必做/可选的表态与「没有声明=没有交接」。",
+			"v10 意图粒度与并发口径：意图对应一个可独立验收的结果，一个结果不必再拆、多个独立结果不合成一条待办；max_runs 限制同时 running 的 run 数，不是意图数。",
+			"v11 continue 语义：任务书按原意图正文重建，目标和 eval 不变，评估器仍按原验收判分；新范围新建带自己 eval 的意图，消息不改任务书。",
 		},
 	}
 }
@@ -425,8 +437,34 @@ func TestPromptGoldenSectionsExist(t *testing.T) {
 	if strings.Contains(dispatch.Prompt, "不构成新的授权") {
 		t.Fatal("dispatch golden resurrected the authorization meta-language")
 	}
-	if !strings.Contains(dispatch.Prompt, "## 参考事实与未核验线索") || !strings.Contains(dispatch.Prompt, "note 永不进入复核") {
-		t.Fatal("dispatch golden lost the unverified-leads context section")
+	if !strings.Contains(dispatch.Prompt, "## 参考事实") || !strings.Contains(dispatch.Prompt, "记录状态见账本") {
+		t.Fatal("dispatch golden lost the context facts section")
+	}
+	// 4.1 核验降级: the brief no longer grades facts with verified/unverified.
+	// Review is an append-only record, so the wording that told a reader to treat
+	// an unreviewed fact as "unverified" is gone from the task book.
+	for _, retired := range []string{"unverified", "状态仍记为", "视为未验证", "未核验"} {
+		if strings.Contains(dispatch.Prompt, retired) {
+			t.Fatalf("dispatch golden resurrected the retired review-state wording %q:\n%s", retired, dispatch.Prompt)
+		}
+	}
+	// The subtask section is part of the locked contract: it names the three
+	// native subagent modes and the rule that their answer is material to be
+	// refined into a fact, a lead or evidence — not a fact by itself.
+	subtasks := anchorByID(t, dispatch, "subtasks")
+	if strings.Count(dispatch.Prompt, "## 子任务（可选）") != 1 {
+		t.Fatal("dispatch golden lost the subtask section")
+	}
+	for _, mode := range []string{"`sync`", "`fork`", "`async`"} {
+		if !strings.Contains(dispatch.Prompt, mode) {
+			t.Fatalf("subtask section lost the %s mode", mode)
+		}
+	}
+	if !strings.Contains(dispatch.Prompt, "提炼成事实、线索或证据") {
+		t.Fatal("subtask section lost the refine-into-fact/lead/evidence rule")
+	}
+	if subtasks.Runes <= 0 || subtasks.SectionSHA256 == "" {
+		t.Fatalf("subtask anchor is empty: %+v", subtasks)
 	}
 	if !strings.Contains(dispatch.Prompt, "## 本轮指派") || !strings.Contains(dispatch.Prompt, "验证 /admin 越权（固定夹具）") {
 		t.Fatal("dispatch golden lost the intent section or its fixture content")

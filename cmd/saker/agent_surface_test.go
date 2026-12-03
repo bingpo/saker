@@ -74,20 +74,17 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 		{http.MethodGet, "/p/p1/api/runs"},
 		{http.MethodGet, "/p/p1/api/runs/r_1/events"},
 		{http.MethodGet, "/p/p1/api/messages"},
-		{http.MethodPost, "/p/p1/api/messages/m_1/retract"},
-		// Proposals: reads are battlefield state, and the commander decides them
-		// on this base. Filing/withdrawing stays on the participant face.
-		{http.MethodGet, "/p/p1/api/proposals"},
-		{http.MethodGet, "/p/p1/api/proposals/pr_1"},
-		{http.MethodPost, "/p/p1/api/proposals/pr_1/approve"},
-		{http.MethodPost, "/p/p1/api/proposals/pr_1/reject"},
-		{http.MethodPost, "/p/p1/api/proposals/pr_1/dispatch"},
 		{http.MethodGet, "/p/p1/api/participants"},
 		// The commander note is served on this same base to the commander's
 		// per-session identity; an executor's identity gets the same 404 as a
 		// missing route (TestExecutorCredentialReadsBattlefieldOnly).
 		{http.MethodGet, "/p/p1/api/state"},
 		{http.MethodPut, "/p/p1/api/state"},
+		// The commander's own deadline is planning state like the note: read,
+		// replaced and cleared by the commander identity only.
+		{http.MethodGet, "/p/p1/api/commander/deadline"},
+		{http.MethodPut, "/p/p1/api/commander/deadline"},
+		{http.MethodDelete, "/p/p1/api/commander/deadline"},
 		// The commander's own global stop request: the one /api/project/ action a
 		// harness session may take. Pause/resume/append-goal stay operator-only.
 		// Visibility is not success: the handler additionally requires a commander
@@ -105,11 +102,6 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 	hidden := []struct{ method, path string }{
 		{http.MethodPost, "/p/p1/api/instructions"},
 		{http.MethodPut, "/p/p1/api/instructions/instruction_1"},
-		// The premise admission mode is an operator decision about what the
-		// project accepts as an actionable predecessor; a harness session only
-		// reads the resulting gate through dispatch errors. The route is read-only
-		// (one fixed mode), so there is no write to hide.
-		{http.MethodGet, "/p/p1/api/premise-policy"},
 		// One operator text entry: harness sessions receive its effects as
 		// messages/instructions/focus, never as a second control surface.
 		{http.MethodPost, "/p/p1/api/directives"},
@@ -134,6 +126,7 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 		// text through messages/instructions. Closeout asks the commander for
 		// one evidence-gated round, so starting it is an operator action too.
 		{http.MethodGet, "/api/operator-messages"},
+		{http.MethodGet, "/p/p1/api/ioa/stream"},
 		{http.MethodPost, "/api/operator-messages/seen"},
 		{http.MethodPost, "/api/project/closeout"},
 		{http.MethodPost, "/p/p1/api/project/closeout"},
@@ -177,10 +170,16 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 		{http.MethodGet, "/p/p1/api/graph/export"},
 		{http.MethodPost, "/p/p1/api/playbooks/pb_1/archive"},
 		{http.MethodPost, "/p/p1/api/retrieval/unknown"},
-		// Proposals are filed and withdrawn by the executors on the participant
-		// face; the project face only exposes the decision routes.
+		// The proposal chain is gone: an executor registers a pending intent
+		// through the same `/api/intents` handler the commander uses, so no
+		// proposal route exists on either base.
+		{http.MethodGet, "/p/p1/api/proposals"},
+		{http.MethodGet, "/p/p1/api/proposals/pr_1"},
 		{http.MethodPost, "/p/p1/api/proposals"},
 		{http.MethodPost, "/p/p1/api/proposals/pr_1/withdraw"},
+		{http.MethodPost, "/p/p1/api/proposals/pr_1/approve"},
+		{http.MethodPost, "/p/p1/api/proposals/pr_1/reject"},
+		{http.MethodPost, "/p/p1/api/proposals/pr_1/dispatch"},
 	}
 	for _, tc := range hidden {
 		if got := do(agent.Token, tc.method, tc.path); got != http.StatusNotFound {
@@ -226,13 +225,60 @@ func TestHostEnvCarriesNoCredential(t *testing.T) {
 	if !strings.Contains(joined, "CYBER_MODEL=m1") {
 		t.Fatalf("host env lost the model env: %v", env)
 	}
-	if !strings.Contains(joined, "CYBER_IOA_SEND_DISABLED=1") {
-		t.Fatal("host env must disable direct IOA sending")
+	if strings.Contains(joined, "CYBER_IOA_SEND_DISABLED") {
+		t.Fatalf("host env must not disable native IOA sending: %v", env)
 	}
 	// BASH_ENV is how the session shell gets $SAKER_AUTH/$SAKER_BATTLE; the path must
 	// be POSIX-style for Git Bash.
 	if !strings.Contains(joined, "BASH_ENV=data/harness/session-env.sh") {
 		t.Fatalf("host env lost the session shell init: %v", env)
+	}
+}
+
+// The harness's benchmark contract is not a Saker role: its identity,
+// Authorization Context and Key Principles sections describe a job this
+// platform never dispatches, and its OKF reporting interface duplicates the
+// ledger's own finding path. The scan process removes that contract for every
+// session from the host environment, and the rest of the exclusion list is a
+// deployment setting: inherited and operator-provided names must merge with the
+// Saker-owned entry instead of replacing it (the previous hostEnv only looked at
+// the model env, so an inherited list lost and a model-env list was replaced).
+func TestHostEnvMergesTheExclusionListWithBenchmark(t *testing.T) {
+	t.Setenv("CYBER_EXCLUDE_TOOLS", "")
+	defaultEnv := hostEnv([]string{"CYBER_MODEL=m1"}, "")
+	joined := strings.Join(defaultEnv, "\n")
+	if !strings.Contains(joined, "CYBER_EXCLUDE_TOOLS=benchmark") {
+		t.Fatalf("host env must exclude the harness benchmark contract: %v", defaultEnv)
+	}
+
+	// A model-env list is merged, not replaced.
+	merged := hostEnv([]string{"CYBER_EXCLUDE_TOOLS=subagent"}, "")
+	joined = strings.Join(merged, "\n")
+	if !strings.Contains(joined, "CYBER_EXCLUDE_TOOLS=subagent,benchmark") {
+		t.Fatalf("model-env exclusion list did not merge with benchmark: %v", merged)
+	}
+	if strings.Count(joined, "CYBER_EXCLUDE_TOOLS=") != 1 {
+		t.Fatalf("duplicate CYBER_EXCLUDE_TOOLS entries: %v", merged)
+	}
+
+	// An inherited list is merged too: the host process may be started from a
+	// shell that already excludes tools.
+	t.Setenv("CYBER_EXCLUDE_TOOLS", "ioa")
+	inherited := hostEnv([]string{"CYBER_EXCLUDE_TOOLS=subagent"}, "")
+	joined = strings.Join(inherited, "\n")
+	if !strings.Contains(joined, "CYBER_EXCLUDE_TOOLS=ioa,subagent,benchmark") {
+		t.Fatalf("inherited exclusion list did not merge: %v", inherited)
+	}
+	if strings.Count(joined, "CYBER_EXCLUDE_TOOLS=") != 1 {
+		t.Fatalf("duplicate CYBER_EXCLUDE_TOOLS entries: %v", inherited)
+	}
+
+	// Duplicates fold case-insensitively; the inherited spelling is kept once.
+	t.Setenv("CYBER_EXCLUDE_TOOLS", "Benchmark,ioa")
+	folded := hostEnv(nil, "")
+	joined = strings.Join(folded, "\n")
+	if !strings.Contains(joined, "CYBER_EXCLUDE_TOOLS=Benchmark,ioa") || strings.Count(joined, "CYBER_EXCLUDE_TOOLS=") != 1 {
+		t.Fatalf("exclusion list was not deduplicated: %v", folded)
 	}
 }
 

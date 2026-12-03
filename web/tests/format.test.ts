@@ -1,6 +1,6 @@
 // Display-rule tests for the console. node:test + type stripping, no DOM:
 // these functions decide what the run page shows/filters and whether a
-// direction may call itself "前提不成立", which is exactly where a wrong
+// direction may call itself "挂载事实失效", which is exactly where a wrong
 // label was shipped before (failed/held directions were mislabelled).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,22 +9,25 @@ import {
   fmtAgo,
   fmtPercent,
   hasBrokenPremise,
+  integrityLabel,
+  intentStopDetail,
+  intentStopLabel,
+  isIntentStopped,
+  isLastRunFailed,
   purposeLabel,
   runCancelDetail,
   runCancelReason,
   runStatusLabel,
   runMatchesFilter,
   secondsSince,
+  stopActorLabel,
 } from '../src/lib/format.ts'
 import type { FrontierItem, Intent, Run } from '../src/lib/types.ts'
 
 test('operator handoff has the same label in run detail, fleet rows and timeline', () => {
   assert.equal(runStatusLabel({status: 'canceled', cancel_cause: 'operator_wait'}), '等待人工')
   assert.equal(runStatusLabel({status: 'canceled', cancel_cause: 'action_wait'}), '等待外部结果')
-  // The review pause is its own switch (it cancels verifier runs only); a
-  // canceled verifier run must not read as a plain operator stop, and the
-  // project-deletion stop must not fall back to the raw enum.
-  assert.equal(runStatusLabel({status: 'canceled', cancel_cause: 'review_pause'}), '复核暂停')
+  // The project-deletion stop must not fall back to the raw enum.
   assert.equal(runStatusLabel({status: 'canceled', cancel_cause: 'project_stop'}), '项目删除取消')
   assert.match(cancelCauseText('action_wait'), /保留会话并释放执行槽/)
   assert.equal(runStatusLabel({status: 'canceled', cancel_cause: 'operator'}), '人工取消')
@@ -48,7 +51,8 @@ function intent(over: Partial<Intent> = {}): Intent {
     id: 'in_f465cf06',
     title: '8005 同源镜像疑似绕过 8040 WAF：/api 代理与文件下载重试',
     description: '',
-    status: 'failed',
+    status: 'pending',
+    stopped_reason: '上一轮运行失败',
     attempts: 0,
     created_at: '2026-11-05T09:11:12+08:00',
     updated_at: '2026-11-05T09:28:56+08:00',
@@ -82,6 +86,17 @@ test('hasBrokenPremise only fires for missing/rejected from_facts', () => {
   assert.equal(hasBrokenPremise(ready({ ready: false, blocked_on: ['f_1（已否定）'] })), true)
 })
 
+test('integrityLabel reads the byte check of registered originals', () => {
+  assert.equal(integrityLabel('none'), '无')
+  assert.equal(integrityLabel('not_checked'), '未校验')
+  assert.equal(integrityLabel('intact'), '完好')
+  assert.equal(integrityLabel('missing'), '缺失')
+  assert.equal(integrityLabel('invalid'), '不符')
+  // A value the console does not know stays "未知": it must not read as a pass.
+  assert.equal(integrityLabel('something_new'), '未知')
+  assert.equal(integrityLabel(undefined), '未知')
+})
+
 test('runCancelReason surfaces who and why for a canceled run', () => {
   assert.equal(runCancelReason(undefined), '')
   assert.equal(runCancelReason(run({ status: 'done', exit_reason: '正常结束' })), '')
@@ -103,44 +118,63 @@ test('runCancelReason surfaces who and why for a canceled run', () => {
 })
 
 test('the category is not said twice, and the reason after it stays verbatim', () => {
-  // The operator's own words, as recorded on the run that was stopped.
   const operatorInstruction =
-    '止损：操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒 in_epsagwl 给出各级 file:line 判定与 PoC 材料后再续跑'
+    '停放：操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒 in_epsagwl 给出各级 file:line 判定与 PoC 材料后再续跑'
   assert.equal(
-    runCancelDetail(run({ status: 'canceled', cancel_cause: 'stop_loss', exit_reason: operatorInstruction })),
+    runCancelDetail(run({ status: 'canceled', cancel_cause: 'park', exit_reason: operatorInstruction })),
     '操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒 in_epsagwl 给出各级 file:line 判定与 PoC 材料后再续跑',
   )
   assert.equal(
-    runCancelReason(run({ status: 'canceled', cancel_cause: 'stop_loss', exit_reason: operatorInstruction })),
-    '止损取消 · 操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒 in_epsagwl 给出各级 file:line 判定与 PoC 材料后再续跑',
+    runCancelReason(run({ status: 'canceled', cancel_cause: 'park', exit_reason: operatorInstruction })),
+    '停放 · 操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒 in_epsagwl 给出各级 file:line 判定与 PoC 材料后再续跑',
   )
-  // Only the repeated head goes: a criterion behind it is the reason and must stay.
   assert.equal(
-    runCancelDetail(run({ status: 'canceled', cancel_cause: 'stop_loss', exit_reason: '止损：连续多轮没有新事实或派发' })),
-    '连续多轮没有新事实或派发',
+    runCancelDetail(run({ status: 'canceled', cancel_cause: 'park', exit_reason: '停放：已被其他意图覆盖' })),
+    '已被其他意图覆盖',
   )
   assert.equal(runCancelDetail(run({ status: 'done' })), '')
 })
 
 test('cancelCauseText explains the mechanism behind the short label', () => {
   assert.match(cancelCauseText('worker_kill'), /终止/)
+  assert.match(cancelCauseText('park'), /停放/)
   assert.match(cancelCauseText('restart'), /重启/)
   assert.match(cancelCauseText('pause'), /暂停/)
-  // A cancellation may leave the intent held. Its cause cannot promise a successor.
+  assert.match(cancelCauseText('model_stall'), /模型停滞/)
+  assert.match(cancelCauseText('round_timeout'), /墙钟上限/)
+  // A cancellation may leave stop fields on the intent. Its cause cannot promise a successor.
   assert.doesNotMatch(cancelCauseText('watchdog'), /自动重派/)
-  assert.doesNotMatch(cancelCauseText('stop_loss'), /连续多轮|没有新事实/)
-  // The review switch is a different stop than the project pause: a canceled
-  // review must not read as "the whole engagement was paused".
-  assert.match(cancelCauseText('review_pause'), /复核暂停/)
-  assert.doesNotMatch(cancelCauseText('review_pause'), /项目暂停/)
+  // Retired stop_loss falls through to generic unknown cause text.
+  assert.equal(cancelCauseText('stop_loss'), '取消原因：stop_loss')
   assert.equal(cancelCauseText(''), '')
   assert.equal(cancelCauseText(undefined), '')
 })
 
-test('stop-loss tooltip attributes the canceled run to explicit intent cancellation', () => {
-  // The old tooltip attributed the cancellation to the inactivity alert,
-  // which only logs a warning. The intent cancellation path sets stop_loss.
-  assert.equal(cancelCauseText('stop_loss'), '止损：显式取消意图后结束本次运行')
+test('stopped pending directions distinguish stop actors from last-run failure, and exclude parked', () => {
+  assert.equal(stopActorLabel('operator'), '操作员')
+  assert.equal(stopActorLabel('commander'), '指挥官')
+  assert.equal(stopActorLabel('watchdog'), '看门狗')
+  assert.equal(stopActorLabel(''), '')
+
+  const byOperator = intent({ status: 'pending', stopped_by: 'operator', stopped_reason: '超出范围' })
+  assert.equal(isIntentStopped(byOperator), true)
+  assert.equal(isLastRunFailed(byOperator), false)
+  assert.equal(intentStopLabel(byOperator), '已停止（操作员）')
+  assert.equal(intentStopDetail(byOperator), '操作员停止：超出范围')
+
+  const lastFailed = intent({ status: 'pending', stopped_by: '', stopped_reason: '拨号失败' })
+  assert.equal(isIntentStopped(lastFailed), true)
+  assert.equal(isLastRunFailed(lastFailed), true)
+  assert.equal(intentStopLabel(lastFailed), '上一轮运行失败')
+  assert.equal(intentStopDetail(lastFailed), '上一轮运行失败：拨号失败')
+
+  const parked = intent({ status: 'parked', stopped_by: 'operator', stopped_reason: '不再推进', park_reason: '不再推进' })
+  assert.equal(isIntentStopped(parked), false)
+  assert.equal(isLastRunFailed(parked), false)
+  assert.equal(intentStopLabel(parked), '')
+
+  const queued = intent({ status: 'pending', stopped_by: '', stopped_reason: '' })
+  assert.equal(isIntentStopped(queued), false)
 })
 
 test('runMatchesFilter finds a run from either side of the id boundary', () => {

@@ -17,6 +17,7 @@ node scripts/acceptance/focus-context-ui.cjs
 node scripts/acceptance/attention-ui.cjs
 node scripts/acceptance/upgrade-ui.cjs
 node scripts/acceptance/settings-ui.cjs
+node scripts/acceptance/conversation-ui.cjs  # 本地合成 SSE、对话布局与通知折叠
 node scripts/acceptance/chat-ui.cjs      # 自包含合成数据，不依赖 .build fixture
 ```
 

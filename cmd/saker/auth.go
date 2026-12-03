@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kksty/saker/internal/aop"
 	"github.com/kksty/saker/internal/api"
 	"github.com/kksty/saker/internal/collab"
 )
@@ -330,6 +329,13 @@ func isStatePath(path string) bool {
 	return strings.HasPrefix(path, "/p/") && strings.HasSuffix(path, "/api/state")
 }
 
+// isCommanderDeadlinePath reports whether path addresses the commander's own
+// deadline. Like the note it is the commander's planning state rather than
+// battlefield data: the gate serves it only to the commander identity.
+func isCommanderDeadlinePath(path string) bool {
+	return strings.HasPrefix(path, "/p/") && strings.HasSuffix(path, "/api/commander/deadline")
+}
+
 // hostEnv is the environment the local harness host starts with: the model's
 // own variables, the Python UTF-8 defaults, and the path to the session shell
 // init. No credential is placed here: every session on a host inherits this
@@ -338,7 +344,14 @@ func isStatePath(path string) bool {
 // the operator token is dropped from the child env as well (D109).
 func hostEnv(modelEnv []string, sessionEnv string) []string {
 	out := append([]string{}, modelEnv...)
-	out = append(out, aop.DisableNativeIOASendEnv+"=1")
+	// The harness's benchmark contract is the harness's own benchmark role, not a
+	// Saker role: its identity, Authorization Context and Key Principles sections
+	// describe a job this platform never dispatches, and the OKF reporting
+	// interface duplicates the ledger's own finding path. Saker must always keep
+	// it out, while the rest of the exclusion list is a deployment setting:
+	// inherited and operator-provided names are merged with the Saker-owned
+	// entry, never replaced by it.
+	out = withExcludedTools(out, os.Getenv("CYBER_EXCLUDE_TOOLS"))
 	if path := strings.TrimSpace(sessionEnv); path != "" {
 		// Git Bash on Windows accepts forward slashes; a backslash path would be
 		// read as escapes.
@@ -354,6 +367,42 @@ func hostEnv(modelEnv []string, sessionEnv string) []string {
 	out = withDefaultEnv(out, "PYTHONUTF8", "1")
 	out = withDefaultEnv(out, "PYTHONIOENCODING", "utf-8")
 	return out
+}
+
+// withExcludedTools writes one CYBER_EXCLUDE_TOOLS definition: inherited process
+// value, caller-provided entries, then the Saker-owned benchmark name, deduped
+// case-insensitively. The benchmark contract is mandatory here; other names are
+// the deployment's choice. Replacing the list wholesale silently dropped a
+// deployment's extra exclusions, and an inherited list was overridden too.
+func withExcludedTools(env []string, inherited string) []string {
+	seen := map[string]bool{}
+	var names []string
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.TrimSpace(part)
+			key := strings.ToLower(name)
+			if name == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			names = append(names, name)
+		}
+	}
+	add(inherited)
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "CYBER_EXCLUDE_TOOLS") {
+			add(v)
+		}
+	}
+	add("benchmark")
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "CYBER_EXCLUDE_TOOLS") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "CYBER_EXCLUDE_TOOLS="+strings.Join(names, ","))
 }
 
 // withDefaultEnv appends key=value unless the caller already set that key.
@@ -409,17 +458,14 @@ var sessionWriteRoutes = map[string]bool{
 	"POST /api/goals/*/reopen":     true,
 	"POST /api/playbooks/nominate": true,
 	"POST /api/messages":           true, // say / send to the operator or a peer
-	"POST /api/messages/*/retract": true,
 	"PUT /api/state":               true, // the commander's note
-	// Proposals: an executor files them on /agent; the commander decides them
-	// here. Approve/reject/dispatch are named explicitly; creating and
-	// withdrawing stay participant-only routes.
-	"POST /api/proposals/*/approve":  true,
-	"POST /api/proposals/*/reject":   true,
-	"POST /api/proposals/*/dispatch": true,
-	"POST /api/project/standby":      true, // the commander's own stop request
-	"POST /api/operator-requests":    true, // register a request; it is not a grant
-	"PUT /api/operator-requests/*":   true,
+	"POST /api/project/standby":    true, // the commander's own stop request
+	"POST /api/operator-requests":  true, // register a request; it is not a grant
+	"PUT /api/operator-requests/*": true,
+	// The commander's own time box. The handler requires a live commander round,
+	// so the write is attributed to the round that asked for it.
+	"PUT /api/commander/deadline":    true,
+	"DELETE /api/commander/deadline": true,
 }
 
 func sessionWriteAllowed(method, path string) bool {
@@ -475,10 +521,6 @@ func normalizeSessionPath(path string) string {
 		}
 	case "messages":
 		if len(segs) == 4 && segs[3] == "retract" {
-			segs[2] = "*"
-		}
-	case "proposals":
-		if len(segs) == 4 {
 			segs[2] = "*"
 		}
 	case "operator-requests":
@@ -558,7 +600,7 @@ func agentRouteHidden(path string) bool {
 	case "retrieval":
 		return rest != "retrieval/status" && rest != "retrieval/index"
 	case "board", "intents", "facts", "evidence", "goals", "playbooks",
-		"runs", "messages", "participants", "kb", "access", "artifacts", "operator-requests", "actions", "proposals":
+		"runs", "messages", "participants", "kb", "access", "artifacts", "operator-requests", "actions":
 		// state is absent by default: it is the commander's private memory, and
 		// the gate serves it only to the commander identity (wrap → isStatePath).
 		// An executor sees the same 404 it would for a missing route.
@@ -701,7 +743,7 @@ func (a *consoleAuth) wrap(next http.Handler) http.Handler {
 				// route through because it was not in an old denial list.
 				if r.Method == http.MethodGet {
 					hidden := agentRouteHidden(r.URL.Path)
-					if isStatePath(r.URL.Path) {
+					if isStatePath(r.URL.Path) || isCommanderDeadlinePath(r.URL.Path) {
 						hidden = !scope.commander
 					}
 					if hidden {

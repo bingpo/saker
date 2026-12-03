@@ -41,7 +41,7 @@ function Harness() {
 /** One page of a fixed snapshot; a cursor means "there is another page". */
 function page(seq: number, cursor = '', factIDs: string[] = [], over: Partial<GraphRead> = {}): GraphRead {
   return {
-    facts: factIDs.map((id) => ({ id, intent_id: 'in_1', kind: 'note', title: id, summary: '', status: 'unverified', created_at: '2026-11-11T00:00:00Z' })),
+    facts: factIDs.map((id) => ({ id, intent_id: 'in_1', kind: 'note', title: id, summary: '', declared_confidence: 'observed', created_at: '2026-11-11T00:00:00Z' })),
     intents: [], goals: [], edges: [], boundary: [],
     total: factIDs.length,
     has_more: !!cursor, next_cursor: cursor,

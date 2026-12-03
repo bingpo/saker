@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { Cable, Check, Eye, EyeOff, FolderCog, KeyRound, TriangleAlert } from 'lucide-react'
-import { Badge, Button, Callout, EmptyState, Input, Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue, Skeleton, Spinner, Switch, Textarea } from '@cyber/ui'
+import { Badge, Button, Callout, EmptyState, Input, Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue, Skeleton, Spinner, Textarea } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
 import { GuardrailPolicyCard } from '@/components/GuardrailPolicyCard'
 import { ProjectSettingsCard } from '@/components/ProjectSettingsCard'
@@ -102,7 +102,6 @@ export function SettingsPage() {
     <section aria-label="运行默认值" className="space-y-3">
      <h2 className="text-h4 font-semibold text-ink">运行默认值</h2>
      <div className="grid items-start gap-4 @min-[58rem]:grid-cols-2">
-      <ReviewDefaultPanel runtime={runtime} />
       <RuntimeConcurrencyPanel runtime={runtime} />
       <TrafficRetentionPanel settings={settings} />
       {settings.data?.guardrail && <GuardrailPolicyCard
@@ -927,67 +926,10 @@ export function TrafficRetentionPanel({ settings }: { settings: AsyncState<Setti
 }
 
 /**
- * The instance default for reviews. It shares the runtime-settings endpoint with
- * the auxiliary gate: an omitted field keeps its stored value, so saving one panel
- * never overwrites the other. `--no-verify` only seeds the initial value; once
- * this is saved the file wins. Per-project overrides still take precedence — this
- * panel decides what new, reopened and inheriting projects do, never what an
- * explicitly pinned project does. The default is read when a project attaches, so
- * a running project keeps the switch it started with and is changed on its card.
+ * The auxiliary concurrency gate: one instance-level bound shared by verifier
+ * and report runs. Saving writes through the runtime-settings endpoint; an
+ * omitted field keeps its stored value.
  */
-export function ReviewDefaultPanel({ runtime }: { runtime: AsyncState<RuntimeSettings> }) {
- const [busy, setBusy] = useState(false)
- const [error, setError] = useState('')
- const [notice, setNotice] = useState('')
- const value = runtime.data?.reviews_disabled
- const known = value !== undefined
- const on = value === false
-
- async function toggle(next: boolean) {
-  if (busy || !known) return
-  setBusy(true); setError(''); setNotice('')
-  try {
-   const saved = await api.saveRuntimeSettings({ reviews_disabled: !next })
-   runtime.setData(saved)
-   setNotice(next ? '已保存，默认开启复核。' : '已保存，默认关闭复核。')
-  } catch (e) {
-   setError(`保存失败：${e instanceof Error ? e.message : String(e)}`)
-  } finally {
-   setBusy(false)
-  }
- }
-
- return (
-  <Panel
-   title="复核默认值"
-   extra={<Badge variant="outline" size="sm">实例级</Badge>}
-   bodyClassName="space-y-3"
-  >
-   <div className="flex items-center gap-3 rounded-lg border border-hairline bg-surface-2/40 p-3">
-    <Switch
-     id="review-default"
-     checked={on}
-     disabled={busy || !known || runtime.loading}
-     onCheckedChange={(next) => void toggle(next)}
-    />
-    <label htmlFor="review-default" className="min-w-0 flex-1 cursor-pointer text-ui text-ink-2">
-     <span className="block font-medium text-ink">
-      新项目的复核默认值：{known ? (on ? '开启' : '关闭') : '读取中…'}
-     </span>
-    </label>
-   </div>
-   <p className="text-caption text-ink-3">
-    跟随实例的项目在启动时读取默认值。要立即调整运行中项目的复核，请在「项目设置」中操作。
-   </p>
-   <div aria-live="polite" className="space-y-2">
-    {notice && <Callout tone="success">{notice}</Callout>}
-    {error && <Callout tone="destructive">{error}</Callout>}
-    {runtime.error && <Callout tone="warning">读取运行时设置失败：{runtime.error}</Callout>}
-   </div>
-  </Panel>
- )
-}
-
 function RuntimeConcurrencyPanel({ runtime }: { runtime: AsyncState<RuntimeSettings> }) {
  const [draft, setDraft] = useState('')
  const baseline = useRef<string>()

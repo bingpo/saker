@@ -34,7 +34,7 @@ func TestCommanderRoundPromptNamesCurrentReadEntries(t *testing.T) {
 	if strings.Contains(prompt, "POST /api/goals") {
 		t.Fatalf("commander identity still invites goal creation:\n%s", prompt)
 	}
-	for _, want := range []string{"直接互发消息", "记录交接", "意图写清目标与验收"} {
+	for _, want := range []string{"直接互发消息", "记录交接", "意图写清目标", "`eval`（验收标准）可选"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("commander identity lost collaboration autonomy %q:\n%s", want, prompt)
 		}

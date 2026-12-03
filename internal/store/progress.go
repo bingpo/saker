@@ -16,10 +16,9 @@ type RoundProgress struct {
 	NewIntents    int
 	ClosedIntents int
 	// Intent changes accumulated across the current no-progress episode.
-	Opened       int
-	Parked       int
-	Failed       int
-	ReviewFailed int
+	Opened  int
+	Parked  int
+	Stopped int
 }
 
 // ObserveDecisionRound records one decision round against the journal watermark
@@ -80,10 +79,12 @@ func (s *Store) ObserveDecisionRound(limit int) (RoundProgress, error) {
 				out.ClosedIntents++
 			case model.StatusParked:
 				mem.StallParked++
-			case model.StatusFailed:
-				mem.StallFailed++
-			case model.StatusReviewFailed:
-				mem.StallReviewFailed++
+			case model.StatusPending:
+				// A stopped pending direction (operator/watchdog stop, or the
+				// last run's failure) is work waiting for a decision.
+				if row.StoppedBy != "" || row.StoppedReason != "" {
+					mem.StallStopped++
+				}
 			}
 		}
 	}
@@ -91,7 +92,7 @@ func (s *Store) ObserveDecisionRound(limit int) (RoundProgress, error) {
 	if progressed {
 		mem.StallRounds = 0
 		mem.StallDirections = 0
-		mem.StallParked, mem.StallFailed, mem.StallReviewFailed = 0, 0, 0
+		mem.StallParked, mem.StallStopped = 0, 0
 		// A stall episode ends here: the next dry run starts a fresh episode
 		// and may escalate again once it has earned a full limit.
 		mem.StallEscalated = false
@@ -100,7 +101,7 @@ func (s *Store) ObserveDecisionRound(limit int) (RoundProgress, error) {
 		mem.StallDirections += out.NewIntents
 	}
 	out.Opened = mem.StallDirections
-	out.Parked, out.Failed, out.ReviewFailed = mem.StallParked, mem.StallFailed, mem.StallReviewFailed
+	out.Parked, out.Stopped = mem.StallParked, mem.StallStopped
 	out.Rounds = mem.StallRounds
 	if !progressed && limit > 0 && mem.StallRounds >= limit && !mem.StallEscalated {
 		// One visible alert per stall episode: the flag is durable, so neither

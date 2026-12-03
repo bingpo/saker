@@ -18,7 +18,7 @@ func TestDispatchInputAndRecordedVersionsUseSameObservation(t *testing.T) {
 	}
 	in, _ := s.CreateIntent(model.Intent{Title: "task", FromFactIDs: []string{f.ID}})
 	_, run, _ := s.StartIntentRun(in.ID, "local", "", model.Run{})
-	db, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{})
+	db, gaps, err := s.PrepareRunInput(run.ID, in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,11 +34,18 @@ func TestDispatchInputAndRecordedVersionsUseSameObservation(t *testing.T) {
 	if db.Facts[0].Summary != "first" {
 		t.Fatal("frozen input changed")
 	}
-	_, _ = s.UpdateFact(f.ID, func(f *model.Fact) { f.Status = "rejected" })
-	if _, _, err = s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{}); err == nil {
-		t.Fatal("a rejected premise dispatched")
-	} else if !strings.Contains(err.Error(), "否定") {
-		t.Fatalf("refusal does not name the rejected claim: %v", err)
+	// A mounted fact that has since been withdrawn is frozen the same way:
+	// mounting records the basis, it does not judge it. The receipt moves to the
+	// assertion as it stands now (withdrawal does not bump the claim version).
+	if _, err := s.WithdrawFact(f.ID, "operator", "", "撤回该观察"); err != nil {
+		t.Fatal(err)
+	}
+	_, now, _ := s.FactVersion(f.ID)
+	if _, _, err = s.PrepareRunInput(run.ID, in); err != nil {
+		t.Fatalf("a withdrawn premise stopped the dispatch: %v", err)
+	}
+	if saved, _ = s.GetRun(run.ID); saved.PremiseVersions[f.ID] != now {
+		t.Fatalf("re-freeze did not pin the current revision: %+v", saved.PremiseVersions)
 	}
 }
 
@@ -47,12 +54,12 @@ func TestDispatchPreparationRefusesAnIntentOwnedByAnotherRun(t *testing.T) {
 	in, _ := s.CreateIntent(model.Intent{Title: "task"})
 	_, run, _ := s.StartIntentRun(in.ID, "local", "", model.Run{})
 	_, _ = s.UpdateIntent(in.ID, func(in *model.Intent) { in.RunID = "replacement" })
-	if _, _, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{}); err == nil {
+	if _, _, err := s.PrepareRunInput(run.ID, in); err == nil {
 		t.Fatal("superseded run prepared an input")
 	}
 }
 
-func TestVerifiedOnlyPreparationRefusesAnUnreviewedClaim(t *testing.T) {
+func TestPreparationAllowsUnreviewedReplacementClaim(t *testing.T) {
 	s := open(t)
 	e, err := s.AddEvidence(model.Evidence{URI: "proof.txt"})
 	if err != nil {
@@ -70,12 +77,8 @@ func TestVerifiedOnlyPreparationRefusesAnUnreviewedClaim(t *testing.T) {
 	if _, err := s.UpdateFact(f.ID, func(f *model.Fact) { f.Summary = "unreviewed replacement" }); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{})
-	if err == nil {
-		t.Fatal("an unreviewed replacement dispatched while reviews are open")
-	}
-	if !strings.Contains(err.Error(), "独立核验") {
-		t.Fatalf("refusal does not name the missing verdict: %v", err)
+	if _, _, err = s.PrepareRunInput(run.ID, in); err != nil {
+		t.Fatalf("an unreviewed replacement was refused: %v", err)
 	}
 }
 
@@ -98,61 +101,42 @@ func TestGoalReceiptPinsClaimsAndRejectsRefutedSupport(t *testing.T) {
 	if _, err = s.ReopenGoal(g.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.UpdateFact(f.ID, func(f *model.Fact) { f.Status = "rejected" }); err != nil {
+	if _, err = s.WithdrawFact(f.ID, "operator", "", "撤回该观察"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.PinGoal(g.ID, e.ID, "refuted support", []string{f.ID}); err == nil {
-		t.Fatal("refuted support accepted")
+		t.Fatal("withdrawn support accepted")
 	}
 }
 
-// Freezing input with review disabled is recorded on the run: the policy field
-// alone cannot tell "verified_only was enforced" from "the gate was skipped".
-// A rejected premise is still recorded as a gap rather than a refusal.
-func TestPrepareRunInputRecordsSkippedReviewAndRetractedClaims(t *testing.T) {
+// The freeze judges nothing but existence: an unreviewed reviewable fact and a
+// withdrawn one both mount without a state gap, and a note mounts too.
+func TestPrepareRunInputFreezesActiveWithdrawnAndNoteFacts(t *testing.T) {
 	s := open(t)
 	e, _ := s.AddEvidence(model.Evidence{URI: "proof.txt", Digest: testDigest})
 	f, _ := s.AddFact(model.Fact{Kind: "vuln", Title: "premise", Summary: "first", EvidenceIDs: []string{e.ID}})
 	in, _ := s.CreateIntent(model.Intent{Title: "task", FromFactIDs: []string{f.ID}})
 	_, run, _ := s.StartIntentRun(in.ID, "local", "", model.Run{})
-	_, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
+	_, gaps, err := s.PrepareRunInput(run.ID, in)
 	if err != nil {
-		t.Fatalf("reviews-off dispatch refused an unverified premise: %v", err)
+		t.Fatalf("dispatch refused an unreviewed premise: %v", err)
 	}
-	if !strings.Contains(gapsText(gaps), "复核关闭") {
-		t.Fatalf("the skipped verdict is not described as closed reviews: %v", gaps)
+	if strings.Contains(gapsText(gaps), "未核验") {
+		t.Fatalf("unreviewed premise should not produce an unverified gap: %v", gaps)
 	}
-	saved, _ := s.GetRun(run.ID)
-	if !saved.ReviewSkipped {
-		t.Fatal("run does not record that review was skipped")
+	if _, err := s.WithdrawFact(f.ID, "operator", "", "撤回该观察"); err != nil {
+		t.Fatal(err)
 	}
-	_, _ = s.UpdateFact(f.ID, func(f *model.Fact) { f.Status = "rejected" })
 	in2, _ := s.CreateIntent(model.Intent{Title: "task2", FromFactIDs: []string{f.ID}})
 	_, run2, _ := s.StartIntentRun(in2.ID, "local", "", model.Run{})
-	if _, _, err = s.PrepareRunInput(run2.ID, in2, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true}); err == nil {
-		t.Fatal("a rejected premise dispatched with reviews off")
-	} else if !strings.Contains(err.Error(), "否定") {
-		t.Fatalf("refusal does not name the rejected claim: %v", err)
-	}
-}
-
-func TestPrepareRunInputRecordsANotePremiseAsReferenceOnly(t *testing.T) {
-	s := open(t)
-	bare, _ := s.AddFact(model.Fact{Kind: "vuln", Title: "no evidence", Summary: "x"})
-	in, _ := s.CreateIntent(model.Intent{Title: "a", FromFactIDs: []string{bare.ID}})
-	_, run, _ := s.StartIntentRun(in.ID, "local", "", model.Run{})
-	if _, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true}); err != nil || len(gaps) == 0 {
-		t.Fatalf("an unverified premise should be recorded, not refused: err=%v gaps=%v", err, gaps)
+	if _, _, err = s.PrepareRunInput(run2.ID, in2); err != nil {
+		t.Fatalf("a withdrawn premise stopped the dispatch: %v", err)
 	}
 	note, _ := s.AddFact(model.Fact{Kind: "note", Title: "memo", Summary: "y"})
-	in2, _ := s.CreateIntent(model.Intent{Title: "b", FromFactIDs: []string{note.ID}})
-	_, run2, _ := s.StartIntentRun(in2.ID, "local", "", model.Run{})
-	_, _, err := s.PrepareRunInput(run2.ID, in2, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
-	if err == nil {
-		t.Fatal("a note premise dispatched")
-	}
-	if !strings.Contains(err.Error(), "仅作参考") {
-		t.Fatalf("refusal does not say the kind can never be a premise: %v", err)
+	in3, _ := s.CreateIntent(model.Intent{Title: "b", FromFactIDs: []string{note.ID}})
+	_, run3, _ := s.StartIntentRun(in3.ID, "local", "", model.Run{})
+	if _, gaps, err := s.PrepareRunInput(run3.ID, in3); err != nil || len(gaps) != 0 {
+		t.Fatalf("a note fact should mount with no gaps: err=%v gaps=%v", err, gaps)
 	}
 }
 
@@ -164,7 +148,7 @@ func TestPrepareRunInputRecordsPremiseWithBrokenOriginal(t *testing.T) {
 	f, _ := s.AddFact(model.Fact{Kind: "vuln", Title: "ghost original", Summary: "x", EvidenceIDs: []string{"e_ghost"}})
 	in, _ := s.CreateIntent(model.Intent{Title: "a", FromFactIDs: []string{f.ID}})
 	_, run, _ := s.StartIntentRun(in.ID, "local", "", model.Run{})
-	_, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
+	_, gaps, err := s.PrepareRunInput(run.ID, in)
 	if err != nil {
 		t.Fatalf("a missing original stopped the dispatch: %v", err)
 	}
@@ -173,26 +157,52 @@ func TestPrepareRunInputRecordsPremiseWithBrokenOriginal(t *testing.T) {
 	}
 }
 
-// A multi-round direction's settled first run does not make its facts citable
+// A multi-round direction's settled first run does not make its facts final
 // while that direction is running a second round: the assertion can still be
-// corrected, and the downstream would be pinned to a version that moves.
-func TestPremiseRefusesFactOwnedByARunningDirection(t *testing.T) {
+// corrected. The freeze used to refuse the premise outright, which blocked the
+// real-time relay — the next round could only mount older facts. Now the
+// dispatch carries forward: the assertion is frozen at its current claim
+// version, the unsettled source is recorded as a gap with the re-read
+// reminder, and a later correction surfaces as premise_changed.
+func TestPremiseFromARunningDirectionFreezesAndRecordsAGap(t *testing.T) {
 	s := open(t)
 	a, _ := s.CreateIntent(model.Intent{Title: "A"})
-	first, _ := s.AddRun(model.Run{IntentID: a.ID, Node: "local", Status: model.RunDone})
+	first, _ := s.AddRun(model.Run{IntentID: a.ID, Node: "local"})
+	if _, err := s.UpdateRun(first.ID, func(r *model.Run) { r.Status = model.RunDone }); err != nil {
+		t.Fatal(err)
+	}
 	f, _ := s.AddFact(model.Fact{Kind: "service", Title: "obs", Summary: "s", IntentID: a.ID, SourceRunID: first.ID})
 	// A starts its second round: the run is live again, the fact is from run one.
-	if _, _, err := s.StartIntentRun(a.ID, "local", "", model.Run{}); err != nil {
+	_, second, err := s.StartIntentRun(a.ID, "local", "", model.Run{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateRun(second.ID, func(r *model.Run) { r.Status = model.RunRunning }); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := s.CreateIntent(model.Intent{Title: "B", FromFactIDs: []string{f.ID}})
 	_, runB, _ := s.StartIntentRun(b.ID, "local", "", model.Run{})
-	_, _, err := s.PrepareRunInput(runB.ID, b, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
-	if err == nil {
-		t.Fatal("a premise from a direction that is running its next round was admitted")
+	db, gaps, err := s.PrepareRunInput(runB.ID, b)
+	if err != nil {
+		t.Fatalf("a premise from a running direction still refused the dispatch: %v", err)
 	}
-	if !strings.Contains(err.Error(), "还没收口") {
-		t.Fatalf("refusal does not name the unsettled owner: %v", err)
+	// The reminder names the live owner and what protects the reader: the
+	// frozen version and premise_changed.
+	if !strings.Contains(gapsText(gaps), a.ID) || !strings.Contains(gapsText(gaps), "还没收口") ||
+		!strings.Contains(gapsText(gaps), "premise_changed") {
+		t.Fatalf("gap should record the unsettled source and the re-read reminder: %v", gaps)
+	}
+	// The freeze actually happened: the run pins the claim version the dispatch
+	// was built on, which is what premise_changed is measured against.
+	var frozen *model.Run
+	for i := range db.Runs {
+		if db.Runs[i].ID == runB.ID {
+			frozen = &db.Runs[i]
+			break
+		}
+	}
+	if frozen == nil || frozen.PremiseClaimVersions[f.ID] != f.ClaimVersion {
+		t.Fatalf("premise claim version not frozen: %+v", db.Runs)
 	}
 }
 

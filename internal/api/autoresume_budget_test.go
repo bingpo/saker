@@ -3,6 +3,8 @@ package api
 import (
 	"testing"
 
+	"github.com/kksty/saker/internal/aop"
+	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 )
 
@@ -16,7 +18,8 @@ func TestAutoResumeRefusalDoesNotSpendTheBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Store.UpdateIntent(in.ID, func(i *model.Intent) { i.Status = model.StatusFailed }); err != nil {
+	// The settlement of a failed run: pending with the failure recorded.
+	if _, err := p.Store.UpdateIntent(in.ID, func(i *model.Intent) { i.StoppedReason = "运行失败：传输" }); err != nil {
 		t.Fatal(err)
 	}
 	resetAutoResumeBudget(in.ID)
@@ -29,7 +32,7 @@ func TestAutoResumeRefusalDoesNotSpendTheBudget(t *testing.T) {
 	if used := autoResumeUsed(in.ID); used != 0 {
 		t.Fatalf("a refused start spent %d of the resume budget, want 0", used)
 	}
-	if got, _ := p.Store.GetIntent(in.ID); got.Status != model.StatusFailed {
+	if got, _ := p.Store.GetIntent(in.ID); got.Status != model.StatusPending {
 		t.Fatalf("a refused attempt changed the direction to %q", got.Status)
 	}
 
@@ -44,4 +47,36 @@ func TestAutoResumeRefusalDoesNotSpendTheBudget(t *testing.T) {
 		t.Fatalf("the started resume left no run on the direction (status %q)", got.Status)
 	}
 	waitRun(t, p, got.RunID)
+}
+
+// R14: with the transport budget spent, the direction stays pending carrying
+// the failure reason — a decision point for the commander or the operator, not
+// a parked row. Parking is a decision; the mechanism only stops retrying.
+func TestAutoResumeBudgetExhaustionLeavesPendingWithTheFailure(t *testing.T) {
+	s, p := newBindingServer(t)
+	in, err := p.Store.CreateIntent(model.Intent{Title: "三次传输失败", Description: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := p.Store.AddRun(model.Run{IntentID: in.ID, Node: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Store.UpdateIntent(in.ID, func(i *model.Intent) {
+		i.RunID = run.ID
+		i.StoppedReason = "运行失败：传输"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resetAutoResumeBudget(in.ID)
+	t.Cleanup(func() { resetAutoResumeBudget(in.ID) })
+	for i := 0; i < maxAutoResumes; i++ {
+		autoResumeMark(in.ID)
+	}
+
+	s.autoResumeAfterFailure(run.ID, in.ID, model.RunFailed, executor.Result{FailureClass: aop.FailureTransport})
+	got, _ := p.Store.GetIntent(in.ID)
+	if got.Status != model.StatusPending || got.StoppedBy != "" || got.StoppedReason == "" {
+		t.Fatalf("budget exhaustion settled = %+v, want pending with the failure and no stop actor", got)
+	}
 }

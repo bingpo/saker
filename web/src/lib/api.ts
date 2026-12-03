@@ -14,8 +14,6 @@ import type {
   BoardResponse,
   ChatResult,
   ChatTarget,
-  CommunicationQueue,
-  CommunicationStatus,
   ContinueIntentResult,
   Decision,
   DeciderStatus,
@@ -46,7 +44,6 @@ import type {
   KBCandidate,
   KBCandidateInput,
   KillWorkerResponse,
-  Message,
   ModelsCatalog,
   NodesResponse,
   Participant,
@@ -55,21 +52,16 @@ import type {
   Playbook,
   PlaybooksResponse,
   Poc,
-  PremisePolicy,
-  PremisePolicyResponse,
   ProjectExportResult,
   ProjectImportResult,
   ProjectInfo,
-  Proposal,
-  ProposalDecisionResponse,
-  ProposalPage,
   SkippedProject,
   VulnLibraryQuarantine,
   CreateProjectOptions,
   ReportMeta,
   ReportFinding,
   ReportPrecheck,
-  Review,
+  FactReview,
   RetryPreview,
   RetryResult,
   Run,
@@ -88,7 +80,6 @@ import type {
   RuntimeToolsResponse,
   UsageSummary,
   UsageBreakdown,
-  VerifierStatus,
   VerifyPendingResult,
   VulnEntry,
   WorkersResponse,
@@ -134,70 +125,6 @@ export interface ChangePage {
 
 export interface FactRead extends ReadPage { facts: Fact[] }
 
-// ---- communication backlog (GET /api/communication) ----
-//
-// The wire shapes live in types.ts (one-to-one with store.QueueStats); this
-// section only adds the small read-only helpers the Messages page needs. The
-// console shows pressure but never interprets queued as delivered: a queued
-// notice reaches the next prompt, and only a live session consumes it now.
-
-export interface QueueLimits {
-  max_messages: number
-  max_bytes: number
-}
-
-/** The tighter of the two declared bounds, clamped to 0..1 for the meter. */
-export function queueLoad(q: CommunicationQueue, limits: QueueLimits): number {
-  const byCount = limits.max_messages > 0 ? q.pending / limits.max_messages : 0
-  const byBytes = limits.max_bytes > 0 ? q.bytes / limits.max_bytes : 0
-  return Math.min(1, Math.max(byCount, byBytes))
-}
-
-/** At 80% the queue is visibly close to refusing new work; deferred already did. */
-const queuePressureThreshold = 0.8
-
-export function queueUnderPressure(q: CommunicationQueue, limits: QueueLimits): boolean {
-  return q.deferred || queueLoad(q, limits) >= queuePressureThreshold
-}
-
-export interface BacklogSummary {
-  queued: number
-  bytes: number
-  deferred: number
-  recipients: number
-}
-
-export function backlogSummary(status: CommunicationStatus | undefined): BacklogSummary {
-  const out: BacklogSummary = { queued: 0, bytes: 0, deferred: 0, recipients: 0 }
-  for (const q of status?.queues ?? []) {
-    out.queued += q.pending
-    out.bytes += q.bytes
-    if (q.deferred) out.deferred++
-    if (q.pending > 0 || q.deferred) out.recipients++
-  }
-  return out
-}
-
-export interface FactNotice {
-  factId: string
-  version: number
-  coalesced: number
-}
-
-/** The mechanical sender is the control plane's router, not a participant: it
- *  must never read as the commander or the operator speaking. */
-export function isMechanicalSender(id: string | undefined): boolean {
-  return id === 'ledger'
-}
-
-/** A routed notice points at the record by id + version; its body is never the
- *  fact text. Returns null for any row that is not one. */
-export function readFactNotice(m: Message): FactNotice | null {
-  if (!isMechanicalSender(m.from_participant_id) || !m.notice_fact_id) return null
-  return { factId: m.notice_fact_id, version: m.notice_version ?? 0, coalesced: m.coalesced ?? 0 }
-}
-
-
 export class ApiError extends Error {
   status: number
   /** Structured error code from the server (`{"error": "...", "code": "peer_denied"}`). */
@@ -211,6 +138,21 @@ export class ApiError extends Error {
     this.code = code
     this.body = body
   }
+}
+
+/**
+ * Operator-facing message for an intent action refusal. `stopped_by_operator`
+ * is the server's 409 fence for an operator-stopped direction: surface its
+ * code and text so the caller knows why the entry was refused.
+ */
+export function formatIntentActionError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'stopped_by_operator') {
+      return `操作员停止拦截（stopped_by_operator）：${error.message || '该意图已由操作员停止，需由操作员决定是否继续或重试。'}`
+    }
+    return error.message
+  }
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -414,9 +356,8 @@ export const api = {
   // project setting: one value bounds every project's auxiliary calls.
   runtimeSettings: () => get<RuntimeSettings>('/api/runtime-settings'),
   // Both fields are optional and independent: an omitted one keeps its stored
-  // value (a PUT body is never a full replacement). `reviews_disabled` is the
-  // instance default, not a live switch over running projects.
-  saveRuntimeSettings: (body: { auxiliary_concurrency?: number; reviews_disabled?: boolean }) =>
+  // value (a PUT body is never a full replacement).
+  saveRuntimeSettings: (body: { auxiliary_concurrency?: number }) =>
     put<RuntimeSettings>('/api/runtime-settings', body),
   // One explicit connectivity check against the saved unified gateway. The key
   // stays on the server; probed/ms/models/source are server metadata: source
@@ -430,16 +371,12 @@ export const api = {
 
   // The instance default for --max-runs rides along so the project-concurrency
   // form can show "inherit N" instead of guessing; round_timeout_seconds is the
-  // same thing for --round-timeout (0 = unlimited), and reviews_disabled_default
-  // lets a following project name the instance value it inherits (true = reviews
-  // closed). Each project's effective and override values are in the list.
+  // same thing for --round-timeout (0 = unlimited).
   projectIndex: () =>
     get<{
       projects: ProjectInfo[]
       max_runs: number
       round_timeout_seconds: number
-      /** True = a project with no override attaches with reviews closed. */
-      reviews_disabled_default?: boolean
       /** Data-root directories that did not load: the instance keeps serving the
        *  rest, so this is how "a project is missing" becomes visible. */
       skipped_projects?: SkippedProject[]
@@ -459,7 +396,7 @@ export const api = {
   // paused as not_started, so nothing runs until the operator starts it.
   //
   // The options are applied before the first dispatch, so a project can start with
-  // reviews closed or with its own concurrency/timeout instead of "create, pause,
+  // its own concurrency/timeout instead of "create, pause,
   // edit settings, resume". Omitted keys keep today's behaviour exactly (empty
   // object spreads to no fields); `max_runs: 0` means unlimited, and an empty
   // `round_timeout` means "inherit the instance flag".
@@ -474,24 +411,15 @@ export const api = {
   // max_runs: null restores the instance default.
   // round_timeout: "" inherits --round-timeout, "15m"/"0" set
   // the project's own commander round wall clock (0 = unlimited).
-  // reviews_disabled is the project's own override: absent is not a value here
-  // (this endpoint is a patch), `null` clears it so the project follows the
-  // instance default again, `true`/`false` pins it. When the project is attached
-  // the switch applies immediately, with the same cancel/re-arm semantics as the
-  // project's own review control.
   // The brief and the constraint document are NOT editable here any more: they are
   // the `scope`/`constraints` documents (PUT /api/documents/{kind} with a
   // revision), and the server answers 400 document_write_moved for them. Retired
-  // fields are rejected with 400, not silently ignored: verify_auto (a review
-  // switch that never existed) and premise_policy (one fixed mode, so a write
-  // could only restate it).
+  // fields are rejected with 400, not silently ignored.
   updateProject: (
     id: string,
     body: {
       max_runs?: number | null
       round_timeout?: string
-      /** `null` clears the override so the project follows the instance default. */
-      reviews_disabled?: boolean | null
     },
   ) => put<ProjectInfo>(`/api/projects/${encodeURIComponent(id)}`, body),
   deleteProject: (id: string) =>
@@ -542,13 +470,6 @@ export const api = {
   peers: () => get<PeerPolicyResponse>(`${pbase()}/api/peers`),
   savePeers: (body: PeerPolicy) => put<PeerPolicyResponse>(`${pbase()}/api/peers`, body),
 
-  // Premise policy: there is one mode. Every necessary premise must be a
-  // reviewable kind with a current-claim independent proof and intact originals;
-  // legacy standard/strict manifests are migrated when the project loads.
-  // Read-only on purpose — with one mode and a normalized manifest, a save could
-  // only restate the value while looking like a decision.
-  premisePolicy: () => get<PremisePolicyResponse>(`${pbase()}/api/premise-policy`),
-
   // ---- project namespace ----
 
   board: () => get<BoardResponse>(`${pbase()}/api/board`),
@@ -591,14 +512,25 @@ export const api = {
     get<{ direct: UsageSummary }>(
       `${pbase()}/api/intents/${encodeURIComponent(id)}/usage`,
     ),
-  // verifyBytes re-hashes every original behind the premises. It is opt-in and
-  // used by the one surface that explains why a direction cannot be dispatched:
-  // a list or a poll cannot afford the read, but the answer to "why not" must not
-  // differ from what the dispatch gate will do.
+  // verifyBytes re-hashes every original behind the mounted facts. It is opt-in:
+  // a list or a poll cannot afford the read, while the panel that shows each
+  // fact's current state answers with the same predicate the freeze records.
   intentReadiness: (id: string, opts?: { verifyBytes?: boolean }) => get<{
-    intent_id: string; policy: string; ready: boolean; integrity_checked?: boolean;
-    review_hint?: string; self_reference_hint?: string;
-    premises: { id: string; title?: string; claim_version?: number; status: string; usable: boolean; reason?: string; review_id?: string; verifier_run?: string; integrity: string; review?: { state: 'queued' | 'running' | 'cooling' | 'paused' | 'failed' | 'ineligible' | 'disabled' } }[]
+    intent_id: string
+    premises: {
+      id: string
+      title?: string
+      claim_version?: number
+      /** The three-state ledger view: recorded (present, not withdrawn),
+       *  withdrawn, or missing. There is no verification state. */
+      status: 'recorded' | 'withdrawn' | 'missing'
+      observed_at?: string
+      integrity: string
+      reason?: string
+      notice?: string
+      review_id?: string
+      verifier_run?: string
+    }[]
   }>(`${pbase()}/api/intents/${encodeURIComponent(id)}/readiness${opts?.verifyBytes ? '?verify_bytes=1' : ''}`),
   handoffIntent: (id: string, note: string, expectedVersion: number) =>
     post<{ intent: Intent; run_id: string }>(
@@ -670,19 +602,6 @@ export const api = {
   revokeInstruction: (id: string, body: { version: number; text: string; state: 'revoked' }) =>
     put<Instruction>(`${pbase()}/api/instructions/${encodeURIComponent(id)}`, body),
 
-  // Proposals: executors suggest a next intent; the console (operator) and the
-  // commander decide. Approval only creates a pending intent — a separate
-  // dispatch starts the run — so the UI keeps those as two distinct actions.
-  proposals: (status?: Proposal['status'] | 'active' | 'closed', limit = 100, cursor?: string) =>
-    get<ProposalPage>(`${pbase()}/api/proposals${queryString({ status: status ?? '', limit, cursor })}`),
-  proposal: (id: string) => get<{ proposal: Proposal }>(`${pbase()}/api/proposals/${encodeURIComponent(id)}`),
-  approveProposal: (id: string, body: { expected_version: number; note?: string }) =>
-    post<ProposalDecisionResponse>(`${pbase()}/api/proposals/${encodeURIComponent(id)}/approve`, body),
-  rejectProposal: (id: string, body: { expected_version: number; reason: string }) =>
-    post<ProposalDecisionResponse>(`${pbase()}/api/proposals/${encodeURIComponent(id)}/reject`, body),
-  dispatchProposal: (id: string, body: { expected_version: number }) =>
-    post<ProposalDecisionResponse>(`${pbase()}/api/proposals/${encodeURIComponent(id)}/dispatch`, body),
-
   // The three project documents. One call returns all three with their revision;
   // a save carries the revision it read, so a newer write cannot be overwritten
   // silently (the server answers 409 document_conflict).
@@ -697,22 +616,17 @@ export const api = {
   saveDocument: (kind: DocumentKind, body: { text: string; revision: number; goal_id?: string }) =>
     put<DocumentSaveResponse>(`${pbase()}/api/documents/${kind}`, body),
 
-  // Sticky operator stop: holds the direction (and its whole subtree) so the
-  // pump cannot re-open it; an explicit retry is the only way back. The reason
-  // is mandatory on both sides — an unexplained stop loses work, so an empty
-  // reason never reaches the wire.
-  cancelIntent: (id: string, reason: string) => {
+  // Stop / park a direction. Reason is mandatory on both sides: an unexplained
+  // park loses work, so an empty reason never reaches the wire. For a running
+  // intent the server cancels the live run (202) and settlement moves it to
+  // parked; for a quiet intent it settles parked directly (200).
+  parkIntent: (id: string, reason: string) => {
     const text = reason.trim()
     if (!text) {
-      return Promise.reject(new ApiError(400, '停止必须写理由：没有理由的停止等于丢工作'))
+      return Promise.reject(new ApiError(400, '停放必须写理由：没有理由的停放等于丢工作'))
     }
-    return post<{ intent_id: string; run_id: string; held: boolean }>(
-      `${pbase()}/api/intents/${encodeURIComponent(id)}/cancel`,
-      { reason: text },
-    )
+    return post<Intent>(`${pbase()}/api/intents/${encodeURIComponent(id)}/park`, { reason: text })
   },
-  parkIntent: (id: string, reason: string) =>
-    post<Intent>(`${pbase()}/api/intents/${encodeURIComponent(id)}/park`, { reason }),
   reopenIntent: (id: string) =>
     post<Intent>(`${pbase()}/api/intents/${encodeURIComponent(id)}/reopen`),
 
@@ -740,7 +654,11 @@ export const api = {
   // (structural ids + graph projection); omitting them keeps the legacy page.
   graph: (params: {root?:string;cursor?:string;limit?:number;depth?:number;order?:'structural'|'recent';projection?:'full'|'graph'} = {}, options?: RequestOptions) =>
     get<GraphRead>(`${pbase()}/api/graph${queryString(params)}`, options),
-  factsPage: (params: {mode?:string;q?:string;kind?:string;intent?:string;status?:string;tag?:string;cursor?:string;limit?:number} = {}, options?: RequestOptions) =>
+  // The remaining fact filter keeps the `status` query name but its only values
+  // are `active|withdrawn` (internal/api/retrieval.go factQuery): withdrawn rows
+  // are audit material, active rows are everything still in the ledger. There is
+  // no verification-status filter any more.
+  factsPage: (params: {mode?:string;q?:string;kind?:string;intent?:string;status?:'active'|'withdrawn';tag?:string;cursor?:string;limit?:number} = {}, options?: RequestOptions) =>
     get<FactRead>(`${pbase()}/api/facts${queryString(params)}`, options),
   facts: (params: { q?: string; kind?: string; intent?: string; limit?: number } = {}) => {
     const suffix = queryString({
@@ -752,9 +670,11 @@ export const api = {
     return get<{ facts: Fact[] }>(`${pbase()}/api/facts${suffix}`).then((r) => r.facts ?? [])
   },
   fact: (id: string) =>
-    get<{ fact: Fact; version?: number; evidence: Evidence[]; reviews: Review[] }>(
+    get<{ fact: Fact; version?: number; evidence: Evidence[]; reviews: FactReview[] }>(
       `${pbase()}/api/facts/${encodeURIComponent(id)}`,
     ),
+  // Verification is an append-only record: the 202 queues a real verifier run
+  // and the verdict lands in reviews[]; no fact field changes.
   verifyFact: (id: string) =>
     post<{ queued: boolean; fact_id: string }>(`${pbase()}/api/facts/${encodeURIComponent(id)}/verify`),
   // The vulnerability library is instance-level, so its rows carry project_id
@@ -764,45 +684,31 @@ export const api = {
     post<{ queued: boolean; fact_id: string }>(
       `/p/${encodeURIComponent(projectId)}/api/facts/${encodeURIComponent(factId)}/verify`,
     ),
-  // Queue a verifier run for every eligible unverified vuln/cred of the project.
-  // 202 and {queued, skipped}; 409 when a batch is already running, 503 when no
-  // verifier is configured.
+  // Queue a verifier run for every eligible (withdrawn rows excluded) vuln/cred
+  // of the project. 202 and {queued, skipped}; 409 when a batch is already
+  // running, 503 when no verifier is configured. The verdicts are appended
+  // records, so the batch changes no fact and wakes no direction.
   verifyPendingFacts: (projectId: string) =>
     post<VerifyPendingResult>(
       `/p/${encodeURIComponent(projectId)}/api/facts/verify-pending`,
     ),
-  // The review switch is per project and independent of the project pause (D137):
-  // pausing reviews never resumes the commander, and a paused project can still
-  // re-prove a finding. Project-scoped, like the batch endpoint.
-  verifierStatus: () => get<VerifierStatus>(`${pbase()}/api/verifier`),
-  pauseReviews: () =>
-    post<{ paused: boolean; canceled: number }>(`${pbase()}/api/verifier/pause`),
-  resumeReviews: () => post<{ paused: boolean }>(`${pbase()}/api/verifier/resume`),
-  // The stronger switch: closing reviews stops the verifier for this project
-  // (live runs are canceled, the pump and the fixed settlement review stop, and
-  // unverified facts keep their text). It starts closed under --no-verify; the
-  // console can open it again at runtime — resume alone cannot (409).
-  disableReviews: () =>
-    post<{ disabled: boolean; canceled: number }>(`${pbase()}/api/verifier/disable`),
-  enableReviews: () => post<{ disabled: boolean }>(`${pbase()}/api/verifier/enable`),
-  // A human verdict: reject the conclusion, or put it back to unverified. There
-  // is deliberately no "confirm" — that is what a verifier rerun is for.
-  // A human verdict binds to the assertion version the operator actually read:
-  // the server refuses (409) when the claim changed meanwhile, so a stale page
-  // cannot silently reject a conclusion nobody saw.
+  // A human verdict is an append-only record too: it says who judged which
+  // assertion version with what notes. The fact row and its version stay as
+  // written. A human verdict binds to the assertion version the operator
+  // actually read: the server refuses (409) when the claim changed meanwhile, so
+  // a stale page cannot silently judge a conclusion nobody saw.
   reviewFact: (id: string, verdict: 'reject' | 'needs_evidence', notes: string, claimVersion?: number) =>
-    post<{ review: Review }>(`${pbase()}/api/facts/${encodeURIComponent(id)}/review`, {
+    post<{ review: FactReview }>(`${pbase()}/api/facts/${encodeURIComponent(id)}/review`, {
       verdict,
       notes,
       ...(claimVersion ? { claim_version: claimVersion } : {}),
     }),
   // Withdrawal is neither a delete nor a verdict: the row stays in the ledger,
-  // and a reason is mandatory. The server decides who may call it (operator, or
-  // the authoring direction for its own still-unverified fact).
+  // and a reason is mandatory. It is the only state a fact records.
   withdrawFact: (id: string, reason: string) =>
     post<{ fact: Fact }>(`${pbase()}/api/facts/${encodeURIComponent(id)}/withdraw`, { reason }),
   reviews: (fact?: string) =>
-    get<{ reviews: Review[] }>(`${pbase()}/api/reviews${queryString({ fact })}`).then(
+    get<{ reviews: FactReview[] }>(`${pbase()}/api/reviews${queryString({ fact })}`).then(
       (r) => r.reviews ?? [],
     ),
 
@@ -820,7 +726,10 @@ export const api = {
     post<Playbook>(`${pbase()}/api/playbooks/${encodeURIComponent(id)}/retire`),
   deletePlaybook: (id: string, updated_at: string) => request<{deleted: boolean}>(`${pbase()}/api/playbooks/${encodeURIComponent(id)}`, {method:'DELETE', body:JSON.stringify({updated_at})}),
 
-  evidence: () => get<{ evidence: Evidence[] }>(`${pbase()}/api/evidence`).then((r) => r.evidence ?? []),
+  evidencePage: (params: { limit: number; cursor?: string; intent?: string; run?: string; referenced?: boolean }) =>
+    get<{ evidence: Evidence[]; total: number; total_bytes: number; next_cursor?: string }>(
+      `${pbase()}/api/evidence${queryString(params)}`,
+    ),
   // Opening this URL previews (Content-Disposition: inline); saving the original
   // is a separate, explicit request. The distinction matters for binary captures
   // that the browser would otherwise dump straight into the download tray.
@@ -876,20 +785,10 @@ export const api = {
   usageBreakdown: (options?: RequestOptions) =>
     get<UsageBreakdown>(`${pbase()}/api/usage/breakdown`, options),
 
-  // Participant conversation. Messages are records, not facts: the console shows
-  // the delivery state ("accepted" is not "read") and never feeds them to the
-  // graph.
-  messages: (limit = 200) =>
-    get<{ messages: Message[] }>(`${pbase()}/api/messages${queryString({ limit })}`).then((r) => r.messages ?? []),
-	operatorMessages: (after: number) => get<{messages:Message[];next:number;more:boolean}>(`${pbase()}/api/operator-messages${queryString({ after })}`),
-	operatorMessagesSeen:(through:number)=>post<{read:number}>(`${pbase()}/api/operator-messages/seen`,{through}),
-
-  // Per-recipient queue pressure + routing checkpoints. The operator sees every
-  // queue; a participant credential is narrowed to its own by the server.
-  communication: (recipient = '') =>
-    get<CommunicationStatus>(`${pbase()}/api/communication${queryString({ recipient })}`),
-
+  // Participant conversation is IOA-native: the console reads the project
+  // projection, not a ledger message table. There is no queue or ack cursor.
   ioaObservations: () => get<IOAObservations>(`${pbase()}/api/ioa/events`),
+  ioaStreamURL: () => `${pbase()}/api/ioa/stream`,
   instanceIOAObservations: () => get<IOAObservations>('/api/ioa/events'),
   participants: () =>
     get<{ participants: Participant[] }>(`${pbase()}/api/participants`).then(
@@ -914,9 +813,9 @@ export const api = {
   // Read-only native-session projections: the harness session, not the ledger,
   // is the authority for what the model actually did. 409 no_native_session /
   // 503 host_unavailable / 502 host_read_failed say why a read could not happen.
-  runHistory: (id: string, afterCursor = '', limit = 100) =>
+  runHistory: (id: string, afterCursor = '', limit = 100, sessionID?: string) =>
     get<RunHistoryPage>(
-      `${pbase()}/api/runs/${encodeURIComponent(id)}/history${queryString({ after_cursor: afterCursor, limit })}`,
+      `${pbase()}/api/runs/${encodeURIComponent(id)}/history${queryString({ after_cursor: afterCursor, limit, session_id: sessionID })}`,
     ),
   runCommands: (id: string) =>
     get<RunCommandsResponse>(`${pbase()}/api/runs/${encodeURIComponent(id)}/commands`),
@@ -932,9 +831,9 @@ export const api = {
     post<Run>(`${pbase()}/api/runs/${encodeURIComponent(id)}/warnings/dismiss`),
 
   reports: () => get<{ reports: ReportMeta[] }>(`${pbase()}/api/reports`).then((r) => r.reports ?? []),
-  // Advisory precheck run before a report is queued: how many conclusions would
-  // land, how many are still unverified (they can only be candidates), how many
-  // are rejected, and whether a report is already being written (D100).
+  // Advisory precheck run before a report is queued: how many live conclusions
+  // would land, how many were withdrawn, and whether a report is already being
+  // written (D100). There is no verification count: a fact has no verdict state.
   reportPrecheck: () => get<ReportPrecheck>(`${pbase()}/api/reports/precheck`),
   /** Generation-time check: the same evidence verification the report itself
    *  runs, so a missing original or altered digest is shown before the run. */
@@ -952,10 +851,11 @@ export const api = {
   },
   reportFileURL: (id: string, path: string) =>
     `${pbase()}/api/reports/${encodeURIComponent(id)}/file${queryString({ path })}`,
-  // The rows a ready report actually carries, read from the same deliverable
-  // file the operator can download. The console shows their `severity`; it does
-  // not grade. Only a ready report has this file readable (the delivery gate
-  // returns 409 otherwise), so callers gate on status before asking.
+  // The narrowed rows a ready report actually carries — description,
+  // reproduction, evidence paths and the assertion's review record — read from
+  // the same deliverable file the operator can download. The console shows those
+  // four and does not grade. Only a ready report has this file readable (the
+  // delivery gate returns 409 otherwise), so callers gate on status before asking.
   reportFindings: async (id: string, options?: RequestOptions): Promise<ReportFinding[]> => {
     const url = `${pbase()}/api/reports/${encodeURIComponent(id)}/file${queryString({ path: 'findings.json' })}`
     const res = await fetch(url, { signal: abortSignalFor(options) })
@@ -965,20 +865,29 @@ export const api = {
   },
 
   // The template library is read server-side filtered/paged: total is the whole
-  // library, matched is how many rows satisfy q (before offset/limit). Omit
-  // every param to get the whole list, which is what older callers expect.
-  pocs: (params: { q?: string; offset?: number; limit?: number } = {}) => {
+  // library, matched is how many rows satisfy q/severity (before offset/limit),
+  // and severities counts the whole library by tier. Omit every param to get the
+  // whole list, which is what older callers expect.
+  pocs: (params: { q?: string; severity?: string; offset?: number; limit?: number } = {}) => {
     const suffix = queryString({
       q: params.q,
+      severity: params.severity,
       // 0 is the default page: keep it off the wire exactly as before.
       offset: params.offset || undefined,
       limit: params.limit || undefined,
     })
-    return get<{ dir: string; pocs: Poc[] | null; total?: number; matched?: number }>(
+    return get<{ dir: string; pocs: Poc[]; total: number; matched: number; severities: Record<string, number> }>(
       `/api/pocs${suffix}`,
     )
   },
   importPocs: (path: string) => post<ImportResult>('/api/pocs/import', { path }),
+  // Upload is the same endpoint as path import: the files travel as multipart
+  // form data instead of naming a server-side directory.
+  uploadPocs: (files: File[]) => {
+    const body = new FormData()
+    for (const file of files) body.append('files', file)
+    return request<ImportResult>('/api/pocs/import', { method: 'POST', body }, false)
+  },
   importTraffic: (path: string) => post<ImportResult>(`${pbase()}/api/traffic/import`, { path }),
   httpFlows: (q = '', offset = 0, options?: RequestOptions) =>
     get<{flows: HTTPFlowRecord[]; total: number}>(

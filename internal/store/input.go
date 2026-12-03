@@ -7,46 +7,21 @@ import (
 	"github.com/kksty/saker/internal/model"
 )
 
-// DispatchGate is how one dispatch treats necessary premises.
-//
-// The premise gate forks on the effective review mode, which is what AGENTS.md
-// says and what the operator actually chose:
-//   - reviews open: a necessary premise must carry a verdict at its current
-//     claim version (verified_only is the admission mode too), so an unverified
-//     premise stops the dispatch with a reason;
-//   - reviews closed: no verdict can arrive, so unverified facts may be used as
-//     premises and the run records that they were unverified (status stays
-//     unverified); only withdrawn/rejected (and kinds a review can never
-//     establish) still stop it.
-//
-// Integrity gaps in the evidence rows — a registered original that is gone or
-// carries no digest — are recorded on the run and never stop a dispatch: an
-// incomplete evidence chain is an observation about the record, not a reason to
-// keep an engagement from being tested.
-type DispatchGate struct {
-	// ReviewsOff is the project's effective review switch.
-	ReviewsOff bool
-}
-
 // PrepareRunInput freezes the actual input and its versions together.
 // Claiming a task happens earlier: observations can change during preparation.
 //
-// The returned gaps are the premise problems this dispatch carried forward but
-// did not refuse: the caller records them on the run. A refused premise returns
-// an error instead and leaves the run unfrozen.
+// A mounted fact only has to exist to be frozen; its state is not judged here.
+// Integrity gaps in evidence rows and unsettled fact sources are recorded in
+// the returned gaps and never stop a dispatch.
 //
 // Three sets are frozen because they answer different questions later:
-//   - PremiseVersions: the required facts this dispatch is based on (their
+//   - PremiseVersions: the mounted facts this dispatch is based on (their
 //     record revisions, used by the change views);
 //   - PremiseClaimVersions: the assertion versions a reviewer would need to
 //     reproduce a conclusion from this input;
 //   - ContextFactVersions: the explicit references/pins the task selected, so a
 //     later focus projection can tell what the run actually saw.
-func (s *Store) PrepareRunInput(runID string, task model.Intent, policy string, gate DispatchGate) (DB, []string, error) {
-	off := gate.ReviewsOff
-	if !model.ValidPremisePolicy(policy) {
-		return DB{}, nil, fmt.Errorf("unknown premise policy %q", policy)
-	}
+func (s *Store) PrepareRunInput(runID string, task model.Intent) (DB, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index := -1
@@ -92,23 +67,15 @@ func (s *Store) PrepareRunInput(runID string, task model.Intent, policy string, 
 			return DB{}, nil, fmt.Errorf("premise %s is missing", id)
 		}
 		f := r.value.(model.Fact)
-		// A premise written by a direction that has not settled is not a
-		// premise yet: the row can still be corrected under the direction that
-		// cites it, and the downstream would be pinned to a version that no
-		// longer exists. This is an ordering rule, not a review gate — the same
-		// shape as depending only on facts that have already been produced.
-		// Waiting for the owner to settle, or citing the row as context instead,
-		// are the two ways out.
+		// A premise written by a direction that has not settled can still be
+		// corrected under the direction that cites it. Refusing it blocked the
+		// real-time relay: the next round could only mount older facts and the
+		// fresh ones travelled through the commander's transcription. The freeze
+		// below already pins the assertion version, and a later correction is
+		// surfaced as premise_changed — so the dispatch carries forward and the
+		// state is recorded as a gap, not treated as a veto.
 		if owner := s.PremiseOwnerStillLive(f, task.ID); owner != "" {
-			return DB{}, nil, fmt.Errorf("premise %s：来源 %s 还没收口，现在不能当必要前提；等它收口，或改用 context_fact_ids 只读参考", id, owner)
-		}
-		if issue := model.PremiseIssue(f, policy); issue != "" {
-			if !(off && model.PremiseIssueReviewOnly(f)) {
-				return DB{}, nil, fmt.Errorf("premise %s claim v%d (%s): %s", id, f.ClaimVersion, policy, issue)
-			}
-			// Reviews are closed, so no verdict can arrive; the fact is usable
-			// and the run records that it was not verified.
-			gaps = append(gaps, fmt.Sprintf("前提 %s：断言 v%d 未核验（复核关闭）", id, f.ClaimVersion))
+			gaps = append(gaps, fmt.Sprintf("前提 %s：%s", id, UnsettledPremiseSourceReason(owner, f.ClaimVersion)))
 		}
 		// A registered original that is gone or cannot back the claim is an
 		// integrity gap in the record. It is recorded, not turned into a veto:
@@ -130,11 +97,6 @@ func (s *Store) PrepareRunInput(runID string, task model.Intent, policy string, 
 				gaps = append(gaps, fmt.Sprintf("前提 %s 的原件 %s 没有保全摘要", id, eid))
 			}
 		}
-		if policy == model.PremiseVerifiedOnly && !off {
-			if _, proven := model.CurrentProof(f, s.db.Reviews); !proven {
-				return DB{}, nil, fmt.Errorf("premise %s 缺少当前断言的独立核验收据", id)
-			}
-		}
 		versions[id] = r.version
 		claims[id] = f.ClaimVersion
 	}
@@ -148,8 +110,6 @@ func (s *Store) PrepareRunInput(runID string, task model.Intent, policy string, 
 		}
 	}
 	s.db.Runs[index].PremiseVersions = versions
-	s.db.Runs[index].PremisePolicy = policy
-	s.db.Runs[index].ReviewSkipped = off
 	s.db.Runs[index].PremiseClaimVersions = claims
 	s.db.Runs[index].ContextFactVersions = contextVersions
 	if err := s.flush("run"); err != nil {
@@ -169,6 +129,14 @@ func (s *Store) PrepareRunInput(runID string, task model.Intent, policy string, 
 		db.Intents[i].InterestEntityRefs = append([]string(nil), task.InterestEntityRefs...)
 	}
 	return db, gaps, nil
+}
+
+// UnsettledPremiseSourceReason explains the same source state at readiness
+// and at input freeze. It is a reminder, not a refusal: the premise is frozen
+// at its current assertion version, a later correction surfaces as
+// premise_changed, and the reader re-reads it by id.
+func UnsettledPremiseSourceReason(owner string, claimVersion uint64) string {
+	return fmt.Sprintf("来源 %s 还没收口，按当前断言 v%d 冻结；来源之后更正时会出现 premise_changed，按 id 重读", owner, claimVersion)
 }
 
 // premiseOwnerStillLive names the run or direction that still owns this fact and

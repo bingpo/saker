@@ -1,17 +1,17 @@
-import { focusStatusLabel } from './focus.ts'
 import type { Fact, FrontierItem } from './types.ts'
 
 /**
  * One direction's own detail is read from three places that must not be merged
  * into a fourth vocabulary:
  *
- *  - the intent row (status / wait / park / hold) — 现状 and 等待原因;
+ *  - the intent row (status / wait / park / stopped_by / stopped_reason) — 现状 and 等待原因;
  *  - its runs (`purpose == ""`) — 历次运行;
  *  - the facts it declared (`GET /api/intents/{id}`) — 关联证据.
  *
  * The helpers here only count and classify what the server returned. They never
- * decide that a fact is proven: status and evidence count are shown as stored.
- * A premise the page did not receive is reported as missing, not as verified.
+ * decide that a fact is proven: a fact has only two states, active or withdrawn,
+ * and the independent review records are read separately. A premise the page did
+ * not receive is reported as missing, not as standing.
  */
 
 /** Which gate a fact sits on for this direction. */
@@ -21,10 +21,8 @@ export interface IntentFactRow {
   id: string
   kind: string
   title: string
-  /** 未复核 / 已复核 / 已否定 / 已撤回 — the focus panel's labels, not a second table. */
-  status: string
-  /** Raw ledger status, for the tooltip and for filtering. */
-  rawStatus: string
+  /** True when the author/operator withdrew the record. */
+  withdrawn: boolean
   version: number
   evidence: number
   role: IntentFactRole
@@ -36,10 +34,10 @@ export interface IntentFactsSummary {
   /** `facts_total` from the response; equals `listed` when the server did not say. */
   total: number
   listed: number
-  verified: number
-  unverified: number
-  /** rejected + withdrawn: the direction cannot stand on these either. */
-  closed: number
+  /** Rows the author/operator withdrew. */
+  withdrawn: number
+  /** Rows still in the ledger (not withdrawn). */
+  active: number
   /** Sum of evidence ids across the listed rows (not a project-wide count). */
   evidence: number
   premises: number
@@ -64,8 +62,7 @@ export function summarizeIntentFacts(
     id: fact.id,
     kind: fact.kind || 'fact',
     title: fact.title || fact.summary || fact.id,
-    status: focusStatusLabel(fact.status),
-    rawStatus: fact.status,
+    withdrawn: Boolean(fact.withdrawn),
     version: fact.claim_version ?? 0,
     evidence: fact.evidence_ids?.length ?? 0,
     role: premise.has(fact.id) ? 'premise' : 'declared',
@@ -76,9 +73,8 @@ export function summarizeIntentFacts(
     rows,
     total: Math.max(opts.total ?? rows.length, rows.length),
     listed: rows.length,
-    verified: rows.filter((row) => row.rawStatus === 'verified').length,
-    unverified: rows.filter((row) => row.rawStatus === 'unverified').length,
-    closed: rows.filter((row) => row.rawStatus === 'rejected' || row.rawStatus === 'withdrawn').length,
+    withdrawn: rows.filter((row) => row.withdrawn).length,
+    active: rows.filter((row) => !row.withdrawn).length,
     evidence: rows.reduce((sum, row) => sum + row.evidence, 0),
     premises: rows.filter((row) => row.role === 'premise').length,
     missingPremises: premiseIDs.filter((id) => id && !seen.has(id)),
@@ -88,12 +84,13 @@ export function summarizeIntentFacts(
 
 export interface PremiseBlocker {
   id: string
-  /** Why the premise is unusable — the board appends it as 不存在/已撤回/已否定. */
+  /** Why the fact is not standing — the board appends it as 不存在/已撤回. */
   reason: string
 }
 
 export interface PremiseBlockers {
-  /** Premises whose fact is missing/withdrawn/rejected: dispatch will be refused. */
+  /** Premises whose fact is missing or withdrawn: an annotation, not a
+   *  dispatch blocker. */
   blocked: PremiseBlocker[]
   /** Premises whose assertion version moved after this direction was written. */
   changed: string[]
@@ -101,7 +98,7 @@ export interface PremiseBlockers {
 
 /**
  * The board's frontier row carries blocked premises as `"<id>（<reason>）"` (see
- * board.go: it appends 不存在 / 已撤回 / 已否定), so the detail must split the two:
+ * board.go: it appends 不存在 / 已撤回), so the detail must split the two:
  * the id is what a link can open, the reason is what the operator reads. A fact
  * that does not exist cannot be opened and stays plain text.
  */
@@ -128,26 +125,19 @@ function unique(ids?: string[]): string[] {
 }
 
 /**
- * Premise readiness answers "can this direction run, and what blocks it". A
- * direction that is held (sticky stop) or already done will not be dispatched,
- * so the panel must not keep polling the byte-level check for it: the state
- * sentence below is what the operator needs instead.
+ * True when every fact the park recorded has a readiness row that is standing:
+ * present in the response and neither missing nor withdrawn. This is what the
+ * control plane reports as `parked_premise_ready` — the facts were corrected,
+ * not that a review passed.
  */
-const READINESS_STATUSES: ReadonlySet<string> = new Set([
-  'pending',
-  'claimed',
-  'running',
-  'waiting',
-  'reviewing',
-])
-
-export function readinessApplies(status?: string, hold?: boolean): boolean {
-  return !hold && READINESS_STATUSES.has(status ?? '')
-}
-
-/** The sentence that replaces the readiness block for a direction that will not run. */
-export function readinessNotice(status?: string, hold?: boolean): string {
-  if (hold) return '已停止 · 需重试'
-  if (status === 'done') return '已完成'
-  return ''
+export function parkedPremisesReady(
+  parkedIDs: string[] | undefined,
+  premises: { id: string; status: string }[] | undefined,
+): boolean {
+  if (!premises) return false
+  for (const id of parkedIDs ?? []) {
+    const row = premises.find((p) => p.id === id)
+    if (!row || row.status === 'missing' || row.status === 'withdrawn') return false
+  }
+  return true
 }

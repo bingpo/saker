@@ -31,11 +31,11 @@ type Boundary struct {
 	State string `json:"state"`
 }
 
-// FactMeta is the count/verdict projection of one fact returned by a graph
+// FactMeta is the count/review projection of one fact returned by a graph
 // page. It always accompanies the fact so a client that dropped the original
-// lists (projection=graph) can still show "N evidence / M refs" and "复核的是
-// 旧断言"; the详情 panel re-fetches the bytes by id instead of the graph
-// inventing them.
+// lists (projection=graph) can still show "N evidence / M refs" and whether the
+// append-only review records predate the current assertion; the详情 panel
+// re-fetches the bytes by id instead of the graph inventing them.
 type FactMeta struct {
 	ID                   string `json:"id"`
 	NeedsReview          bool   `json:"needs_review"`
@@ -222,14 +222,15 @@ func Graph(s *store.Store, q GraphQuery) (GraphPage, error) {
 	// neighbourhood read (root-scoped queries) does not carry the review table,
 	// so fall back to the live review list there; a full ReadAt snapshot already
 	// has the snapshot-era reviews.
-	latest := latestReviewByFact(db.Reviews)
+	reviews := db.Reviews
 	if db.ReadExistence != nil {
-		latest = latestReviewByFact(s.Reviews(""))
+		reviews = s.Reviews("")
 	}
+	byFact := reviewsByFact(reviews)
 	factMeta := map[string]FactMeta{}
 	for _, id := range ids {
 		if f, ok := nodes[id].(model.Fact); ok {
-			factMeta[id] = factMetaOf(f, latest)
+			factMeta[id] = factMetaOf(f, byFact[f.ID])
 		}
 	}
 	ids = orderGraphIDs(q, db, ids)

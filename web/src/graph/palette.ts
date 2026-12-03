@@ -52,8 +52,8 @@ function graphPalette(colors: typeof CANVAS) {
     loot: colors.warning, artifact: colors.caution, note: colors.ink3,
   }
   const intents: Record<string, string> = {
-    running: colors.primary, claimed: colors.warning, pending: colors.warning, waiting: colors.warning,
-    reviewing: colors.review, done: colors.success, failed: colors.ai, review_failed: colors.caution,
+    running: colors.primary, pending: colors.warning, waiting: colors.warning,
+    done: colors.success,
     parked: colors.ink3, stopped: colors.stopped,
   }
   return {
@@ -74,7 +74,6 @@ function graphPalette(colors: typeof CANVAS) {
     boundaries: {
       not_loaded: colors.ink3,
       missing: translucent(colors.primary, 72),
-      rejected: translucent(colors.ai, 72),
       withdrawn: translucent(colors.warning, 72),
     },
     goals: { met: colors.success, open: colors.warning },

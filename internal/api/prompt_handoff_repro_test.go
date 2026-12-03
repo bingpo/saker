@@ -13,7 +13,7 @@ import (
 // in-progress edits.
 func TestHandoffRequiresVulnReproMaterial(t *testing.T) {
 	var b strings.Builder
-	writeHandoff(&b)
+	writeHandoff(&b, "")
 	p := b.String()
 	for _, want := range []string{"最小复现命令", "请求报文", "响应报文", "判据"} {
 		if !strings.Contains(p, want) {

@@ -28,8 +28,8 @@ func TestReviewCannotBindToAnAssertionChangedMidReview(t *testing.T) {
 	if !errors.Is(err, store.ErrReviewConflict) {
 		t.Fatalf("stale verdict error = %v, want ErrReviewConflict", err)
 	}
-	if got, _ := st.FactByID(reviewed.ID); got.Status != "unverified" {
-		t.Fatalf("stale verdict applied: %q", got.Status)
+	if got, _ := st.FactByID(reviewed.ID); got.Withdrawn() || got.ClaimVersion != 2 {
+		t.Fatalf("stale verdict changed the fact: %+v", got)
 	}
 	if reviews := st.Reviews(reviewed.ID); len(reviews) != 0 {
 		t.Fatalf("stale verdict was recorded: %+v", reviews)
@@ -46,16 +46,21 @@ func TestReviewPassRecordsTheCurrentClaimVersion(t *testing.T) {
 	if review.ClaimVersion != fact.ClaimVersion || review.ClaimHash != fact.ClaimHash {
 		t.Fatalf("review bound to v%d %q, want v%d %q", review.ClaimVersion, review.ClaimHash, fact.ClaimVersion, fact.ClaimHash)
 	}
-	if got, _ := st.FactByID(fact.ID); got.Status != "verified" {
-		t.Fatalf("verified status = %q", got.Status)
-	}
-	// A display rename does not invalidate the recorded proof.
-	if _, err := st.UpdateFact(fact.ID, func(f *model.Fact) { f.Title = "改个名字" }); err != nil {
-		t.Fatal(err)
-	}
 	reviews := st.Reviews(fact.ID)
 	if len(reviews) != 1 || reviews[0].ClaimVersion != 1 {
 		t.Fatalf("reviews = %+v", reviews)
+	}
+	// A display rename does not invalidate the recorded proof: the title is
+	// outside the claim hash, so the record stays bound to version 1.
+	if _, err := st.UpdateFact(fact.ID, func(f *model.Fact) { f.Title = "改个名字" }); err != nil {
+		t.Fatal(err)
+	}
+	if reviews := st.Reviews(fact.ID); len(reviews) != 1 || reviews[0].ClaimVersion != 1 {
+		t.Fatalf("rename moved the review binding: %+v", reviews)
+	}
+	got, _ := st.FactByID(fact.ID)
+	if got.Withdrawn() || got.ClaimVersion != 1 {
+		t.Fatalf("a review rewrote the fact: %+v", got)
 	}
 }
 

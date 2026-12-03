@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kksty/saker/internal/board"
-	"github.com/kksty/saker/internal/decider"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/node"
 	"github.com/kksty/saker/internal/project"
@@ -21,19 +19,17 @@ import (
 
 // A new project can be created with the options that used to require create →
 // pause → settings → resume. The assertions below are on the persisted manifest
-// and on the values attach actually reads, not on the response alone: a response
-// echoing the request would pass while the first round still ran on the instance
-// defaults.
+// and on the values attach actually reads, not on the response alone.
 func TestCreateProjectOptionsApplyBeforeAttach(t *testing.T) {
 	h, mgr := createOptionsHub(t, hubConfig{MaxRuns: 3, RoundTimeout: 15 * time.Minute, NoDecider: true})
 	code, out := postProject(t, h, `{"name":"Acme","scope":"acme.example","goal":"拿到边界主机",
-		"reviews_disabled":true,"max_runs":2,"round_timeout":"10m"}`)
+		"max_runs":2,"round_timeout":"10m"}`)
 	if code != http.StatusCreated {
 		t.Fatalf("create = %d %v", code, out)
 	}
-	if out["reviews_disabled"] != true || out["max_runs"] != float64(2) ||
+	if out["max_runs"] != float64(2) ||
 		out["max_runs_effective"] != float64(2) || out["round_timeout"] != "10m" {
-		t.Fatalf("created project reports %v; want reviews off / 2 / 10m", out)
+		t.Fatalf("created project reports %v; want 2 / 10m", out)
 	}
 
 	id, _ := out["id"].(string)
@@ -42,9 +38,6 @@ func TestCreateProjectOptionsApplyBeforeAttach(t *testing.T) {
 		t.Fatalf("project %q is not in the manager", id)
 	}
 	man := readManifest(t, p)
-	if man.ReviewsDisabled == nil || !*man.ReviewsDisabled {
-		t.Fatalf("manifest reviews_disabled = %v; want a stored true", man.ReviewsDisabled)
-	}
 	if man.MaxRuns == nil || *man.MaxRuns != 2 {
 		t.Fatalf("manifest max_runs = %v; want 2", man.MaxRuns)
 	}
@@ -56,51 +49,8 @@ func TestCreateProjectOptionsApplyBeforeAttach(t *testing.T) {
 	if k == nil {
 		t.Fatal("create did not attach the project")
 	}
-	if !k.srv.ReviewsDisabled() || !k.srv.ReviewsPaused() {
-		t.Fatalf("attached switch = disabled %v paused %v; want both closed",
-			k.srv.ReviewsDisabled(), k.srv.ReviewsPaused())
-	}
-	// attach hands the decider this exact duration (hub.go: r.RoundTimeout =
-	// h.commanderRoundTimeout(p)); with --no-decider there is no runner to read,
-	// so the call it would make is the observation.
 	if got := h.commanderRoundTimeout(p); got != 10*time.Minute {
 		t.Fatalf("commander round timeout = %s; want 10m", got)
-	}
-
-	// The first commander round's prompt is built from the attached switch. The
-	// reviews-off identity must be the variant actually selected, and the same
-	// builder with the switch open must not contain it (the marker discriminates).
-	prompt := decider.CommanderRoundPrompt(board.View{}, "笔记", "", decider.ContextStatus{},
-		decider.RoundContext{ReviewsOff: k.srv.ReviewsDisabled()})
-	if !strings.Contains(prompt, "复核已关闭。必要前提的准入结果与阻塞原因见 readiness。") {
-		t.Fatal("first-round prompt kept the reviews-open rules although the project was created with reviews off")
-	}
-	open := decider.CommanderRoundPrompt(board.View{}, "笔记", "", decider.ContextStatus{},
-		decider.RoundContext{ReviewsOff: false})
-	if strings.Contains(open, "复核已关闭。必要前提的准入结果与阻塞原因见 readiness。") {
-		t.Fatal("control: the reviews-off marker appears in the reviews-open prompt, so the assertion above proves nothing")
-	}
-}
-
-// The persisted value wins over the instance boot flag in both directions: a
-// project created with reviews explicitly open runs open under --no-verify.
-func TestCreateProjectReviewsOpenOverridesBootFlag(t *testing.T) {
-	h, mgr := createOptionsHub(t, hubConfig{NoVerify: true, NoDecider: true})
-	code, out := postProject(t, h, `{"name":"Acme","scope":"acme.example","reviews_disabled":false}`)
-	if code != http.StatusCreated {
-		t.Fatalf("create = %d %v", code, out)
-	}
-	p := mgr.Get(out["id"].(string))
-	man := readManifest(t, p)
-	if man.ReviewsDisabled == nil || *man.ReviewsDisabled {
-		t.Fatalf("manifest reviews_disabled = %v; want a stored false", man.ReviewsDisabled)
-	}
-	k := h.kits[p.ID]
-	if k == nil {
-		t.Fatal("create did not attach the project")
-	}
-	if k.srv.ReviewsDisabled() {
-		t.Fatal("a project created with reviews open still attached with them closed")
 	}
 }
 
@@ -125,7 +75,7 @@ func TestCreateProjectRoundTimeoutZeroIsUnlimited(t *testing.T) {
 // gets is byte for byte the one Manager.Create writes, and the runtime follows
 // the instance flags.
 func TestCreateProjectWithoutOptionsIsUnchanged(t *testing.T) {
-	h, mgr := createOptionsHub(t, hubConfig{MaxRuns: 3, RoundTimeout: 15 * time.Minute, NoVerify: true, NoDecider: true})
+	h, mgr := createOptionsHub(t, hubConfig{MaxRuns: 3, RoundTimeout: 15 * time.Minute, NoDecider: true})
 	baseline, err := mgr.Create("Acme", "acme.example")
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +91,7 @@ func TestCreateProjectWithoutOptionsIsUnchanged(t *testing.T) {
 	if a, b := manifestBytes(t, baseline), manifestBytes(t, created); a != b {
 		t.Fatalf("manifest differs from a plain create:\n baseline=%s\n created =%s", a, b)
 	}
-	for _, key := range []string{`"reviews_disabled"`, `"max_runs"`, `"round_timeout"`} {
+	for _, key := range []string{`"max_runs"`, `"round_timeout"`} {
 		if strings.Contains(manifestBytes(t, created), key) {
 			t.Fatalf("an omitted option was written as %s; inherit must stay absent", key)
 		}
@@ -152,9 +102,6 @@ func TestCreateProjectWithoutOptionsIsUnchanged(t *testing.T) {
 	k := h.kits[created.ID]
 	if k == nil {
 		t.Fatal("create did not attach the project")
-	}
-	if !k.srv.ReviewsDisabled() {
-		t.Fatal("no stored switch, --no-verify boot: reviews must attach closed")
 	}
 }
 

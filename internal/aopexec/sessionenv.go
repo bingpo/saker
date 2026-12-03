@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/kksty/saker/internal/aop"
 )
 
 // sessionToolEnv computes the environment a session's shell needs to reach the
@@ -41,12 +39,11 @@ func sessionToolEnv(caseDir string) map[string]string {
 		return nil
 	}
 	env := map[string]string{
-		"SAKER_API":                    api,
-		"SAKER_PROJECT":                project,
-		"SAKER_SELF":                   strings.TrimSpace(id.IntentID),
-		"SAKER_AGENT":                  api + "/agent/" + project + "/api",
-		"SAKER_BATTLE":                 api + "/p/" + project + "/api",
-		aop.DisableNativeIOASendEnv: "1",
+		"SAKER_API":     api,
+		"SAKER_PROJECT": project,
+		"SAKER_SELF":    strings.TrimSpace(id.IntentID),
+		"SAKER_AGENT":   api + "/agent/" + project + "/api",
+		"SAKER_BATTLE":  api + "/p/" + project + "/api",
 	}
 	// .saker/auth holds the ready-to-use "Authorization: Bearer …" line, which is
 	// exactly what $SAKER_AUTH is documented to be. Reading it (instead of the raw

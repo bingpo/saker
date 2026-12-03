@@ -13,9 +13,7 @@ const testDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 // A registered original without a digest cannot be re-proven. The dispatch runs
 // and records it: an incomplete evidence row is an observation about the record,
-// not a reason to keep the engagement from being tested. The verdict gate is a
-// separate rule (reviews open ⇒ unverified premises refuse), which is why this
-// fixture closes reviews and asserts on the digest line only.
+// not a reason to keep the engagement from being tested.
 func TestPrepareRunInputRecordsDigestGapAndDispatches(t *testing.T) {
 	s := open(t)
 	empty, err := s.AddEvidence(model.Evidence{URI: "legacy/proof.html"})
@@ -37,7 +35,7 @@ func TestPrepareRunInputRecordsDigestGapAndDispatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
+	_, gaps, err := s.PrepareRunInput(run.ID, in)
 	if err != nil {
 		t.Fatalf("dispatch refused a premise whose original has no digest: %v", err)
 	}
@@ -69,7 +67,7 @@ func TestPrepareRunInputAdmitsRegisteredEvidenceWithDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
+	_, gaps, err := s.PrepareRunInput(run.ID, in)
 	if err != nil {
 		t.Fatalf("a premise with a digest was refused: %v", err)
 	}
@@ -131,7 +129,7 @@ func TestPrepareRunInputJudgesDigestShape(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, gaps, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{ReviewsOff: true})
+			_, gaps, err := s.PrepareRunInput(run.ID, in)
 			if err != nil {
 				t.Fatalf("dispatch refused the run itself: %v", err)
 			}

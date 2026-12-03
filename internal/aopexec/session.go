@@ -2,8 +2,10 @@ package aopexec
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // A run keeps its trajectory on the host (the session's event history), not as
@@ -41,6 +43,10 @@ type SessionInfo struct {
 	Agent   string
 	Session string
 	Turn    string
+	// Cursor is the last committed AOP delivery cursor. It is part of the
+	// durable pointer: without it a restarted host would replay the session from
+	// zero on the next steer.
+	Cursor string
 }
 
 // ReadSession returns the trajectory pointer a previous AOP run left behind.
@@ -51,7 +57,20 @@ func ReadSession(workDir string) (SessionInfo, bool) {
 	if !ok {
 		return SessionInfo{}, false
 	}
-	return SessionInfo{Node: m.Node, URL: m.URL, Agent: m.Agent, Session: m.Session, Turn: m.Turn}, true
+	return SessionInfo{Node: m.Node, URL: m.URL, Agent: m.Agent, Session: m.Session, Turn: m.Turn, Cursor: m.Cursor}, true
+}
+
+// WriteSession writes the case marker from a durable record. It is the
+// rehydration path: the ledger keeps the pointer, and a restart that lost the
+// case file can rebuild the transport-local copy before a resume decision.
+func WriteSession(workDir string, info SessionInfo) error {
+	if strings.TrimSpace(info.Session) == "" {
+		return errors.New("会话 id 为空")
+	}
+	return writeMarker(workDir, marker{
+		Node: info.Node, URL: info.URL, Agent: info.Agent,
+		Session: info.Session, Turn: info.Turn, Cursor: info.Cursor,
+	})
 }
 
 func readMarker(workDir string) (marker, bool) {
@@ -103,6 +122,22 @@ func updateMarkerCursor(workDir, cursor string) {
 	}
 	m.Cursor = cursor
 	_ = writeMarker(workDir, m)
+}
+
+// CanResume implements executor.Resumable for a direct AOP executor, not only
+// for the node Router. A resume must point at the same host: a marker that
+// belongs to another endpoint would replay a session this connection cannot
+// continue, so it is not a resumable trajectory here.
+func (e *Executor) CanResume(_ string, workDir string) bool {
+	m, ok := readMarker(workDir)
+	if !ok {
+		return false
+	}
+	if e != nil && strings.TrimSpace(e.BaseURL) != "" &&
+		strings.TrimRight(m.URL, "/") != strings.TrimRight(e.BaseURL, "/") {
+		return false
+	}
+	return true
 }
 
 // CanResume reports whether the case has an AOP session to continue. It is the

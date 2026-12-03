@@ -9,6 +9,7 @@ import {
   focusReasonLabel,
   focusSearchParams,
   focusSnapshotLabel,
+  focusFactState,
   focusStatusLabel,
   mergeFocusPages,
 } from '../src/lib/focus.ts'
@@ -18,7 +19,6 @@ import { api } from '../src/lib/api.ts'
 function fact(id: string, temperature: FocusFact['temperature'] = 'cold'): FocusFact {
   return {
     id,
-    status: 'unverified',
     temperature,
     reasons: [],
     query: `/api/facts/${id}`,
@@ -47,7 +47,7 @@ function page(overrides: Partial<FocusPage> = {}): FocusPage {
   }
 }
 
-test('focus layer, reason and status labels stay distinct and honest', () => {
+test('focus layer, reason and state labels stay distinct and honest', () => {
   assert.deepEqual(
     FOCUS_LAYERS.map((layer) => layer.id),
     ['focus', 'hot', 'warm', 'cold'],
@@ -56,8 +56,13 @@ test('focus layer, reason and status labels stay distinct and honest', () => {
   assert.equal(focusReasonLabel('same_recorded_entity'), '同实体（跨分支）')
   assert.equal(focusReasonLabel('future_reason'), 'future_reason')
   assert.equal(focusStatusLabel('missing'), '缺失')
-  assert.equal(focusStatusLabel('rejected'), '已否定')
-  assert.notEqual(focusStatusLabel('missing'), focusStatusLabel('rejected'))
+  assert.equal(focusStatusLabel('withdrawn'), '已撤回')
+  assert.notEqual(focusStatusLabel('missing'), focusStatusLabel('withdrawn'))
+  // A present row is active; the panel only badges the two exceptional states.
+  assert.equal(focusFactState({}), 'recorded')
+  assert.equal(focusFactState({ withdrawn: true }), 'withdrawn')
+  assert.equal(focusFactState({ withdrawn: true, missing: true }), 'missing')
+  assert.equal(focusFactState({ missing: true }), 'missing')
   assert.equal(focusLayerLabel('cold'), '冷')
   assert.match(focusLayerHint('cold'), /始终可检索/)
 })

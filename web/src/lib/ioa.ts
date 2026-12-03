@@ -293,12 +293,23 @@ export interface RecordView {
   header: RecordHeader | null
   body: string
   from: Endpoint | null
+  sender: ReturnType<typeof senderProvenance>
   to: Endpoint | null
   sameSession: boolean
   /** Readable explanation of the source address, shown as `来源：…`. */
   fromDetail: string
   /** Readable explanation of the target address, shown as `目标：…`. */
   toDetail: string
+}
+
+/** Sender nodes come from the IOA record; role names come from the message projection. */
+export function senderProvenance(sender: string | undefined, claimedName: string | undefined) {
+  const node = sender?.trim() ?? ''
+  return {
+    label: node ? `IOA 节点 ${shortAddress(node)}` : '发送节点未记录',
+    node,
+    claim: claimedName ? `声明署名：${claimedName}` : '',
+  }
 }
 
 /** One-line operator explanation of a resolved address (`来源：…` / `目标：…`). */
@@ -373,7 +384,8 @@ export function describeRecord(rec: IOARecord, maps: RecordMaps): RecordView {
     toDetail = '未标注（IOA 记录没有目标会话）'
   }
 
-  return { peer, header, body, from, to, sameSession, fromDetail, toDetail }
+  const sender = senderProvenance(rec.sender, from?.label)
+  return { peer, header, body, from, sender, to, sameSession, fromDetail, toDetail }
 }
 
 /** Event kinds are protocol names; the console says what they mean in Chinese. */
@@ -411,18 +423,8 @@ export function messageKindLabel(kind: string): string {
       return '结果回传'
     case 'note':
       return '备注'
-    // Proposal chain and the operator-request round-trip are control-plane
-    // messages: the console shows what happened instead of the raw kind token.
-    case 'proposal':
-      return '新意图提议'
-    case 'proposal_approved':
-      return '提议已批准'
-    case 'proposal_rejected':
-      return '提议已驳回'
-    case 'proposal_dispatched':
-      return '提议已派发'
-    case 'proposal_withdrawn':
-      return '提议已撤回'
+    // The operator-request round-trip is a control-plane message: the console
+    // shows what happened instead of the raw kind token.
     case 'operator_request_resolved':
       return '请求处理结果'
     default:

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Bug, Download, ExternalLink, Eye, Pause, Play, Search, ShieldCheck, ShieldOff, Waypoints } from 'lucide-react'
+import { Bug, Download, ExternalLink, Eye, Search, ShieldCheck, Waypoints } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -24,7 +24,7 @@ import { cn } from '@cyber/theme'
 import { MiniMarkdown } from '@/components/MiniMarkdown'
 import { EvidencePreview } from '@/components/EvidencePreview'
 import { Page, Panel } from '@/components/Page'
-import { ApiError, api } from '@/lib/api'
+import { api } from '@/lib/api'
 import { vulnEvidencePreviewFile, type PreviewFile } from '@/lib/evidence-preview'
 import {
   fmtTime,
@@ -45,21 +45,11 @@ import type { ProjectInfo, VulnEntry, VulnReview } from '@/lib/types'
 const ALL_PROJECTS = '__all'
 
 /**
- * The status filter is a reading aid over the already-loaded page, not a second
- * query: the list endpoint already returns every status, and refetching for a
- * chip would hide the counts that make the chips useful. The same is true of the
- * severity chips, and the two stay different vocabularies: a template's severity
- * (POC library) and a fact's severity (vulnerability row) are not the same thing
- * and must not be read as one.
+ * Severity chips are a reading aid over the already-loaded page, not a second
+ * query: the list endpoint already returns every row. There is no verification
+ * status to filter on (a fact has no verdict state; independent reviews are
+ * records), so the only state chip is withdrawal.
  */
-const STATUS_FILTERS = [
-  { value: 'unverified', label: '未复核' },
-  { value: 'verified', label: '已复核' },
-  { value: 'rejected', label: '已否决' },
-] as const
-
-/** Unlabelled is a real bucket: old facts carry no severity, and saying so beats
- *  letting them look like "low". */
 const UNLABELLED = 'unlabelled'
 
 /**
@@ -70,17 +60,6 @@ const UNLABELLED = 'unlabelled'
  */
 const BATCH_POLL_MS = 20_000
 const BATCH_POLL_LIMIT = 30
-
-/**
- * `disabled:true` is not "the switch is off for now" but "no review run can
- * start": the instance booted with `--no-verify`, or the operator closed reviews
- * at runtime. Either way every review path — the fixed settlement phase, the
- * automatic pump, a manual verify — is impossible, so no control may look like it
- * can start or resume one. The same sentence is the panel notice, the disabled
- * action titles and the detail-sheet footnote; one fact, said once, in the places
- * that act on it.
- */
-const REVIEWS_DISABLED_NOTE = '复核已关闭：不会再有复核 run，未复核事实按原文可见'
 
 /**
  * The vulnerability library has one backing store (`data/vulns`, D34) and two
@@ -110,7 +89,6 @@ export function Vulns({
   const locked = lockedProject !== ''
   const [q, setQ] = useState('')
   const query = useDebounced(q, 250)
-  const [status, setStatus] = useState('')
   const [severity, setSeverity] = useState('')
   const location = useConsoleLocation()
   const params = new URLSearchParams(location.search)
@@ -124,14 +102,13 @@ export function Vulns({
   const total = list.data?.total ?? 0
   const matched = list.data?.matched ?? rows.length
   // 已载入的只有这一页（limit 200，且受搜索/项目筛选限制），所以页内计数不能冒充全库，
-  // 也不能拿来判断「项目里还有没有未复核」——批量复核是项目级的，见下面 verifyAll。
-  // Two independent reading aids over one loaded page (status, severity); the
-  // server still owns the row order — nothing here re-sorts by level.
+  // 也不能拿来判断「项目里还有没有该核验的」——批量复核是项目级的，见下面 verifyAll。
+  // Severity is the only reading aid over one loaded page; the server still owns
+  // the row order — nothing here re-sorts by level.
   const level = (v: VulnEntry) => severityBucket(v.severity)
   const visible = rows.filter(
-    (v) => (!status || v.status === status) && (!severity || (severity === UNLABELLED ? !level(v) : level(v) === severity)),
+    (v) => !severity || (severity === UNLABELLED ? !level(v) : level(v) === severity),
   )
-  const statusCount = (value: string) => rows.filter((v) => v.status === value).length
   const severityCount = (value: string) =>
     rows.filter((v) => (value === UNLABELLED ? !level(v) : level(v) === value)).length
   // No row carries a level yet (nothing declared one, or the field is not in this
@@ -147,8 +124,8 @@ export function Vulns({
   // 库内证据只有库内相对路径，没有 ledger 行，所以由路径构造预览来源。
   const [evidencePreview, setEvidencePreview] = useState<PreviewFile | null>(null)
 
-  // 行内复核：点击只是排一次真实的复核 run，不是改状态，所以按 id 记录请求
-  // 在途/已接受；已接受的显示「已排队」，在跑完之前状态仍是未复核。
+  // 行内复核：点击只是排一次真实的复核 run（结论写成一条核验记录，不改事实），所以按 id
+  // 记录请求在途/已接受；已接受的显示「已排队」。
   const [verifyRows, setVerifyRows] = useState<Record<string, 'busy' | 'queued'>>({})
   const [verifyError, setVerifyError] = useState('')
   // 头部「一键复核」只在列表收窄到一个项目时出现：批量接口是项目作用域的，
@@ -167,100 +144,10 @@ export function Vulns({
     setVerifyError('')
   }, [scope])
 
-  // 复核开关与项目暂停是两个独立开关（D137）：项目暂停时仍可复核，复核暂停只停
-  // 复核、不影响指挥官与执行者。只有项目页有单项目上下文，实例库不显示这个开关。
-  const reviews = useLoad(
-    () =>
-      locked
-        ? api.verifierStatus()
-        : Promise.resolve({ enabled: false, paused: false, disabled: true }),
-    [locked, lockedProject],
-  )
-  // `disabled` is the runtime close (--no-verify at boot, or 关闭复核): no review
-  // run can start, so nothing may offer resume. `enabled` is the older mirror of
-  // the same fact, kept for a console that has not reloaded its bundle yet.
-  const reviewsDisabled = locked && (reviews.data?.disabled ?? reviews.data?.enabled === false)
-  const reviewsPaused = locked && !reviewsDisabled && (reviews.data?.paused ?? false)
-  const [reviewBusy, setReviewBusy] = useState(false)
-  const [reviewNote, setReviewNote] = useState('')
-
-  async function toggleReviews() {
-    if (!locked || reviewsDisabled || reviewBusy || reviews.loading) return
-    setReviewBusy(true)
-    setVerifyError('')
-    setReviewNote('')
-    try {
-      if (reviewsPaused) {
-        await api.resumeReviews()
-        setReviewNote('复核已继续：项目暂停状态和指挥官不受影响')
-      } else {
-        const r = await api.pauseReviews()
-        setReviewNote(
-          r.canceled > 0
-            ? `已暂停复核：正在跑的 ${r.canceled} 条复核已取消；项目与指挥官不受影响`
-            : '已暂停复核：项目与指挥官不受影响',
-        )
-      }
-      reviews.reload()
-      list.reload()
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === 'verify_disabled') {
-        // The switch read here was stale (the tab was open across a restart, or
-        // reviews were closed): resuming is not refused for a moment, it is
-        // impossible. Say that, and re-read the switch so the panel stops
-        // offering a control that cannot work and offers 开启复核 instead.
-        setVerifyError(
-          '复核已关闭（实例以 --no-verify 启动或操作员已关闭）：无法恢复，请点顶部「开启复核」重新打开复核',
-        )
-        reviews.reload()
-        list.reload()
-      } else {
-        setVerifyError(`切换复核状态失败：${e instanceof Error ? e.message : String(e)}`)
-      }
-    } finally {
-      setReviewBusy(false)
-    }
-  }
-
-  /**
-   * The runtime review switch. Closing is stronger than pausing: it cancels the
-   * live reviews and stops every review path for this project (fixed settlement,
-   * automatic pump, manual verify), so unverified text is the only honest
-   * reading. Opening it re-arms the pending candidates on the server.
-   */
-  async function toggleReviewsEnabled() {
-    if (!locked || reviewBusy || reviews.loading) return
-    const closing = !reviewsDisabled
-    setReviewBusy(true)
-    setVerifyError('')
-    setReviewNote('')
-    try {
-      if (closing) {
-        const r = await api.disableReviews()
-        setReviewNote(
-          r.canceled > 0
-            ? `复核已关闭：正在跑的 ${r.canceled} 条复核已取消；不会再有复核 run`
-            : '复核已关闭：不会再有复核 run，未复核事实按原文可见',
-        )
-      } else {
-        await api.enableReviews()
-        setReviewNote('复核已开启：未复核事实会重新排队复核，通过后才会变成已复核')
-      }
-      reviews.reload()
-      list.reload()
-    } catch (e) {
-      setVerifyError(
-        `${closing ? '关闭' : '开启'}复核失败：${e instanceof Error ? e.message : String(e)}`,
-      )
-    } finally {
-      setReviewBusy(false)
-    }
-  }
-
   // 批量/单条复核跑的是真实的复核 run，一跑就是几分钟；期间每 20 秒重拉一次列表，
-  // 让状态自己变。**停轮判据不能看当前页**：这一页只有 200 条，而且被搜索与项目筛选
-  // 收窄过，「页里没有未复核」并不等于「项目里没有未复核」，用它会正好在筛选藏掉
-  // 未复核行时把刷新停掉。所以这里按时间封顶（30 × 20s = 10 分钟），到时停刷新并
+  // 让新的核验记录自己出现。**停轮判据不能看当前页**：这一页只有 200 条，而且被搜索与
+  // 项目筛选收窄过，「页里没有可核验行」并不等于「项目里没有可核验行」，用它会正好在筛选
+  // 藏掉可核验行时把刷新停掉。所以这里按时间封顶（30 × 20s = 10 分钟），到时停刷新并
   // 明说「还在后台跑，点刷新看」，不假装已经排完。
   useEffect(() => {
     if (!batchActive) return
@@ -281,18 +168,14 @@ export function Vulns({
 
   async function verifyRow(v: VulnEntry) {
     const id = v.id
-    if (verifyRows[id] || !v.project_id || reviewsDisabled) return
-    if (reviewsPaused) {
-      setVerifyError('复核已暂停：点顶部「继续复核」后再复核；项目暂停不影响复核')
-      return
-    }
+    if (verifyRows[id] || !v.project_id) return
     setVerifyError('')
     setVerifyRows((cur) => ({ ...cur, [id]: 'busy' }))
     try {
       await api.verifyFactInProject(v.project_id, v.source_id)
       setVerifyRows((cur) => ({ ...cur, [id]: 'queued' }))
-      // The verifier run will flip the status when it finishes; poll while it is
-      // outstanding instead of promising an immediate change.
+      // The verifier run appends a review record when it finishes; poll while it
+      // is outstanding instead of promising an immediate change.
       setBatchActive(true)
       list.reload()
     } catch (e) {
@@ -306,7 +189,7 @@ export function Vulns({
   }
 
   async function verifyAll() {
-    if (!scope || batchBusy || reviewsPaused || reviewsDisabled) return
+    if (!scope || batchBusy) return
     setBatchBusy(true)
     setVerifyError('')
     setBatchNote('')
@@ -368,7 +251,7 @@ export function Vulns({
   }
 
   const subtitle = locked
-    ? `本项目已入库 ${matched} 条 · 与全局漏洞库同一份数据，状态跟随复核`
+    ? `本项目已入库 ${matched} 条 · 与全局漏洞库同一份数据，复核只追加记录`
     : matched === total
       ? `实例级：声明即入库，删项目保留条目与证据副本（共 ${total} 条）`
       : `实例级：声明即入库，删项目保留条目与证据副本（全库 ${total} 条，当前筛选 ${matched} 条）`
@@ -383,70 +266,16 @@ export function Vulns({
       actions={
         hasHeaderActions ? (
           <div className="flex flex-wrap items-center gap-2">
-            {locked && reviewsDisabled && (
-              <>
-                <Badge size="sm" variant="warning" title={REVIEWS_DISABLED_NOTE}>
-                  复核已关闭
-                </Badge>
-                <Button
-                  size="sm"
-                  variant="soft"
-                  onClick={() => void toggleReviewsEnabled()}
-                  disabled={reviewBusy || reviews.loading}
-                  title="在本项目重新开启复核：未复核事实会重新排队复核；这是与「暂停」不同的运行时开关"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {reviewBusy ? '处理中…' : '开启复核'}
-                </Button>
-              </>
-            )}
-            {locked && !reviewsDisabled && (
-              <>
-                {reviewsPaused && (
-                  <Badge
-                    size="sm"
-                    variant="warning"
-                    title="复核开关独立于项目暂停：暂停复核不会恢复指挥官，项目暂停时仍可复核"
-                  >
-                    复核已暂停
-                  </Badge>
-                )}
-                <Button
-                  size="sm"
-                  variant={reviewsPaused ? 'soft' : 'outline'}
-                  onClick={() => void toggleReviews()}
-                  disabled={reviewBusy || reviews.loading}
-                  title="复核开关独立于项目暂停：暂停只停复核，不恢复指挥官与执行者；项目暂停时仍可复核"
-                >
-                  {reviewsPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                  {reviewBusy ? '处理中…' : reviewsPaused ? '继续复核' : '暂停复核'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void toggleReviewsEnabled()}
-                  disabled={reviewBusy || reviews.loading}
-                  title="关闭本项目复核：取消在跑的复核，之后不再排复核 run；未复核事实按原文可见"
-                >
-                  <ShieldOff className="h-3.5 w-3.5" />
-                  {reviewBusy ? '处理中…' : '关闭复核'}
-                </Button>
-              </>
-            )}
-            {canBatch && !reviewsDisabled && (
+            {canBatch && (
               <Button
                 size="sm"
                 variant="default"
                 onClick={() => void verifyAll()}
-                disabled={batchBusy || reviewsPaused}
-                title={
-                  reviewsPaused
-                    ? '复核已暂停：点顶部「继续复核」后再排入'
-                    : '把本项目所有未复核结论排入复核——按项目整体，不受当前搜索与已载入条数限制；每条是一次真实的复核 run（消耗 token）'
-                }
+                disabled={batchBusy}
+                title="把本项目所有未撤回结论排入核验——按项目整体，不受当前搜索与已载入条数限制；每条是一次真实的复核 run（消耗 token）"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                {batchBusy ? '排队中…' : '一键复核'}
+                {batchBusy ? '排队中…' : '一键核验'}
               </Button>
             )}
             {locked && (
@@ -460,11 +289,6 @@ export function Vulns({
         ) : undefined
       }
     >
-      {reviewsDisabled && (
-        <Callout tone="warning" className="mb-3" icon={<ShieldOff className="h-4 w-4" />}>
-          <span className="saker-break">{REVIEWS_DISABLED_NOTE}</span>
-        </Callout>
-      )}
       {list.error && (
         <Callout tone="destructive" className="mb-3">
           {list.error}
@@ -474,7 +298,6 @@ export function Vulns({
         </Callout>
       )}
       {batchNote && <Callout tone="info" className="mb-3">{batchNote}</Callout>}
-      {reviewNote && <Callout tone="info" className="mb-3">{reviewNote}</Callout>}
       {verifyError && <Callout tone="destructive" className="mb-3">{verifyError}</Callout>}
 
       {/* 筛选工具条：12px、控件 h-8，放不下就换行，绝不横向滚动。 */}
@@ -512,26 +335,6 @@ export function Vulns({
             </SelectContent>
           </Select>
         )}
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按状态过滤">
-          {/* 计数只覆盖已载入的这一页（limit 200 + 搜索/项目筛选），不是全库：
-              行上写明范围，免得「未复核 5」被读成整个库只有 5 条。 */}
-          <span
-            className="shrink-0 text-[11px] text-ink-3"
-            title={`状态和等级 chip 上的数字只统计已经载入的这 ${rows.length} 条，不是全库计数；全库与当前筛选见标题行，右侧是显示条数`}
-          >
-            状态 · 已载入 {rows.length} 条内
-          </span>
-          <Chip active={status === ''} onClick={() => setStatus('')}>
-            全部
-            <span className="saker-nums font-mono text-[11px] opacity-70">{rows.length}</span>
-          </Chip>
-          {STATUS_FILTERS.map((f) => (
-            <Chip key={f.value} active={status === f.value} onClick={() => setStatus(f.value)}>
-              {f.label}
-              <span className="saker-nums font-mono text-[11px] opacity-70">{statusCount(f.value)}</span>
-            </Chip>
-          ))}
-        </div>
         {labelled && (
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按等级过滤">
             <span className="text-[11px] text-ink-3" title="等级 chip 的计数同样只统计已载入的这 N 条；行顺序由服务端决定，这里不重排">
@@ -591,7 +394,7 @@ export function Vulns({
             }
             description={
               locked
-                ? '执行者声明的 vuln 事实会在声明时镜像进全局漏洞库；这里的列表只是它的本项目切片，复核/驳回会更新状态。'
+                ? '执行者声明的 vuln 事实会在声明时镜像进全局漏洞库；这里的列表只是它的本项目切片，核验只追加记录。'
                 : project
                   ? '换一个项目或清空筛选；删项目的条目仍在库里，只是标成 orphaned。'
                   : '执行者声明的 vuln 事实会镜像到这里；删项目不清空，只标 orphaned。'
@@ -603,10 +406,10 @@ export function Vulns({
           <EmptyState
             compact
             icon={Bug}
-            title="没有符合状态筛选的条目"
-            description="换一个状态，或清除筛选看全部条目。"
+            title="没有符合等级筛选的条目"
+            description="换一个等级，或清除筛选看全部条目。"
             action={
-              <Button size="sm" variant="outline" onClick={() => setStatus('')}>
+              <Button size="sm" variant="outline" onClick={() => setSeverity('')}>
                 清除筛选
               </Button>
             }
@@ -621,7 +424,7 @@ export function Vulns({
                 <li
                   key={v.id}
                   onClick={() => openVuln(v)}
-                  title="点击查看完整详情（摘要、复现、证据、复核结论）"
+                  title="点击查看完整详情（摘要、复现、证据、核验记录）"
                   className={cn(
                     'group flex cursor-pointer items-start gap-3 px-2.5 py-2.5 transition-colors',
                     index >= 8 && '[contain-intrinsic-size:auto_5.5rem] [content-visibility:auto]',
@@ -643,11 +446,11 @@ export function Vulns({
                       >
                         {v.title}
                       </button>
-                      <StatusIndicator
-                        compact
-                        status={statusKind(v.status)}
-                        label={statusLabel(v.status)}
-                      />
+                      {v.withdrawn && (
+                        <Badge size="sm" variant="warning" title="来源事实已被作者或操作员撤回：保留记录与证据，不作为结论">
+                          已撤回
+                        </Badge>
+                      )}
                       {v.severity && (
                         <Badge
                           size="sm"
@@ -720,36 +523,25 @@ export function Vulns({
                     <span className="saker-nums whitespace-nowrap font-mono text-[11px] leading-4 text-ink-3">
                       {fmtTime(v.created_at)}
                     </span>
-                    {!v.orphaned && v.status === 'unverified' && (
-                      <>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={reviewsDisabled || verifyRows[v.id] !== undefined || reviewsPaused}
-                          // 行本身可点开详情，行内动作不能顺带触发它。
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void verifyRow(v)
-                          }}
-                          title={
-                            reviewsDisabled
-                              ? REVIEWS_DISABLED_NOTE
-                              : reviewsPaused
-                                ? '复核已暂停：点顶部「继续复核」后再复核；项目暂停不影响复核'
-                                : '排一次复核 run：真实模型运行，通过后状态才会变成已复核'
-                          }
-                        >
-                          <ShieldCheck className="h-3 w-3" />
-                          {verifyRows[v.id] === 'queued'
-                            ? '已排队'
-                            : verifyRows[v.id] === 'busy'
-                              ? '排队中…'
-                              : '复核'}
-                        </Button>
-                        {reviewsDisabled && (
-                          <span className="text-[11px] leading-4 text-ink-3">复核已关闭</span>
-                        )}
-                      </>
+                    {!v.orphaned && !v.withdrawn && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={verifyRows[v.id] !== undefined}
+                        // 行本身可点开详情，行内动作不能顺带触发它。
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void verifyRow(v)
+                        }}
+                        title="排一次核验 run：真实模型运行，结论作为一条核验记录追加，不改事实"
+                      >
+                        <ShieldCheck className="h-3 w-3" />
+                        {verifyRows[v.id] === 'queued'
+                          ? '已排队'
+                          : verifyRows[v.id] === 'busy'
+                            ? '排队中…'
+                            : '核验'}
+                      </Button>
                     )}
                   </div>
                 </li>
@@ -763,8 +555,6 @@ export function Vulns({
         vuln={selected}
         verifyState={selected ? verifyRows[selected.id] : undefined}
         verifyError={verifyError}
-        reviewsPaused={reviewsPaused}
-        reviewsDisabled={reviewsDisabled}
         onOpenChange={(open) => {
           if (!open) closeVuln()
         }}
@@ -785,9 +575,8 @@ export function Vulns({
 }
 
 /**
- * 列表行里只给「复核过但没通过（缺证据）」补一个小标：pass 已由状态「已复核」
- * 表达，reject 已由「已否决」表达，再标一遍是同一个事实说两遍。verdict 与 status
- * 对不上的原因就在这里——结论状态仍是未复核，但复核 run 已经给过结论。
+ * 列表行里只给「核验过但没通过（缺证据）」补一个小标：pass/reject 已经写在
+ * 详情里的核验记录列表中，行上不再重复状态结论。
  */
 function ReviewChip({ review }: { review: VulnReview }) {
   return (
@@ -813,8 +602,6 @@ function VulnSheet({
   vuln,
   verifyState,
   verifyError,
-  reviewsPaused,
-  reviewsDisabled,
   onOpenChange,
   onVerify,
   onPreviewEvidence,
@@ -822,9 +609,6 @@ function VulnSheet({
   vuln: VulnEntry | null
   verifyState?: 'busy' | 'queued'
   verifyError: string
-  /** The review switch is independent of the project pause (D137). */
-  reviewsPaused: boolean
-  reviewsDisabled: boolean
   onOpenChange: (open: boolean) => void
   onVerify: () => void
   onPreviewEvidence: (path: string) => void
@@ -841,7 +625,7 @@ function VulnSheet({
         )}`
       : ''
   const verifyEligible =
-    !!vuln && vuln.project_id !== '' && !vuln.orphaned && vuln.status === 'unverified'
+    !!vuln && vuln.project_id !== '' && !vuln.orphaned && !vuln.withdrawn
   const showActions = verifyEligible || graphHref !== '' || verifyError !== ''
 
   return (
@@ -853,11 +637,11 @@ function VulnSheet({
               <div className="saker-eyebrow">漏洞详情</div>
               <SheetTitle className="saker-break text-[17px] leading-6 text-ink">{vuln.title}</SheetTitle>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <StatusIndicator
-                  compact
-                  status={statusKind(vuln.status)}
-                  label={statusLabel(vuln.status)}
-                />
+                {vuln.withdrawn && (
+                  <Badge size="sm" variant="warning" title="来源事实已被作者或操作员撤回：保留记录与证据，不作为结论">
+                    已撤回
+                  </Badge>
+                )}
                 {vuln.severity && (
                   <Badge size="sm" variant={severityVariant(vuln.severity)}>
                     {severityLabel(vuln.severity)}
@@ -895,7 +679,7 @@ function VulnSheet({
                     <MetaItem label="意图" mono={!vuln.intent} title={vuln.intent_id}>
                       {vuln.intent || vuln.intent_id || '—'}
                     </MetaItem>
-                    <MetaItem label="置信度">{vuln.confidence || '—'}</MetaItem>
+                    <MetaItem label="置信度">{vuln.declared_confidence || '—'}</MetaItem>
                     <MetaItem
                       label="等级"
                       title="事实上的展示标签（严重/高/中/低），与模板等级是两套；空表示还没判定过，不是低危。"
@@ -920,7 +704,7 @@ function VulnSheet({
                   )}
                 >
                   <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="saker-section-title">复核结果</h3>
+                    <h3 className="saker-section-title">核验记录</h3>
                     {review && (
                       <StatusIndicator
                         compact
@@ -951,7 +735,7 @@ function VulnSheet({
                     </>
                   ) : (
                     <p className="saker-break text-[12px] leading-relaxed text-ink-2">
-                      还没有复核结论。复核会排一次真实的 verifier run（消耗 token）；只有它能给出通过 / 缺证据 / 否决的判定和理由，人工按钮不会代替它。
+                      还没有核验记录。核验会排一次真实的 verifier run（消耗 token）：结论作为一条只读记录追加，事实行本身不变；人工按钮不会代替它。
                     </p>
                   )}
                 </section>
@@ -1037,26 +821,16 @@ function VulnSheet({
                     <Button
                       size="sm"
                       variant="soft"
-                      disabled={reviewsDisabled || verifyState !== undefined || reviewsPaused}
+                      disabled={verifyState !== undefined}
                       onClick={onVerify}
-                      title={
-                        reviewsDisabled
-                          ? REVIEWS_DISABLED_NOTE
-                          : reviewsPaused
-                            ? '复核已暂停：点顶部「继续复核」后再复核；项目暂停不影响复核'
-                            : '排一次复核 run：真实模型运行，通过后状态才会变成已复核'
-                      }
+                      title="排一次核验 run：真实模型运行，结论作为一条核验记录追加，不改事实"
                     >
                       <ShieldCheck className="h-3.5 w-3.5" />
                       {verifyState === 'queued'
                         ? '已排队'
                         : verifyState === 'busy'
                           ? '排队中…'
-                          : reviewsDisabled
-                            ? '复核已关闭'
-                            : reviewsPaused
-                              ? '复核已暂停'
-                              : '复核'}
+                          : '核验'}
                     </Button>
                   )}
                   {graphHref !== '' && (
@@ -1069,11 +843,7 @@ function VulnSheet({
                 </div>
                 {verifyEligible && (
                   <p className="text-[11px] leading-relaxed text-ink-3">
-                    {reviewsDisabled
-                      ? REVIEWS_DISABLED_NOTE
-                      : reviewsPaused
-                        ? '复核开关是关的：项目暂停不影响复核，但复核本身需要点顶部「继续复核」。'
-                        : '复核是真实模型 run（消耗 token）：跑完后结论、理由和复核 run id 会出现在上面的「复核结果」里。'}
+                    核验是真实模型 run（消耗 token）：跑完后判定、理由和复核 run id 会写进上面的核验记录；事实行本身不变。
                   </p>
                 )}
                 {verifyError && <Callout tone="destructive">{verifyError}</Callout>}

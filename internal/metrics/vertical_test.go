@@ -2,7 +2,7 @@ package metrics
 
 // P0-5 metric tests: every metric gets a positive case, the failure modes the
 // task names (empty project, schema-inconsistent/canceled/unexecuted data,
-// note/verified/unverified rows, missing operator-scope file), and the
+// note/withdrawn rows, missing operator-scope file), and the
 // "structured only, never keyword" boundary. The tests build store.DB values
 // directly so they never read data/ and stay fast.
 
@@ -147,81 +147,8 @@ func TestMetricHandoffReceiptUnavailableBoundaries(t *testing.T) {
 
 // ---- 2. operator instruction consumption latency -------------------------
 
-func TestMetricOperatorConsumptionLatencyAnchors(t *testing.T) {
-	db := store.DB{
-		Runs: []model.Run{
-			{ID: "r_prompt", Purpose: "commander", Status: model.RunDone, StartedAt: at(2), ExecutionStartedAt: ptrTime(at(2))},
-			{ID: "r_ioa", Purpose: "commander", Status: model.RunDone, StartedAt: at(0)},
-		},
-		Instructions: []model.Instruction{{ID: "i_1", CreatedAt: at(3), CreatedBy: collab.OperatorID}},
-		Messages: []model.Message{
-			{ID: "m_prompt", FromParticipantID: collab.OperatorID, CreatedAt: at(0), DeliveredRunID: "r_prompt", DeliveryPath: "prompt", UpdatedAt: at(2)},
-			{ID: "m_ioa", FromParticipantID: collab.OperatorID, CreatedAt: at(0), DeliveredRunID: "r_ioa", DeliveryPath: "ioa", UpdatedAt: at(1)},
-			{ID: "m_instr", FromParticipantID: collab.OperatorID, CreatedAt: at(0), InstructionID: "i_1"},
-			{ID: "m_unconsumed", FromParticipantID: collab.OperatorID, CreatedAt: at(0)},
-			{ID: "m_missing_run", FromParticipantID: collab.OperatorID, CreatedAt: at(0), DeliveredRunID: "r_gone", DeliveryPath: "prompt"},
-			{ID: "m_clamped", FromParticipantID: collab.OperatorID, CreatedAt: at(5), DeliveredRunID: "r_prompt", DeliveryPath: "prompt"},
-			{ID: "m_batch", FromParticipantID: collab.OperatorID, CreatedAt: at(0), DirectiveRecipients: []string{"a", "b"}, Kind: "directive_batch"},
-		},
-	}
-	m := findMetric(t, Compute(Snapshot{DB: db}), KeyOperatorInstructionConsumptionLatency)
-	if m.Unavailable != "" {
-		t.Fatalf("unexpected unavailable: %s", m.Unavailable)
-	}
-	// 2000 + 1000 + 3000 + 0 (clamped) = 6000 ms over 4 consumed messages.
-	if m.Denominator != 4 || m.Numerator != 6000 || m.Value == nil || *m.Value != 1500 {
-		t.Fatalf("consumption metric = %+v, want 6000/4", m)
-	}
-	if m.Breakdown["run_prompt"] != 2 || m.Breakdown["run_live_ioa"] != 1 || m.Breakdown["instruction"] != 1 {
-		t.Fatalf("anchors = %v", m.Breakdown)
-	}
-	details := map[string]float64{}
-	for _, d := range m.Details {
-		details[d.Name] = d.Value
-	}
-	if details["unconsumed_messages"] != 3 || details["missing_delivery_run"] != 1 || details["clamped_negative_latency"] != 1 || details["batch_container_messages"] != 1 {
-		t.Fatalf("details = %v", details)
-	}
-}
 
-func TestMetricOperatorConsumptionUnavailable(t *testing.T) {
-	m := findMetric(t, Compute(Snapshot{}), KeyOperatorInstructionConsumptionLatency)
-	if m.Unavailable != "no_operator_messages" {
-		t.Fatalf("empty ledger = %q", m.Unavailable)
-	}
-	// Delivered state without any structured consumption anchor: unavailable,
-	// with the unconsumed kind breakdown left visible.
-	db := store.DB{Messages: []model.Message{{
-		ID: "m1", FromParticipantID: collab.OperatorID, CreatedAt: at(0), Status: model.MessageAccepted, Kind: "directive",
-	}}}
-	m = findMetric(t, Compute(Snapshot{DB: db}), KeyOperatorInstructionConsumptionLatency)
-	if m.Unavailable != "no_consumed_operator_messages" || m.Value != nil {
-		t.Fatalf("unconsumed-only ledger = %+v", m)
-	}
-	if m.Breakdown["directive"] != 1 {
-		t.Fatalf("unconsumed breakdown = %v", m.Breakdown)
-	}
-}
 
-func TestMetricOperatorConsumptionInstructionSource(t *testing.T) {
-	// An operator message promoted to a persistent instruction is consumed at the
-	// moment that instruction becomes effective, recorded through
-	// instruction.source_message_id (not by parsing the prose).
-	db := store.DB{
-		Instructions: []model.Instruction{{ID: "i_1", CreatedAt: at(4), CreatedBy: collab.OperatorID, SourceMessageID: "m_src"}},
-		Messages: []model.Message{
-			{ID: "m_src", FromParticipantID: collab.OperatorID, CreatedAt: at(0)},
-			{ID: "m_other", FromParticipantID: collab.CommanderID, CreatedAt: at(0)},
-		},
-	}
-	m := findMetric(t, Compute(Snapshot{DB: db}), KeyOperatorInstructionConsumptionLatency)
-	if m.Unavailable != "" || m.Numerator != 4000 || m.Denominator != 1 {
-		t.Fatalf("instruction_source anchor = %+v, want 4000ms/1", m)
-	}
-	if m.Breakdown["instruction_source"] != 1 {
-		t.Fatalf("anchor attribution = %v", m.Breakdown)
-	}
-}
 
 // ---- 3. facts after stop --------------------------------------------------
 
@@ -270,35 +197,38 @@ func TestMetricFactsAfterStopMissingFileIsZeroWithExplanation(t *testing.T) {
 	}
 }
 
-// ---- 4. unconsumed verified facts ----------------------------------------
+// ---- 4. unconsumed active conclusions -------------------------------------
 
-func TestMetricUnconsumedVerifiedFacts(t *testing.T) {
+// The key keeps its historical name, but schema 3 counts recorded conclusions
+// (active vuln/cred) instead of the removed "verified" fact state: a withdrawn
+// row is no longer a conclusion, and an active vuln with no review record is.
+func TestMetricUnconsumedActiveConclusions(t *testing.T) {
 	db := store.DB{
 		Facts: []model.Fact{
-			{ID: "f_premise", Kind: "vuln", Status: "verified"},
-			{ID: "f_context", Kind: "host", Status: "verified"},
-			{ID: "f_pin", Kind: "service", Status: "verified"},
-			{ID: "f_unconsumed", Kind: "cred", Status: "verified"},
-			{ID: "f_unverified", Kind: "vuln", Status: "unverified"},
-			{ID: "f_note", Kind: "note", Status: "unverified"},
-			{ID: "f_rejected", Kind: "vuln", Status: "rejected"},
+			{ID: "f_premise", Kind: "vuln"},
+			{ID: "f_context", Kind: "host"},
+			{ID: "f_pin", Kind: "service"},
+			{ID: "f_unconsumed", Kind: "cred"},
+			{ID: "f_active_unreviewed", Kind: "vuln"},
+			{ID: "f_note", Kind: "note"},
+			{ID: "f_withdrawn", Kind: "vuln", RetractedAt: ptrTime(at(0))},
 		},
 		Intents: []model.Intent{{
 			ID: "in_1", FromFactIDs: []string{"f_premise"}, ContextFactIDs: []string{"f_context"}, PinnedFactIDs: []string{"f_pin"},
 		}},
 	}
 	m := findMetric(t, Compute(Snapshot{DB: db}), KeyUnconsumedVerifiedFacts)
-	if m.Numerator != 1 || m.Denominator != 4 || m.Value == nil || *m.Value != 1 {
-		t.Fatalf("unconsumed metric = %+v, want 1/4", m)
+	if m.Numerator != 2 || m.Denominator != 3 || m.Value == nil || *m.Value != 2 {
+		t.Fatalf("unconsumed metric = %+v, want 2/3", m)
 	}
-	if m.Breakdown["kind_cred"] != 1 {
+	if m.Breakdown["kind_cred"] != 1 || m.Breakdown["kind_vuln"] != 1 {
 		t.Fatalf("breakdown = %v", m.Breakdown)
 	}
 	details := map[string]float64{}
 	for _, d := range m.Details {
 		details[d.Name] = d.Value
 	}
-	if details["consumed_via_premise"] != 1 || details["consumed_via_reference"] != 1 || details["consumed_via_pin"] != 1 {
+	if details["active_conclusions"] != 3 || details["consumed_via_premise"] != 1 || details["consumed_via_reference"] != 0 || details["consumed_via_pin"] != 0 {
 		t.Fatalf("consumption attribution = %v", details)
 	}
 
@@ -365,8 +295,9 @@ func TestMetricDirectionStallRate(t *testing.T) {
 func TestMetricEnvironmentMisjudgementIsUnavailableNoKeywordClassification(t *testing.T) {
 	base := store.DB{
 		Facts: []model.Fact{
-			{ID: "f_note", Kind: "note", Title: "环境不可达：目标网络拒绝连接", Summary: "firewall dropped", Status: "unverified"},
-			{ID: "f_verified", Kind: "vuln", Title: "越权读取订单", Status: "verified"},
+			{ID: "f_note", Kind: "note", Title: "环境不可达：目标网络拒绝连接", Summary: "firewall dropped"},
+			{ID: "f_verified", Kind: "vuln", Title: "越权读取订单"},
+			{ID: "f_withdrawn", Kind: "vuln", RetractedAt: ptrTime(at(0))},
 		},
 	}
 	m := findMetric(t, Compute(Snapshot{DB: base}), KeyEnvironmentMisjudgementRatio)
@@ -374,13 +305,14 @@ func TestMetricEnvironmentMisjudgementIsUnavailableNoKeywordClassification(t *te
 		t.Fatalf("environment metric = %+v, want unavailable(no_structured_signal)", m)
 	}
 	if m.Denominator != 1 {
-		t.Fatalf("verified denominator = %d", m.Denominator)
+		t.Fatalf("active-conclusion denominator = %d", m.Denominator)
 	}
 	// Changing the note's prose must not change the metric: that is the proof
 	// that no title/summary keyword classification happens.
 	other := store.DB{Facts: []model.Fact{
-		{ID: "f_note", Kind: "note", Title: "完全不同的自由文本", Summary: "DNS resolution failed", Status: "unverified"},
-		{ID: "f_verified", Kind: "vuln", Title: "别的结论", Status: "verified"},
+		{ID: "f_note", Kind: "note", Title: "完全不同的自由文本", Summary: "DNS resolution failed"},
+		{ID: "f_verified", Kind: "vuln", Title: "别的结论"},
+		{ID: "f_withdrawn", Kind: "vuln", RetractedAt: ptrTime(at(0))},
 	}}
 	m2 := findMetric(t, Compute(Snapshot{DB: other}), KeyEnvironmentMisjudgementRatio)
 	if m2.Unavailable != m.Unavailable || m2.Numerator != m.Numerator || m2.Denominator != m.Denominator {
@@ -479,8 +411,8 @@ func TestMetricComputeIsStableAndComplete(t *testing.T) {
 	if string(raw1) != string(raw2) {
 		t.Fatal("Compute JSON differs between two calls on the same snapshot")
 	}
-	if len(first) != 13 {
-		t.Fatalf("metric count = %d, want 7 vertical + 6 capability-use metrics", len(first))
+	if len(first) != 12 {
+		t.Fatalf("metric count = %d, want 6 vertical + 6 capability-use metrics", len(first))
 	}
 	seen := map[string]bool{}
 	for i, m := range first {

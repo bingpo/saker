@@ -11,6 +11,10 @@ import (
 
 var ErrActionConflict = errors.New("外部动作版本冲突或已经完成")
 
+// ErrIdempotencyConflict means a retried write reused a key for different
+// content. Returning the first record would silently drop the second.
+var ErrIdempotencyConflict = errors.New("同一个幂等键对应不同的内容")
+
 func (s *Store) Actions(intentID string) []model.ExternalAction {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

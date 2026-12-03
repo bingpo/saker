@@ -2,6 +2,7 @@ import type { Intent, Participant, Run } from './types.ts'
 
 export interface RunGroup {
   key: string
+  running: boolean
   /** Newest first; grouping never drops older attempts. */
   runs: Run[]
 }
@@ -24,10 +25,15 @@ export function groupRunHistory(runs: readonly Run[]): RunGroup[] {
   for (const run of ordered) {
     const key = runGroupKey(run)
     const group = groups.get(key)
-    if (group) group.runs.push(run)
-    else groups.set(key, { key, runs: [run] })
+    if (group) {
+      group.runs.push(run)
+      group.running ||= run.status === 'running'
+    } else {
+      groups.set(key, { key, running: run.status === 'running', runs: [run] })
+    }
   }
-  return [...groups.values()]
+  // Keep newest-first order within each tier and leave attempt history intact.
+  return [...groups.values()].sort((a, b) => Number(b.running) - Number(a.running))
 }
 
 /** An explicit run pins history; choosing a group follows its latest run. */

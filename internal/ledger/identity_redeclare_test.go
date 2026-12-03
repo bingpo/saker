@@ -8,7 +8,7 @@ import (
 
 // 反方反例（清扫第 1 轮）：同一 intent 两轮各写一行完全相同的 note。
 // 身份现在是行文本摘要，两行落到同一身份；要回答的是「第二次声明会不会把
-// 断言洗成新版本」——版本一变，已核验的判定就作废。
+// 断言洗成新版本」——版本一变，绑定在该断言上的复核记录就作废。
 func TestIdenticalRedeclarationAcrossRunsKeepsTheAssertion(t *testing.T) {
 	casesRoot := t.TempDir()
 	dir := filepath.Join(casesRoot, "in_1")
@@ -66,9 +66,9 @@ func TestIdenticalRedeclarationAcrossRunsKeepsTheAssertion(t *testing.T) {
 		t.Fatal("the fact disappeared")
 	}
 	facts := st.Snapshot().Facts
-	t.Logf("facts=%d version %d→%d hash %s→%s status %q→%q source_run %q→%q decl_ref %q→%q",
+	t.Logf("facts=%d version %d→%d hash %s→%s withdrawn %v→%v source_run %q→%q decl_ref %q→%q",
 		len(facts), before.ClaimVersion, after.ClaimVersion,
-		before.ClaimHash[:8], after.ClaimHash[:8], before.Status, after.Status,
+		before.ClaimHash[:8], after.ClaimHash[:8], before.Withdrawn(), after.Withdrawn(),
 		before.SourceRunID, after.SourceRunID, before.DeclarationRef, after.DeclarationRef)
 
 	if len(facts) != 1 {
@@ -78,8 +78,8 @@ func TestIdenticalRedeclarationAcrossRunsKeepsTheAssertion(t *testing.T) {
 		t.Fatalf("an identical re-declaration started a new assertion version: v%d %s → v%d %s",
 			before.ClaimVersion, before.ClaimHash[:8], after.ClaimVersion, after.ClaimHash[:8])
 	}
-	if after.Status != before.Status {
-		t.Fatalf("an identical re-declaration changed the verdict: %q → %q", before.Status, after.Status)
+	if after.Withdrawn() != before.Withdrawn() {
+		t.Fatalf("an identical re-declaration changed the withdrawal state: %v → %v", before.Withdrawn(), after.Withdrawn())
 	}
 
 	// Positive control: a line whose claim really changed — same identity, new

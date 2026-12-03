@@ -15,6 +15,14 @@ import (
 	"time"
 )
 
+// Refs is the IOA reference edge of one record. Messages points a reply at the
+// messages it answers (the harness never carries reply text in the envelope);
+// Nodes addresses a sender node when the message is not aimed at one session.
+type Refs struct {
+	Messages []string `json:"messages,omitempty"`
+	Nodes    []string `json:"nodes,omitempty"`
+}
+
 // Record is one observed harness application record. Error is set when the
 // metadata claimed to be protocol v1 but could not be parsed; the raw IOA
 // identity and content are kept so the console can show it as rejected instead
@@ -26,8 +34,10 @@ type Record struct {
 	Sender       string         `json:"sender,omitempty"`
 	CreatedAt    string         `json:"created_at,omitempty"`
 	Content      map[string]any `json:"content,omitempty"`
-	ObservedAt   time.Time      `json:"observed_at"`
-	Error        string         `json:"error,omitempty"`
+	// Refs is the IOA message reference edge; replies use Refs.Messages.
+	Refs       *Refs     `json:"refs,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+	Error      string    `json:"error,omitempty"`
 	// Notify is persisted with the observation before scheduling is attempted.
 	// Historical bootstrap/recovery rows leave it false and are never replayed.
 	Notify     bool   `json:"notify,omitempty"`
@@ -222,7 +232,8 @@ func (o *Observer) Step(ctx context.Context) (int, error) {
 		}
 		rec := Record{
 			Seq: o.seq + 1, Envelope: env, IOAMessageID: msg.ID, Sender: msg.Sender,
-			CreatedAt: msg.CreatedAt, Content: msg.Content, ObservedAt: time.Now().UTC(),
+			CreatedAt: msg.CreatedAt, Content: msg.Content, Refs: observedRefs(msg.Refs),
+			ObservedAt: time.Now().UTC(),
 		}
 		if parseErr != nil {
 			rec.Error = parseErr.Error()
@@ -294,6 +305,22 @@ func (o *Observer) Run(ctx context.Context, interval time.Duration, onError func
 		case <-ticker.C:
 		}
 	}
+}
+
+// observedRefs copies the transport reference edge into the record. An empty
+// edge is stored as nil so an old log line and a new empty one stay identical.
+func observedRefs(in *refs) *Refs {
+	if in == nil || (len(in.Messages) == 0 && len(in.Nodes) == 0) {
+		return nil
+	}
+	out := &Refs{}
+	if len(in.Messages) > 0 {
+		out.Messages = append([]string(nil), in.Messages...)
+	}
+	if len(in.Nodes) > 0 {
+		out.Nodes = append([]string(nil), in.Nodes...)
+	}
+	return out
 }
 
 func (o *Observer) append(rec Record) error {

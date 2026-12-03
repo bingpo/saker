@@ -41,8 +41,8 @@ func (s *Server) handoffIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "意图不存在")
 		return
 	}
-	if msg, blocked := s.operatorHoldRefusal(r, id); blocked {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "held_by_operator"})
+	if msg, blocked := s.operatorStopRefusal(r, id); blocked {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "stopped_by_operator"})
 		return
 	}
 	if c := s.caller(r); c.agent {
@@ -85,16 +85,16 @@ func (s *Server) handoffIntent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// releaseHandoffHold undoes the hold a failed handoff took, and says so when the
-// release itself fails.
+// releaseHandoffHold undoes the handoff operation a failed handoff took, and
+// says so when the release itself fails.
 //
-// ReleaseHandoffHold is the only thing that clears Hold and HandoffOperation, and
-// BeginHandoff refuses while HandoffOperation is set: a silent failure here leaves
-// a direction that can neither be dispatched nor handed off again, with the
+// ReleaseHandoff is the only thing that clears HandoffOperation, and
+// BeginHandoff refuses while it is set: a silent failure here leaves a
+// direction that can neither be dispatched nor handed off again, with the
 // caller's own error saying nothing about it.
 func (s *Server) releaseHandoffHold(id, why, owner string) {
-	if err := s.Store.ReleaseHandoffHold(id, why, owner); err != nil {
-		log.Printf("handoff %s: 释放 Hold 失败（%s）：%v；该意图仍处于交接态，派发与再次交接都会被拒", id, why, err)
+	if err := s.Store.ReleaseHandoff(id, why, owner); err != nil {
+		log.Printf("handoff %s: 释放交接态失败（%s）：%v；该意图仍处于交接态，派发与再次交接都会被拒", id, why, err)
 	}
 }
 
@@ -103,11 +103,12 @@ func (s *Server) releaseHandoffHold(id, why, owner string) {
 // instance-wide gateway, so the caller cannot choose a profile (toProfile is
 // accepted only to reject it with one clear error).
 //
-// Ordering is part of the contract: the version CAS and the handoff Hold are
-// taken before any side effect, so a stale or racing request never cancels the
-// live run. Hold closes the window where pump could restart the direction while
-// the old run is being stopped; the successful claim of the replacement run
-// clears it (store.ClaimIntent), and an aborted handoff releases it explicitly.
+// Ordering is part of the contract: the version CAS and the handoff operation
+// are taken before any side effect, so a stale or racing request never cancels
+// the live run. The in-memory reservation closes the window where pump could
+// restart the direction while the old run is being stopped; the successful
+// claim of the replacement run ends it (StartIntentRun clears
+// HandoffOperation), and an aborted handoff releases it explicitly.
 func (s *Server) HandoffIntent(ctx context.Context, id, toProfile, note string, expectedVersion int) (model.Intent, model.Handoff, string, error) {
 	if strings.TrimSpace(toProfile) != "" {
 		return model.Intent{}, model.Handoff{}, "", fmt.Errorf("交接不再选择模型，请移除 profile")
@@ -117,22 +118,27 @@ func (s *Server) HandoffIntent(ctx context.Context, id, toProfile, note string, 
 		return model.Intent{}, model.Handoff{}, "", fmt.Errorf("意图不存在")
 	}
 	switch in.Status {
-	case model.StatusPending, model.StatusClaimed, model.StatusRunning, model.StatusWaiting:
+	case model.StatusPending, model.StatusRunning, model.StatusWaiting:
 	default:
 		return model.Intent{}, model.Handoff{}, "", fmt.Errorf("意图已结束（%s）：先 retry/reopen，再交接", in.Status)
 	}
 	if in.Node != "" && in.Node != s.LocalNode {
 		return model.Intent{}, model.Handoff{}, "", fmt.Errorf("意图在远端节点 %s：AOP 会话属于该节点的 Host，交接只能在本机进行", in.Node)
 	}
-	// CAS + Hold before touching the live run: a duplicate click carrying an old
-	// expected_version must fail here, with no run cancelled and no wait touched.
+	// Reserve before touching the ledger: from here to the claim commit (or the
+	// rollback) the direction is not free work for the scheduler.
+	release := s.reserveIntent(id)
+	defer release()
+	// CAS + handoff operation before touching the live run: a duplicate click
+	// carrying an old expected_version must fail here, with no run cancelled
+	// and no wait touched.
 	held, err := s.Store.BeginHandoff(id, expectedVersion)
 	if err != nil {
 		return model.Intent{}, model.Handoff{}, "", err
 	}
 	in = held
 	owner := held.HandoffOperation
-	if in.Status == model.StatusRunning || in.Status == model.StatusClaimed {
+	if in.Status == model.StatusRunning {
 		if in.RunID != "" {
 			if err := s.CancelRunWithCause(in.RunID, model.CancelCauseHandoff, "新执行者接班"); err != nil {
 				log.Printf("handoff %s: 停止旧 run 失败：%v", id, err)
@@ -145,13 +151,13 @@ func (s *Server) HandoffIntent(ctx context.Context, id, toProfile, note string, 
 				s.releaseHandoffHold(id, "意图在交接时消失", owner)
 				return model.Intent{}, model.Handoff{}, "", fmt.Errorf("意图在交接时消失")
 			}
-			if cur.Status != model.StatusRunning && cur.Status != model.StatusClaimed {
+			if cur.Status != model.StatusRunning {
 				in = cur
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		if in.Status == model.StatusRunning || in.Status == model.StatusClaimed {
+		if in.Status == model.StatusRunning {
 			s.releaseHandoffHold(id, "旧 run 未停下", owner)
 			return model.Intent{}, model.Handoff{}, "", fmt.Errorf("旧 run 还没停下，稍后重试交接")
 		}
@@ -165,8 +171,8 @@ func (s *Server) HandoffIntent(ctx context.Context, id, toProfile, note string, 
 	snapshot = *saved.Handoff
 	runID, err := s.startRunOwned(id, "", "", false, false, owner)
 	if err != nil {
-		// The snapshot is durable; release the hold so the direction stays a
-		// normal pending unit that can be run/retried (existing semantics).
+		// The snapshot is durable; release the operation so the direction stays
+		// a normal pending unit that can be run/retried (existing semantics).
 		s.releaseHandoffHold(id, "新执行者启动失败", owner)
 		return saved, snapshot, "", err
 	}
@@ -203,10 +209,10 @@ func (s *Server) buildHandoff(in model.Intent, note string) model.Handoff {
 		evidence[ev.ID] = ev.URI
 	}
 	for _, f := range db.Facts {
+		// The index carries every recorded assertion of this direction that was
+		// not withdrawn. There is no verification state to filter on: a later
+		// reader re-reads the row and judges it against the evidence.
 		if f.IntentID != in.ID || f.Unusable() {
-			continue
-		}
-		if f.Status != "verified" && len(f.EvidenceIDs) == 0 {
 			continue
 		}
 		if seen[f.ID] {
@@ -235,9 +241,6 @@ func (s *Server) buildHandoff(in model.Intent, note string) model.Handoff {
 			continue
 		}
 		h.Attempts = append(h.Attempts, fmt.Sprintf("%s/%s: %s", r.Status, r.Model, clipRunes(reason, 200)))
-	}
-	if msgs := s.Store.Messages(1); len(msgs) > 0 {
-		h.MessageCursor = msgs[len(msgs)-1].Seq
 	}
 	return h
 }
@@ -278,7 +281,7 @@ type handoffAuthorization struct {
 	SourceArchiveError  string
 }
 
-func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffAuthorization, showUnverified bool) string {
+func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffAuthorization) string {
 	byID := map[string]model.Fact{}
 	for _, f := range db.Facts {
 		byID[f.ID] = f
@@ -324,15 +327,19 @@ func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffA
 		b.WriteString("\n### 交接说明\n" + h.Note + "\n")
 	}
 	if len(h.Facts) > 0 {
-		b.WriteString("\n### 已确认/有证据的事实\n")
+		b.WriteString("\n### 交接时登记的事实\n")
 		for _, id := range h.Facts {
 			f, ok := byID[id]
 			if !ok {
 				fmt.Fprintf(&b, "- `%s`：当前快照不存在，不能作为前提\n", id)
 				continue
 			}
-			if version, known := h.FactClaimVersions[id]; known && (version != f.ClaimVersion || f.Unusable()) {
-				fmt.Fprintf(&b, "- `%s`：交接时记录 v%d / 断言 v%d，当前断言 v%d（%s）；引用已过期，按 ID 重读后重新判断\n", id, h.FactVersions[id], version, f.ClaimVersion, f.Status)
+			if f.Unusable() {
+				fmt.Fprintf(&b, "- `%s`：已撤回；只能按 ID 查阅历史，不再作为依据\n", id)
+				continue
+			}
+			if version, known := h.FactClaimVersions[id]; known && version != f.ClaimVersion {
+				fmt.Fprintf(&b, "- `%s`：交接时记录 v%d / 断言 v%d，当前断言 v%d；引用已过期，按 ID 重读后重新判断\n", id, h.FactVersions[id], version, f.ClaimVersion)
 				continue
 			}
 			claim, claimKnown := h.FactClaimVersions[id]
@@ -345,11 +352,10 @@ func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffA
 			default:
 				fmt.Fprintf(&b, "- `%s`：断言 v%d；按当前账本状态展示：\n", id, claim)
 			}
-			// Same display rule as an ordinary dispatch: the id, kind, status and
-			// evidence index are fixed, and the body follows the project's review
-			// configuration and the current claim version. A handoff snapshot must
-			// not expose more of an unverified assertion than a normal brief does.
-			b.WriteString(renderFact(f, showUnverified))
+			// Same display rule as an ordinary dispatch: the id, kind and
+			// evidence index are fixed, and the body follows the current ledger
+			// row and claim version.
+			b.WriteString(renderFact(f))
 		}
 	}
 	if len(h.Evidence) > 0 {
@@ -380,6 +386,5 @@ func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffA
 			fmt.Fprintf(&b, "\n### 外部动作等待\n仍在等待：%s（mode=%s，deadline=%s）。结果未知时需要核对，记录不代表执行或成功。\n", strings.Join(h.Wait.Actions, ", "), h.Wait.Mode, deadlineText(h.Wait.Deadline))
 		}
 	}
-	fmt.Fprintf(&b, "\n消息游标：%d（用 GET /messages?after=%d 看新消息）。\n", h.MessageCursor, h.MessageCursor)
 	return b.String()
 }

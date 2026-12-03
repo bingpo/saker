@@ -241,17 +241,17 @@ func TestColdLayerKeepsOldFactsQueryable(t *testing.T) {
 	}
 }
 
-func TestFocusMissingAndRejectedPremisesAreExplicit(t *testing.T) {
+func TestFocusMissingAndWithdrawnPremisesAreExplicit(t *testing.T) {
 	s := ledger(t)
 	t.Cleanup(func() { _ = s.Close() })
 	ok, _ := s.AddFact(model.Fact{Kind: "note", Title: "recorded"})
-	rejected, _ := s.AddFact(model.Fact{Kind: "note", Title: "rejected"})
-	if _, err := s.ReviewFact(model.Review{FactID: rejected.ID, Verdict: "reject", Notes: "fixture"}); err != nil {
+	withdrawn, _ := s.AddFact(model.Fact{Kind: "note", Title: "withdrawn"})
+	if _, err := s.WithdrawFact(withdrawn.ID, "operator", "", "fixture 撤回"); err != nil {
 		t.Fatal(err)
 	}
 	task, err := s.CreateIntent(model.Intent{
 		Title:       "missing premises",
-		FromFactIDs: []string{ok.ID, "f_missing", rejected.ID},
+		FromFactIDs: []string{ok.ID, "f_missing", withdrawn.ID},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,13 +266,13 @@ func TestFocusMissingAndRejectedPremisesAreExplicit(t *testing.T) {
 		t.Fatal(err)
 	}
 	byID := focusRowsByID(rows)
-	if row := byID["f_missing"]; row.Status != "missing" || row.RecordVersion != nil || row.Temperature != FocusHot {
+	if row := byID["f_missing"]; !row.Missing || row.Withdrawn || row.RecordVersion != nil || row.Temperature != FocusHot {
 		t.Fatalf("missing premise row = %+v", row)
 	}
-	if row := byID[rejected.ID]; row.Status != "rejected" || row.RecordVersion == nil || row.Temperature != FocusHot {
-		t.Fatalf("rejected premise row = %+v", row)
+	if row := byID[withdrawn.ID]; !row.Withdrawn || row.Missing || row.RecordVersion == nil || row.Temperature != FocusHot {
+		t.Fatalf("withdrawn premise row = %+v", row)
 	}
-	if row := byID[ok.ID]; row.Status == "missing" || row.RecordVersion == nil {
+	if row := byID[ok.ID]; row.Missing || row.Withdrawn || row.RecordVersion == nil {
 		t.Fatalf("recorded premise row = %+v", row)
 	}
 	// The recorded version must be the snapshot's, not a fabricated zero.

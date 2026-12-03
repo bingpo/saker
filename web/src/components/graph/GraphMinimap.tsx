@@ -292,7 +292,7 @@ export function GraphMinimap({
 
   // 实时意图：步骤节点（ghost 是同一意图的未产出端，不重复画环）。
   const active = useMemo(
-    () => marks.filter((n) => n.type === 'step' && (n.status === 'running' || n.status === 'reviewing')),
+    () => marks.filter((n) => n.type === 'step' && n.status === 'running'),
     [marks],
   )
   const matched = useMemo(

@@ -140,7 +140,7 @@ func TestStaleHandoffDoesNotCancelLiveRun(t *testing.T) {
 		t.Fatalf("stale handoff: %d %s", rec.Code, rec.Body.String())
 	}
 	cur, _ := f.p.Store.GetIntent(f.ident.IntentID)
-	if cur.Status != model.StatusRunning || cur.RunID != f.run.ID || cur.Hold || cur.HandoffVersion != 1 {
+	if cur.Status != model.StatusRunning || cur.RunID != f.run.ID || cur.HandoffVersion != 1 {
 		t.Fatalf("stale handoff changed the intent: %+v", cur)
 	}
 	run, _ := f.p.Store.GetRun(f.run.ID)

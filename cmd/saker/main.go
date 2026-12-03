@@ -7,7 +7,7 @@
 //
 // One instance serves several engagements. Each project lives below
 // <data>/projects/<id> and owns its ledger, decider memory and workspaces; the
-// tooling below <data> (arsenal, pocs, skills) is shared (docs/02, D33).
+// tooling below <data> (arsenal, pocs, skills) is shared.
 //
 // The decider is enabled when a model is configured, either by flags or by the
 // same CYBER_* variables cyber-harness uses:
@@ -69,14 +69,12 @@ func main() {
 	hostAddr := flag.String("host-addr", "127.0.0.1:18766", "本机 cyber-harness Hub的监听地址（被占用时自动换一个空闲端口）")
 	requireHostReady := flag.Bool("require-host-ready", false,
 		"本机宿主没就绪就退出；默认降级启动控制台（API/设置可用，不派发），在「设置 → 模型」修好后宿主自动重启")
-	allowNativeSubagent := flag.Bool("allow-native-subagent", true, "允许 harness 原生 subagent；临时助手由父会话管理")
 	timeout := flag.Duration("timeout", 0, "per-run timeout, 0 means none")
 	idleTimeout := flag.Duration("idle-timeout", 30*time.Minute, "cancel a run with no events for this long (0 disables)")
 	maxEvidence := flag.Int("max-evidence", 200, "每次 run 最多自动登记的证据文件数（交接口声明的证据不受此限）")
 	scope := flag.String("scope", "", "authorised scope for new projects, injected into every dispatch brief")
 
 	noDecider := flag.Bool("no-decider", false, "ledger and dispatch only; do not start the deciders")
-	noVerify := flag.Bool("no-verify", false, "启动时关闭复核：不跑复核 run，未核验事实按原文进入任务书；项目页可在运行时重新开启复核")
 	modelName := flag.String("model", "", "model name (default CYBER_MODEL)")
 	modelURL := flag.String("model-url", "", "OpenAI-compatible endpoint (default CYBER_BASE_URL)")
 	modelKey := flag.String("model-key", "", "API key (default CYBER_API_KEY)")
@@ -140,18 +138,6 @@ func main() {
 		nodeBin = absPath(executor.NormalizePath(nodeBin))
 	}
 	log.Printf("harness Hub: %s", bin)
-	// The native subagent tool is allowed by default (--allow-native-subagent,
-	// true): its temporary helpers are owned by the parent session and counted
-	// through the run's NativeSubagent* fields instead of being registered as
-	// ledger runs. Setting the flag false excludes the tool on hosts that
-	// support CYBER_EXCLUDE_TOOLS.
-	excludeTools := "subagent"
-	if *allowNativeSubagent {
-		excludeTools = ""
-		log.Printf("harness: --allow-native-subagent 已启用：原生 subagent 工具可见（助手归父会话管理，账本只统计次数/时长，不单独建 run）")
-	} else {
-		log.Printf("harness: 排除原生工具 CYBER_EXCLUDE_TOOLS=%s（--allow-native-subagent 可恢复）", excludeTools)
-	}
 
 	// Execution locations are the local Hub + its scan node plus every scan
 	// process that registered with that Hub (auto-discovered by the node
@@ -179,34 +165,18 @@ func main() {
 
 	// Skills travel with the binary and are instance-level: house style is not
 	// an engagement. The executor gets no built-in skill; the handoff contract
-	// is part of the dispatch prompt, so it cannot fail to load (D32).
-	skillDir := filepath.Join(data, "skills")
-	if _, err := skills.Ensure(skillDir); err != nil {
-		log.Printf("skills: %v", err)
+	// is part of the dispatch prompt, so it cannot fail to load (D32). The
+	// commander, report and collaborator skills are installed into the harness
+	// discovery directory so the harness expands or lists them by name; a
+	// failure here is fatal because those prompts name the skill directly.
+	skillDir, err := prepareSkills(data)
+	if err != nil {
+		log.Fatalf("%v", err)
 	}
-	// The harness host discovers skills under `.cyber/skills` relative to its
-	// working directory (<data>). Putting the commander skill there is how a
-	// session expands /skill:commander with the harness's own mechanism (D78).
-	if p, err := skills.Install(skills.Commander, filepath.Join(data, ".cyber", "skills")); err != nil {
-		log.Printf("commander skill: %v", err)
-	} else {
-		log.Printf("commander skill: %s", p)
-	}
-	// The executor discovers this one by name in its system prompt; it is not
-	// injected into the dispatch brief, so runs that never collaborate do not
-	// pay for its body.
-	if p, err := skills.Install(skills.Collaborate, filepath.Join(data, ".cyber", "skills")); err != nil {
-		log.Printf("collaborate skill: %v", err)
-	} else {
-		log.Printf("collaborate skill: %s", p)
-	}
+	log.Printf("skills: commander/collaborate · %s", filepath.Join(data, ".cyber", "skills"))
 	resolved, err := skills.Resolve(strings.Split(*extraSkills, ","), skillDir)
 	if err != nil {
 		log.Fatalf("skills: %v", err)
-	}
-	reportSkills, err := skills.Resolve([]string{skills.Report}, skillDir)
-	if err != nil {
-		log.Fatalf("report skill: %v", err)
 	}
 	if len(resolved) > 0 {
 		log.Printf("skills: %d 个 · %s", len(resolved), strings.Join(resolved, ", "))
@@ -334,7 +304,6 @@ func main() {
 		DropEnvPrefixes: []string{"SAKER_CONSOLE_TOKEN"},
 		Args:            harnessArgs,
 		HubArgs:         hubHarnessArgs,
-		ExcludeTools:    excludeTools,
 		// The local host is the one endpoint recorded on disk: its PID is how
 		// the next start knows the previous process did not stop cleanly.
 		Persist: true,
@@ -434,12 +403,7 @@ func main() {
 	}
 	warnExposure(*addr, nodes)
 	// Audit runs are local processes: they take the instance's harness settings.
-	// They are harness processes too, so the same tool exclusion applies.
-	auditEnv := eff.Env()
-	if excludeTools != "" {
-		auditEnv = append(auditEnv, "CYBER_EXCLUDE_TOOLS="+excludeTools)
-	}
-	nodes.SetLLM(auditEnv, harnessArgs)
+	nodes.SetLLM(eff.Env(), harnessArgs)
 	var h *hub
 	nodes.SetLocalID("local")
 	discoveryCtx, discoveryCancel := context.WithTimeout(ctx, 3*time.Second)
@@ -465,7 +429,6 @@ func main() {
 		SkillsDir:    skillDir,
 		KB:           kbLib,
 		KBDir:        kbDir,
-		ReportSkills: reportSkills,
 		MaxRuns:      *maxRuns,
 		MaxWorkers:   *maxWorkers,
 		// Optional token gate: observation is always on, the refusal is opt-in.
@@ -473,7 +436,6 @@ func main() {
 		Heartbeat:      *heartbeat,
 		RoundTimeout:   *roundTimeout,
 		NoDecider:      *noDecider,
-		NoVerify:       *noVerify,
 		DefaultProject: *projectID,
 	}
 	if cfg.Timeout <= 0 {

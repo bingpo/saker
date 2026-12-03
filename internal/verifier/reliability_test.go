@@ -79,8 +79,8 @@ func TestTimedOutReviewCannotReuseAnEarlierPass(t *testing.T) {
 		t.Fatalf("timed-out review wrote a verdict: %+v", reviews)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "unverified" {
-		t.Fatalf("timed-out review changed the fact to %q", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != 2 {
+		t.Fatalf("timed-out review changed the fact: %+v", got)
 	}
 	var run model.Run
 	for _, r := range st.Runs() {
@@ -113,7 +113,7 @@ func TestCanceledReviewWritesNoVerdict(t *testing.T) {
 	}()
 	v := New(st, ex, root)
 	v.Track = func(string, context.CancelFunc) func() string {
-		return func() string { return model.CancelCauseReviewPause }
+		return func() string { return model.CancelCauseRestart }
 	}
 	if _, err := v.Run(context.Background(), f.ID); err == nil {
 		t.Fatal("a canceled review reported success")
@@ -122,8 +122,8 @@ func TestCanceledReviewWritesNoVerdict(t *testing.T) {
 		t.Fatalf("canceled review wrote %d verdict(s): %+v", len(reviews), reviews)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "unverified" {
-		t.Fatalf("canceled review changed the fact to %q", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("canceled review changed the fact: %+v", got)
 	}
 	var verifierRun model.Run
 	for _, r := range st.Runs() {
@@ -131,7 +131,7 @@ func TestCanceledReviewWritesNoVerdict(t *testing.T) {
 			verifierRun = r
 		}
 	}
-	if verifierRun.Status != model.RunCanceled || verifierRun.CancelCause != model.CancelCauseReviewPause {
+	if verifierRun.Status != model.RunCanceled || verifierRun.CancelCause != model.CancelCauseRestart {
 		t.Fatalf("canceled review run = %+v", verifierRun)
 	}
 }
@@ -159,7 +159,7 @@ func TestClaimCorrectedDuringReviewRejectsTheVerdict(t *testing.T) {
 		t.Fatalf("stale verdict was stored: %+v", reviews)
 	}
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "unverified" || got.Summary != "corrected while the verifier ran" {
+	if got.Withdrawn() || got.Summary != "corrected while the verifier ran" {
 		t.Fatalf("fact after rejected verdict = %+v", got)
 	}
 }
@@ -177,8 +177,8 @@ func TestErrorTerminalAfterWritingPassIsNotConsumed(t *testing.T) {
 	if reviews := st.Reviews(f.ID); len(reviews) != 0 {
 		t.Fatalf("a failed run's leftover pass became a verdict: %+v", reviews)
 	}
-	if got, _ := st.FactByID(f.ID); got.Status != "unverified" {
-		t.Fatalf("failed review changed the fact to %q", got.Status)
+	if got, _ := st.FactByID(f.ID); got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+		t.Fatalf("failed review changed the fact: %+v", got)
 	}
 	var run model.Run
 	for _, r := range st.Runs() {
@@ -192,7 +192,7 @@ func TestErrorTerminalAfterWritingPassIsNotConsumed(t *testing.T) {
 }
 
 // The persistence side must agree: a stale-version verdict is refused, and the
-// current claim stays unverified rather than silently inheriting the proof.
+// current claim stays untouched rather than silently inheriting the proof.
 func TestStaleReviewVersionIsRefusedAtTheStore(t *testing.T) {
 	st, f, root := setup(t)
 	_ = root
@@ -206,7 +206,7 @@ func TestStaleReviewVersionIsRefusedAtTheStore(t *testing.T) {
 	if _, err := st.ReviewFact(stale); !errors.Is(err, store.ErrReviewConflict) {
 		t.Fatalf("stale verdict = %v, want ErrReviewConflict", err)
 	}
-	if got, _ := st.FactByID(f.ID); got.Status != "unverified" {
+	if got, _ := st.FactByID(f.ID); got.Withdrawn() || got.Summary != "moved on" {
 		t.Fatalf("stale verdict changed the fact: %+v", got)
 	}
 }

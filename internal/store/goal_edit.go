@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 	"strings"
 	"time"
@@ -39,7 +38,6 @@ func (s *Store) EditGoal(id, statement, start, instructionRef, runID string) (mo
 		g.From = nil
 		g.FromClaimVersions = nil
 		g.CompletedAt = nil
-		g.CompletionPolicy = ""
 		g.ReceiptStale = false
 		g.ReceiptChanged = nil
 		if err := s.flush("goal", "message"); err != nil {
@@ -85,27 +83,19 @@ func (s *Store) CloseGoal(id, reason, instructionRef, runID string) (model.Goal,
 	return model.Goal{}, fmt.Errorf("goal %s not found", id)
 }
 
+// bindGoalInstructionLocked proves that a goal change carrying an instruction
+// reference comes from a live commander round. The referenced message itself is
+// a message record (IOA), not a ledger row: the API verifies it through the
+// projection before calling here, and the goal keeps its application id as the
+// provenance of the operator's words.
 func (s *Store) bindGoalInstructionLocked(ref, runID string) error {
 	if ref == "" && runID == "" {
 		return nil
 	}
-	live := false
 	for _, r := range s.db.Runs {
 		if r.ID == runID && r.Purpose == "commander" && r.Status == model.RunRunning {
-			live = true
-			break
-		}
-	}
-	if !live {
-		return fmt.Errorf("目标变更需要当前指挥官轮次")
-	}
-	for i := range s.db.Messages {
-		m := &s.db.Messages[i]
-		if m.ID == ref && m.FromParticipantID == collab.OperatorID && m.ToParticipantID == collab.CommanderID && strings.TrimSpace(m.Text) != "" {
-			m.GoalInstruction = true
-			m.Durable = true
 			return nil
 		}
 	}
-	return fmt.Errorf("目标变更指令不存在或并非操作员消息")
+	return fmt.Errorf("目标变更需要当前指挥官轮次")
 }

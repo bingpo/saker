@@ -28,8 +28,8 @@ function run(over: Partial<Run> = {}): Run {
     intent_id: 'in_d05',
     node: 'local',
     status: 'canceled',
-    cancel_cause: 'stop_loss',
-    exit_reason: '止损：d-05 flag 已 submit，回收槽位起新题。',
+    cancel_cause: 'park',
+    exit_reason: '停放：d-05 flag 已 submit，回收槽位起新题。',
     started_at: '2026-11-24T22:00:56+08:00',
     ended_at: '2026-11-24T22:02:15+08:00',
     ...over,
@@ -42,7 +42,7 @@ test('the latest run is one line in the run page vocabulary', () => {
   )
   assert.match(html, /最近运行/)
   assert.match(html, /r_d05stop/)
-  assert.match(html, /止损取消/, 'the structured cause is the same label the run page shows')
+  assert.match(html, /停放/, 'the structured cause is the same label the run page shows')
   assert.match(html, /1m19s/, 'how long the attempt took')
   assert.match(html, /运行详情/, 'the route back to the ledger')
 })

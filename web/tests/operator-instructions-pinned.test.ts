@@ -17,9 +17,9 @@ test('the participants panel owns the scroll instead of the whole column', () =>
   assert.match(source, /@3xl:max-h-none @3xl:overflow-hidden/)
 })
 
-test('backlog and 操作员指令 form one shrink-0 footer below the list', () => {
+test('操作员指令 stays a shrink-0 footer below the list', () => {
   assert.match(
     source,
-    /<div className="flex shrink-0 flex-col gap-3">\s*\n\s*<CommunicationBacklog[^\n]*\n\s*<OperatorInstructionsCard \/>/,
+    /<div className="flex shrink-0 flex-col gap-3">\s*\n\s*<OperatorInstructionsCard \/>/,
   )
 })

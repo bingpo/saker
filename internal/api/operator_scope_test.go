@@ -220,23 +220,23 @@ func TestOperatorScopeStopCancelsOnlyListedDirections(t *testing.T) {
 	if result.Applied == nil || result.Applied.StopID != result.Entry.ID {
 		t.Fatalf("applied = %+v", result.Applied)
 	}
-	if len(result.Applied.Intents) != 1 || result.Applied.Intents[0].ID != a.ID || result.Applied.Intents[0].Result != "held_run_canceled" {
+	if len(result.Applied.Intents) != 1 || result.Applied.Intents[0].ID != a.ID || result.Applied.Intents[0].Result != "parked_run_canceled" {
 		t.Fatalf("applied intents = %+v", result.Applied.Intents)
 	}
 
-	// A is held and its run is cancelled; B (same interest entity) and C are
+	// A is parked and its run is cancelled; B (same interest entity) and C are
 	// untouched.
 	waitFor(t, 5*time.Second, func() bool {
 		ia, _ := st.GetIntent(a.ID)
 		ra, _ := st.GetRun(aRunID)
-		return ia.Status == model.StatusFailed && ia.Hold && ra.Status == model.RunCanceled
+		return ia.Status == model.StatusParked && ia.StoppedBy == model.StopActorOperator && ra.Status == model.RunCanceled
 	})
 	ra, _ := st.GetRun(aRunID)
 	if !strings.Contains(ra.ExitReason, result.Entry.ID) {
 		t.Fatalf("run exit reason %q does not reference stop %q", ra.ExitReason, result.Entry.ID)
 	}
 	ib, _ := st.GetIntent(b.ID)
-	if ib.Hold || ib.Status != model.StatusRunning {
+	if ib.StoppedBy != "" || ib.Status != model.StatusRunning {
 		t.Fatalf("direction B was affected by an unlisted stop: %+v", ib)
 	}
 	rb, _ := st.GetRun(bRunID)
@@ -244,7 +244,7 @@ func TestOperatorScopeStopCancelsOnlyListedDirections(t *testing.T) {
 		t.Fatalf("direction B run = %s, want running", rb.Status)
 	}
 	ic, _ := st.GetIntent(c.ID)
-	if ic.Hold || ic.Status != model.StatusPending {
+	if ic.StoppedBy != "" || ic.Status != model.StatusPending {
 		t.Fatalf("direction C (%s) was affected by the stop: %+v", ic.ID, ic)
 	}
 
@@ -262,7 +262,7 @@ func TestOperatorScopeStopCancelsOnlyListedDirections(t *testing.T) {
 		t.Fatalf("stopped intents = %+v", view.Stops[0].StoppedIntents)
 	}
 	stopIntent := view.Stops[0].StoppedIntents[0]
-	if stopIntent.ID != a.ID || !stopIntent.Exist || !stopIntent.Hold || stopIntent.Status != model.StatusFailed {
+	if stopIntent.ID != a.ID || !stopIntent.Exist || stopIntent.StoppedBy != model.StopActorOperator || stopIntent.Status != model.StatusParked {
 		t.Fatalf("derived stop intent = %+v", stopIntent)
 	}
 	if !strings.Contains(stopIntent.CancelReason, result.Entry.ID) {
@@ -288,7 +288,7 @@ func TestOperatorScopeStopWithoutSelectionOnlyRecords(t *testing.T) {
 		t.Fatalf("applied = %+v, want no cancellation", result.Applied)
 	}
 	got, _ := st.GetIntent(in.ID)
-	if got.Hold || got.Status != model.StatusPending {
+	if got.StoppedBy != "" || got.Status != model.StatusPending {
 		t.Fatalf("unselected direction changed: %+v", got)
 	}
 }
@@ -325,10 +325,10 @@ func TestOperatorScopeStopRepeatedSafe(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		got, _ := st.GetIntent(in.ID)
-		return got.Status == model.StatusFailed && got.Hold
+		return got.Status == model.StatusParked && got.StoppedBy == model.StopActorOperator
 	})
-	// A second, distinct stop decision is also safe: already held is a no-op,
-	// not a second cancellation.
+	// A second, distinct stop decision is also safe: a settled direction is a
+	// no-op, not a second cancellation.
 	second := callOperatorScope(t, s, http.MethodPost, "/api/operator-scope", map[string]any{
 		"kind": "stop", "summary": "再次停测 A", "intent_ids": []string{in.ID},
 	})
@@ -337,7 +337,7 @@ func TestOperatorScopeStopRepeatedSafe(t *testing.T) {
 	}
 	var secondResult operatorScopeCreateResult
 	decodeScopeResponse(t, second, &secondResult)
-	if len(secondResult.Applied.Intents) != 1 || secondResult.Applied.Intents[0].Result != "already_held" {
+	if len(secondResult.Applied.Intents) != 1 || secondResult.Applied.Intents[0].Result != "terminal" {
 		t.Fatalf("second applied = %+v", secondResult.Applied.Intents)
 	}
 	runs := 0
@@ -366,12 +366,12 @@ func TestOperatorScopeBoardProjection(t *testing.T) {
 	// Recorded after the stop on the explicitly listed entity -> late annotation.
 	// The recorded time is set explicitly so the identity+time rule is tested
 	// deterministically rather than racing the wall clock.
-	fact, err := st.AddFact(model.Fact{Kind: "service", Title: "10.0.0.9:443", EntityRef: "host:a", Confidence: "observed", CreatedAt: stopResult.Entry.At.Add(time.Minute)})
+	fact, err := st.AddFact(model.Fact{Kind: "service", Title: "10.0.0.9:443", EntityRef: "host:a", DeclaredConfidence: "observed", CreatedAt: stopResult.Entry.At.Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A fact on another entity is not annotated.
-	if _, err := st.AddFact(model.Fact{Kind: "host", Title: "other", EntityRef: "host:b", Confidence: "observed"}); err != nil {
+	if _, err := st.AddFact(model.Fact{Kind: "host", Title: "other", EntityRef: "host:b", DeclaredConfidence: "observed"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -420,7 +420,7 @@ func TestOperatorScopeGraphProjection(t *testing.T) {
 	}
 	var stopResult operatorScopeCreateResult
 	decodeScopeResponse(t, w, &stopResult)
-	fact, err := st.AddFact(model.Fact{Kind: "service", Title: "10.0.0.9:443", EntityRef: "host:a", Confidence: "observed", CreatedAt: stopResult.Entry.At.Add(time.Minute)})
+	fact, err := st.AddFact(model.Fact{Kind: "service", Title: "10.0.0.9:443", EntityRef: "host:a", DeclaredConfidence: "observed", CreatedAt: stopResult.Entry.At.Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}

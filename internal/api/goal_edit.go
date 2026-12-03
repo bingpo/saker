@@ -20,12 +20,14 @@ func (s *Server) authorizeGoalDefinition(w http.ResponseWriter, r *http.Request,
 	}
 	c := s.caller(r)
 	run, live := s.Store.GetRun(c.runID)
-	msg, exists := s.Store.MessageByID(strings.TrimSpace(messageID))
-	if !c.agent || c.participant != collab.CommanderID || !live || run.Purpose != "commander" || run.Status != model.RunRunning || !exists || msg.FromParticipantID != collab.OperatorID || msg.ToParticipantID != collab.CommanderID || strings.TrimSpace(msg.Text) == "" {
+	msg, exists := s.nativeMessageByID(strings.TrimSpace(messageID))
+	if !c.agent || c.participant != collab.CommanderID || !live || run.Purpose != "commander" || run.Status != model.RunRunning || !exists || msg.From != collab.OperatorID || msg.To != collab.CommanderID || strings.TrimSpace(msg.Text) == "" {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "目标变更必须由操作员执行，或由当前指挥官引用操作员发给指挥官的明确指令 operator_message_id", "code": "goal_operator_only"})
 		return "", "", false
 	}
-	return msg.ID, c.runID, true
+	// The reference is the IOA application id the commander was shown; the goal
+	// keeps it as provenance. The message body stays in IOA.
+	return strings.TrimSpace(messageID), c.runID, true
 }
 
 func (s *Server) goalByID(id string) model.Goal {
@@ -98,7 +100,8 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if _, err := s.Store.SaveGoalDocument(*req.Revision, id, req.Statement, req.Start, ref, run, documentAuthor(r)); err != nil {
+	doc, err := s.Store.SaveGoalDocument(*req.Revision, id, req.Statement, req.Start, ref, run, documentAuthor(r))
+	if err != nil {
 		if errors.Is(err, store.ErrDocumentConflict) {
 			current := s.documentsView()[store.DocumentGoal]
 			writeJSON(w, http.StatusConflict, map[string]any{
@@ -110,6 +113,11 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, 409, err.Error())
 		return
+	}
+	// A save that did not move the revision changed nothing: it must not buy
+	// a round any more than a duplicate append does.
+	if doc.Revision != *req.Revision {
+		s.wakeAfterOperatorWrite(r, "goal")
 	}
 	s.recordAction("goal_update", id, req.Statement)
 	writeJSON(w, 200, s.goalByID(id))
@@ -134,5 +142,6 @@ func (s *Server) closeGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAction("goal_close", g.ID, g.ClosedReason)
+	s.wakeAfterOperatorWrite(r, "goal")
 	writeJSON(w, 200, g)
 }

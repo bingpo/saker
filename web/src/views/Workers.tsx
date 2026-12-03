@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   Power,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -27,29 +28,46 @@ import {
   useConfirm,
 } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
-import { ApiError, api } from '@/lib/api'
-import { fmtInt, fmtTime, oneLine, statusKind, statusLabel } from '@/lib/format'
+import { ApiError, api, formatIntentActionError } from '@/lib/api'
+import {
+  fmtInt,
+  fmtTime,
+  intentStopDetail,
+  intentStopLabel,
+  isIntentStopped,
+  oneLine,
+  statusKind,
+  statusLabel,
+  stopActorLabel,
+} from '@/lib/format'
 import { useLoad, usePoll, type AsyncState } from '@/lib/hooks'
 import type {
+  IntentStatus,
   PeerRule,
   WorkerView,
   WorkersResponse,
 } from '@/lib/types'
 
 /** Raised statuses first: the roster is read top-down as "who is busy now". */
-const STATUS_ORDER: Record<string, number> = {
+const STATUS_ORDER: Record<IntentStatus, number> = {
   running: 0,
-  claimed: 1,
   waiting: 2,
   pending: 3,
   parked: 4,
-  failed: 5,
-  canceled: 6,
-  done: 7,
+  done: 5,
+}
+
+function workerStopped(w: Pick<WorkerView, 'status' | 'stopped_by' | 'stopped_reason'>): boolean {
+  return isIntentStopped({
+    status: w.status as IntentStatus,
+    stopped_by: w.stopped_by,
+    stopped_reason: w.stopped_reason,
+  })
 }
 
 function workerRank(w: WorkerView): number {
-  return STATUS_ORDER[w.status] ?? 8
+  if (workerStopped(w)) return 1
+  return STATUS_ORDER[w.status as IntentStatus] ?? 6
 }
 
 function errText(e: unknown): string {
@@ -72,29 +90,26 @@ function ErrorLine({ error }: { error: unknown }) {
   )
 }
 
-/** Roster facet: one compact status filter above the list. */
-type WorkerFacet = 'all' | 'running' | 'waiting' | 'failed' | 'parked' | 'done'
+/** Roster facet: parked directions stay out of the default working view and are
+ *  only listed under the explicit 停放 filter where they can be reopened. */
+type WorkerFacet = 'active' | 'running' | 'waiting' | 'stopped' | 'parked' | 'done'
 
 const FACETS: { id: WorkerFacet; label: string }[] = [
-  { id: 'all', label: '全部' },
+  { id: 'active', label: '工作视图' },
   { id: 'running', label: '在跑' },
   { id: 'waiting', label: '待办' },
-  { id: 'parked', label: '停放' },
-  { id: 'failed', label: '失败' },
-  { id: 'done', label: '终态' },
+  { id: 'stopped', label: '已停止' },
+  { id: 'done', label: '完成' },
+  { id: 'parked', label: '已停放' },
 ]
 
-function facetOf(w: WorkerView): WorkerFacet {
-  if (w.status === 'running' || w.status === 'claimed') return 'running'
-  // Parked is its own bucket, not 待办: it is a recorded decision to stop
-  // (sometimes because the question was answered negatively), and grouping it
-  // with queued work made a finished line look outstanding. It stays one click
-  // from reopening; the row carries the reason.
+function facetOf(w: WorkerView): Exclude<WorkerFacet, 'active'> {
+  if (w.status === 'running') return 'running'
+  // Parked is its own bucket, excluded from the working view: it is a recorded
+  // decision to set work aside and stays inspectable/reopenable under 已停放.
   if (w.status === 'parked') return 'parked'
-  // A cancellation is not a failure: the row badge says 取消, and the roster
-  // headline reads 停/终态. Bucket it with the terminal states instead of 失败.
-  if (w.status === 'failed') return 'failed'
-  if (w.status === 'done' || w.status === 'canceled') return 'done'
+  if (w.status === 'done') return 'done'
+  if (workerStopped(w)) return 'stopped'
   return 'waiting'
 }
 
@@ -115,7 +130,8 @@ export function Workers({
 }) {
   const workers = usePoll(api.workers, 4000)
   const rows = workers.data?.workers ?? []
-  const total = rows.length
+  const activeCount = rows.filter((w) => w.status !== 'parked').length
+  const parkedCount = rows.length - activeCount
   const running = rows.filter((w) => w.running).length
 
   return (
@@ -124,8 +140,11 @@ export function Workers({
       subtitle="查看意图执行情况、停止运行、管理消息授权"
       meta={
         <>
-          <span className="saker-nums font-mono text-[11px] text-ink-3">执行者 {fmtInt(total)}</span>
+          <span className="saker-nums font-mono text-[11px] text-ink-3">执行者 {fmtInt(activeCount)}</span>
           <span className="saker-nums font-mono text-[11px] text-ink-3">在跑 {fmtInt(running)}</span>
+          {parkedCount > 0 && (
+            <span className="saker-nums font-mono text-[11px] text-ink-3">已停放 {fmtInt(parkedCount)}</span>
+          )}
         </>
       }
       scroll={false}
@@ -138,11 +157,6 @@ export function Workers({
         />
         <div className="flex min-h-0 flex-col gap-4 xl:overflow-y-auto xl:pr-1">
           <PeerPolicyPanel />
-          <p className="rounded-lg border border-hairline bg-surface-2/40 px-3 py-2 text-[11px] leading-4 text-ink-3">
-            前提政策（硬前提门槛）已移至{' '}
-            <a className="text-ink-2 underline underline-offset-2" href="/g/?view=settings">设置 → 项目设置</a>
-            ，与项目运行选项一起保存。
-          </p>
         </div>
       </div>
     </Page>
@@ -162,17 +176,23 @@ function WorkerRoster({
   const [notice, setNotice] = useState('')
   const [fail, setFail] = useState<unknown>(null)
   const [query, setQuery] = useState('')
-  const [facet, setFacet] = useState<WorkerFacet>('all')
+  const [facet, setFacet] = useState<WorkerFacet>('active')
   const [selected, setSelected] = useState<string | null>(null)
   const rows = (workers.data?.workers ?? []).toSorted(
     (a, b) =>
       workerRank(a) - workerRank(b) ||
       (b.created_at > a.created_at ? 1 : b.created_at < a.created_at ? -1 : 0),
   )
+  const activeRows = rows.filter((w) => w.status !== 'parked')
+  const parkedCount = rows.length - activeRows.length
   const running = rows.filter((w) => w.running).length
   const needle = query.trim().toLowerCase()
   const filtered = rows.filter((w) => {
-    if (facet !== 'all' && facetOf(w) !== facet) return false
+    if (facet === 'active') {
+      if (w.status === 'parked') return false
+    } else if (facetOf(w) !== facet) {
+      return false
+    }
     if (!needle) return true
     return [w.title, w.intent_id, w.participant_id, w.profile, w.resolved_profile, w.model, w.run_id, w.node]
       .filter(Boolean)
@@ -184,7 +204,7 @@ function WorkerRoster({
   async function kill(w: WorkerView) {
     const ok = await confirm({
       title: '终止这个执行者？',
-      description: `${w.title}\n${w.intent_id}\n\n它会先被置 Hold（调度不会复活），然后取消当前 run；已结束的 worker 不能 kill。`,
+      description: `${w.title}\n${w.intent_id}\n\n它会标记为操作员停止并取消当前 run，结算后落为已停放（调度不会自动复活）；已结束的 worker 不能 kill。`,
       confirmLabel: 'kill',
       destructive: true,
     })
@@ -194,7 +214,7 @@ function WorkerRoster({
     try {
       const res = await api.killWorker(w.intent_id)
       setNotice(
-        `已 kill ${w.intent_id}${res.canceled ? '（run 已取消）' : '（无在跑 run，已落终态）'}`,
+        `已 kill ${w.intent_id}${res.canceled ? '（run 已取消，结算后落为停放）' : '（无在跑 run，已落为停放）'}`,
       )
       workers.reload()
     } catch (e) {
@@ -202,16 +222,31 @@ function WorkerRoster({
     }
   }
 
+  async function reopen(w: WorkerView) {
+    setFail(null)
+    setNotice('')
+    try {
+      await api.reopenIntent(w.intent_id)
+      setNotice(`已重开 ${w.intent_id}，回到待办队列`)
+      workers.reload()
+    } catch (e) {
+      setFail(new Error(formatIntentActionError(e)))
+    }
+  }
+
   const firstLoad = workers.loading && !workers.data
 
   return (
     <Panel
-      title={`执行者（${fmtInt(rows.length)}）`}
+      title={`执行者（${fmtInt(activeRows.length)}）`}
       className="flex min-h-0 flex-col"
       bodyClassName="flex min-h-0 flex-1 flex-col p-0"
       extra={
         <>
           <span className="saker-nums font-mono text-[11px] text-ink-3">在跑 {running}</span>
+          {parkedCount > 0 && (
+            <span className="saker-nums font-mono text-[11px] text-ink-3">· 已停放 {parkedCount}</span>
+          )}
         </>
       }
     >
@@ -240,7 +275,7 @@ function WorkerRoster({
               onClick={() => setFacet(f.id)}
               className="h-8 rounded-md px-2.5 text-[12px]"
             >
-              {f.label}
+              {f.id === 'parked' && parkedCount > 0 ? `${f.label} (${parkedCount})` : f.label}
             </Chip>
           ))}
         </div>
@@ -291,12 +326,22 @@ function WorkerRoster({
             <EmptyState
               compact
               icon={Users}
-              title="没有匹配的执行者"
-              description={`当前过滤：${facet === 'all' ? '全部状态' : FACETS.find((f) => f.id === facet)?.label}${needle ? ` · ${query.trim()}` : ''}`}
+              title={facet === 'active' && !needle && parkedCount > 0 ? '当前工作视图没有执行者' : '没有匹配的执行者'}
+              description={
+                facet === 'active' && !needle && parkedCount > 0
+                  ? `另有 ${parkedCount} 个已停放意图；已停放意图只在「已停放」筛选里查看或重开。`
+                  : `当前过滤：${FACETS.find((f) => f.id === facet)?.label ?? '工作视图'}${needle ? ` · ${query.trim()}` : ''}`
+              }
               action={
-                <Button size="sm" variant="outline" onClick={() => { setQuery(''); setFacet('all') }}>
-                  清除筛选
-                </Button>
+                facet === 'active' && !needle && parkedCount > 0 ? (
+                  <Button size="sm" variant="outline" onClick={() => setFacet('parked')}>
+                    查看已停放（{parkedCount}）
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="outline" onClick={() => { setQuery(''); setFacet('active') }}>
+                    清除筛选
+                  </Button>
+                )
               }
             />
           )}
@@ -312,6 +357,7 @@ function WorkerRoster({
                 selected={selected === w.intent_id}
                 onSelect={() => setSelected(selected === w.intent_id ? null : w.intent_id)}
                 onKill={() => kill(w)}
+                onReopen={() => reopen(w)}
                 onOpenGraphIntent={onOpenGraphIntent}
                 onOpenRun={onOpenRun}
               />
@@ -322,7 +368,7 @@ function WorkerRoster({
           </p>
           {rows.length > 0 && (
             <div className="px-1.5 py-2 font-mono text-[11px] text-ink-3">
-              排序：在跑 → 待办/等待 → 停放 → 停/终态；名单每 4 秒刷新
+              排序：在跑 → 已停止 → 待办/等待 → 完成（已停放归「已停放」筛选）；名单每 4 秒刷新
             </div>
           )}
         </div>
@@ -337,6 +383,7 @@ function WorkerRow({
   selected,
   onSelect,
   onKill,
+  onReopen,
   onOpenGraphIntent,
   onOpenRun,
 }: {
@@ -348,16 +395,25 @@ function WorkerRow({
   selected: boolean
   onSelect: () => void
   onKill: () => void
+  onReopen: () => void
   onOpenGraphIntent?: (intentID: string) => void
   onOpenRun?: (runID: string) => void
 }) {
   const terminal = !w.can_kill
-  // A 2px rail carries the semantic colour in a small area; running is the only
-  // "live" tone, failed is the only alarm tone.
+  const stopped = workerStopped(w)
+  const stopAsIntent = {
+    status: w.status as IntentStatus,
+    stopped_by: w.stopped_by,
+    stopped_reason: w.stopped_reason,
+  }
+  const stopBadge = stopped ? intentStopLabel(stopAsIntent) : ''
+  const stopDetail = stopped ? intentStopDetail(stopAsIntent) : ''
+  // A 2px rail carries the semantic colour in a small area; running is live,
+  // stopped pending needs attention.
   const rail = w.running
     ? 'border-l-info/60'
-    : w.status === 'failed'
-      ? 'border-l-destructive/60'
+    : stopped
+      ? 'border-l-warning/60'
       : 'border-l-transparent'
   return (
     // `content-visibility: auto` on a roster row is safe here: nothing in this
@@ -377,14 +433,26 @@ function WorkerRow({
           className="flex min-w-0 flex-1 flex-col justify-center gap-1 rounded-md px-1 py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-[460px]:basis-full"
         >
           <span className="flex min-w-0 items-center gap-2">
-            <StatusIndicator compact className="shrink-0 whitespace-nowrap" status={statusKind(w.status)} label={statusLabel(w.status)} />
+            <StatusIndicator
+              compact
+              className="shrink-0 whitespace-nowrap"
+              status={stopped ? 'warning' : statusKind(w.status)}
+              label={stopped ? stopBadge : statusLabel(w.status)}
+            />
             {w.running && <StatusIndicator compact className="shrink-0 whitespace-nowrap" status="running" label="生成中" />}
-            {w.hold && <Badge size="sm" variant="outline">Hold</Badge>}
             <span className="min-w-0 truncate text-[13px] font-medium text-ink">{w.title}</span>
           </span>
+          {stopped && w.stopped_reason && (
+            <span className="flex min-w-0 items-center gap-2 text-[11px] leading-relaxed text-ink-3">
+              <span className="shrink-0">{w.stopped_by ? `${stopActorLabel(w.stopped_by)}停止` : '上一轮运行失败'}</span>
+              <span className="min-w-0 truncate" title={w.stopped_reason}>
+                {oneLine(w.stopped_reason, 140)}
+              </span>
+            </span>
+          )}
           {w.status === 'parked' && w.park_reason && (
             <span className="flex min-w-0 items-center gap-2 text-[11px] leading-relaxed text-ink-3">
-              <span className="shrink-0">停放理由</span>
+              <span className="shrink-0">停放理由{w.stopped_by ? `（${stopActorLabel(w.stopped_by)}）` : ''}</span>
               <span className="min-w-0 truncate" title={w.park_reason}>
                 {oneLine(w.park_reason, 140)}
               </span>
@@ -427,17 +495,30 @@ function WorkerRow({
               运行
             </Button>
           )}
-          <Button
-            size="xs"
-            variant="outline"
-            className={terminal ? 'shrink-0' : 'shrink-0 border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive'}
-            disabled={terminal}
-            title={terminal ? '已结束：不用再 kill' : '置 Hold + 取消当前 run（需二次确认）'}
-            onClick={onKill}
-          >
-            <Power className="h-3 w-3" />
-            kill
-          </Button>
+          {w.status === 'parked' ? (
+            <Button
+              size="xs"
+              variant="outline"
+              className="shrink-0"
+              title="重开：将已停放意图放回待办队列"
+              onClick={onReopen}
+            >
+              <RotateCcw className="h-3 w-3" />
+              重开
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              variant="outline"
+              className={terminal ? 'shrink-0' : 'shrink-0 border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive'}
+              disabled={terminal}
+              title={terminal ? '已结束：不用再 kill' : '标记操作员停止并取消当前 run，结算后落为停放（需二次确认）'}
+              onClick={onKill}
+            >
+              <Power className="h-3 w-3" />
+              kill
+            </Button>
+          )}
         </div>
       </div>
 
@@ -461,10 +542,17 @@ function WorkerRow({
             <span className="shrink-0 text-ink-3">最近事件</span>
             <span className="saker-break min-w-0 flex-1">{oneLine(w.last_event_text ?? '', 220) || '—'}</span>
           </div>
+          {stopped && (
+            <div className="flex items-start gap-2 text-[11px] leading-relaxed text-ink-2">
+              <span className="shrink-0 text-ink-3">{w.stopped_by ? '停止原因' : '上轮失败'}</span>
+              <span className="saker-break min-w-0 flex-1">{stopDetail}</span>
+            </div>
+          )}
           {w.status === 'parked' && w.park_reason && (
             <div className="flex items-start gap-2 text-[11px] leading-relaxed text-ink-2">
               <span className="shrink-0 text-ink-3">停放理由</span>
               <span className="saker-break min-w-0 flex-1">
+                {w.stopped_by ? `${stopActorLabel(w.stopped_by)}：` : ''}
                 {w.park_reason}
                 {w.parked_at ? `（${fmtTime(w.parked_at)}）` : ''}
               </span>

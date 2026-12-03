@@ -126,17 +126,20 @@ func (s *Server) hasCapacity() bool {
 // pump resumes paused intents and wakes intents whose condition is
 // satisfied or whose deadline has passed. It is safe to call from many places:
 // StartRun's claim and the MaxRuns check make a second scheduler a no-op.
+//
+// Both loops skip a stopped direction (stop fields set), one with an in-process
+// preparation reservation, or one with a handoff operation in flight: the
+// automatic scheduler never overrides an explicit stop or a replacement being
+// prepared.
 func (s *Server) pump() {
-	if s.automaticReviewsEnabled() {
-		s.SchedulePendingReviews()
-	}
 	s.pumpMu.Lock()
 	defer s.pumpMu.Unlock()
 	if s.deleting.Load() || s.paused.Load() || s.closing.Load() {
 		return
 	}
 	for _, in := range s.Store.ListIntents() {
-		if in.Status != model.StatusPending || in.Hold || in.Wait != nil || in.Aborted || !s.pauseInterrupted(in) {
+		if in.Status != model.StatusPending || in.StoppedBy != "" || in.StoppedReason != "" ||
+			in.Wait != nil || s.intentReserved(in.ID) || in.HandoffOperation != "" || !s.pauseInterrupted(in) {
 			continue
 		}
 		if !s.hasCapacity() {
@@ -147,7 +150,8 @@ func (s *Server) pump() {
 		}
 	}
 	for _, in := range s.Store.ListIntents() {
-		if in.Wait == nil || in.Hold {
+		if in.Wait == nil || in.StoppedBy != "" || in.StoppedReason != "" ||
+			s.intentReserved(in.ID) || in.HandoffOperation != "" {
 			continue
 		}
 		if in.Status != model.StatusWaiting && in.Status != model.StatusPending {
@@ -169,12 +173,11 @@ func (s *Server) pump() {
 			return
 		}
 		if cur.Status == model.StatusWaiting {
-			// ClaimIntent accepts pending/failed only. The wake is a new turn on
-			// a pending direction; the wait (and its structured results) stays
+			// StartIntentRun claims pending only. The wake is a new turn on a
+			// pending direction; the wait (and its structured results) stays
 			// attached until startWake consumes it.
 			prepared, err := s.Store.UpdateIntent(cur.ID, func(i *model.Intent) {
 				i.Status = model.StatusPending
-				i.Hold = false
 			})
 			if err != nil {
 				log.Printf("scheduler: 准备唤醒 %s 失败：%v", cur.ID, err)
@@ -307,7 +310,7 @@ func deadlineText(t *time.Time) string {
 // this direction's wait. RunID is the most recent holder; a waiting direction's
 // own run ends and must be the one that settles it. A run replaced by handoff,
 // retry or steer therefore has no settlement right, and neither has anything
-// while the direction is being handed over (Hold).
+// while a replacement is being prepared (HandoffOperation).
 func (s *Server) afterIntentSettled() {
 	s.routeAndDeliver()
 	s.pump()

@@ -1,11 +1,11 @@
 // Fact detail: assertion identity and review provenance.
 //
-// A fact row is not "verified" as a whole: the claim (title/doc/evidence/…)
-// has a version, and each review proves one version. This component shows both
-// sides side by side and calls out the state that a single badge would hide —
-// "a pass reviewed an older assertion, the current assertion is unverified".
-// The state is derived from reviews[] + fact.claim_version (lib/claim.ts); no
-// backend field is invented.
+// A fact row has no verification state: it is present or withdrawn, and each
+// independent review is an append-only record that proves one assertion
+// version. This component shows both sides side by side and calls out the state
+// a single badge would hide — "a pass reviewed an older assertion, the current
+// assertion has no record". The records are derived from reviews[] +
+// fact.claim_version (lib/claim.ts); no backend field is invented.
 //
 // Visual role: a supporting detail block, not a page. It uses the quiet half of
 // the type ramp (11–12px, ink-2/ink-3) so the fact title above it keeps the
@@ -20,31 +20,24 @@ import {
   reviewVersionLabel,
   sortReviewsNewestFirst,
 } from '@/lib/claim'
-import type { Fact, Review } from '@/lib/types'
+import type { Fact, FactReview } from '@/lib/types'
 
 export function FactClaimDetail({
   fact,
   reviews = [],
 }: {
   fact: Fact
-  reviews?: Review[]
+  reviews?: FactReview[]
 }) {
   const summary = useMemo(() => claimReviewSummary(fact, reviews), [fact, reviews])
   const sortedReviews = useMemo(() => sortReviewsNewestFirst(reviews), [reviews])
   const needsAttention =
     summary.state === 'stale' || summary.state === 'changed' || summary.state === 'unbound'
-  const shownDetail =
-    summary.state === 'unreviewed' ||
-    needsAttention ||
-    summary.state === 'verified' ||
-    summary.state === 'rejected' ||
-    summary.state === 'withdrawn' ||
-    summary.state === 'needs_evidence'
 
   return (
     <div className="space-y-2.5" data-fact-claim-detail>
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="saker-eyebrow">断言与复核</span>
+        <span className="saker-eyebrow">断言与核验记录</span>
         <Badge
           size="sm"
           variant="secondary"
@@ -55,11 +48,11 @@ export function FactClaimDetail({
         <Badge
           size="sm"
           variant={
-            summary.state === 'verified'
+            summary.state === 'pass'
               ? 'success'
-              : summary.state === 'rejected'
+              : summary.state === 'reject'
                 ? 'danger'
-                : summary.state === 'withdrawn'
+                : summary.state === 'needs_evidence'
                   ? 'warning'
                   : needsAttention
                     ? 'warning'
@@ -72,11 +65,11 @@ export function FactClaimDetail({
 
       {needsAttention ? (
         <Callout tone="warning">{summary.detail}</Callout>
-      ) : shownDetail ? (
+      ) : summary.detail ? (
         <div className="text-[12px] leading-relaxed text-ink-2">{summary.detail}</div>
       ) : null}
 
-      {fact.status === 'withdrawn' && (
+      {fact.withdrawn && (
         <Callout tone="warning">
           撤回理由：{fact.retraction_reason || '未记录'}
           {fact.retracted_by ? ` · ${fact.retracted_by}` : ''}
@@ -111,7 +104,7 @@ export function FactClaimDetail({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-2.5">
-        <span className="saker-eyebrow">复核（{sortedReviews.length}）</span>
+        <span className="saker-eyebrow">核验记录（{sortedReviews.length}）</span>
         {summary.proved && (
           <span className="font-mono text-[11px] saker-nums text-ink-3" title="最近一次通过结论所证明的断言版本">
             最近通过 {reviewVersionLabel(summary.proved.review)}
@@ -119,7 +112,7 @@ export function FactClaimDetail({
         )}
       </div>
       {sortedReviews.length === 0 ? (
-        <div className="text-[12px] text-ink-3">没有复核记录</div>
+        <div className="text-[12px] text-ink-3">没有核验记录</div>
       ) : (
         <div className="space-y-1.5">
           {sortedReviews.map((review) => {

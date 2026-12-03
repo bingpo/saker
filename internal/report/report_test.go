@@ -9,18 +9,18 @@ import (
 	"time"
 
 	"github.com/kksty/saker/internal/model"
+	"github.com/kksty/saker/internal/skills"
 	"github.com/kksty/saker/internal/store"
 )
 
 // fixture builds a complete, valid report directory and returns its parts so a
-// test can break exactly one invariant at a time.
+// test can break exactly one invariant at a time. The report body is free-form;
+// only findings.json and the evidence it cites are structural.
 func fixture(t *testing.T) (dir string, db fixtureDB) {
 	t.Helper()
 	dir = t.TempDir()
-	for _, sub := range []string{FindingsDir, EvidenceDir} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(dir, EvidenceDir), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	write := func(rel, body string) {
 		t.Helper()
@@ -32,18 +32,23 @@ func fixture(t *testing.T) (dir string, db fixtureDB) {
 	fact := model.Fact{
 		ID: "f_1", IntentID: "in_1", Kind: "vuln", Title: "/admin 越权", ClaimVersion: 1,
 		Summary:     "普通用户可读全部订单",
-		EvidenceIDs: []string{"e_1"}, Status: "verified", CreatedAt: time.Now(),
+		EvidenceIDs: []string{"e_1"}, CreatedAt: time.Now(),
 	}
 	ev := model.Evidence{ID: "e_1", URI: "in_1/admin.html", Name: "admin.html"}
 
 	write(EvidenceDir+"/e_1-admin.html", "HTTP/1.1 200 OK")
-	write(Findings, `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"/admin 越权",
-		"location":"http://t:18099/admin","preconditions":"普通用户会话","impact":"读取全部订单",
-		"trace":"GET /admin → 200","evidence":["`+EvidenceDir+`/e_1-admin.html"]}]`)
-	write(IndexFile, "# 报告\n\n- 结论：/admin 越权\n")
-	write(FindingsDir+"/f_1.md", "# /admin 越权\n\n证据："+EvidenceDir+"/e_1-admin.html\n")
+	write(Findings, `[{"fact":"f_1","fact_claim_version":1,"title":"/admin 越权",
+		"description":"普通用户可直接读取 /admin 的全部订单",
+		"reproduction":"用普通用户会话 GET /admin，返回 200 与全部订单",
+		"evidence":["`+EvidenceDir+`/e_1-admin.html"]}]`)
+	write(IndexFile, "# 报告\n\n### f_1 /admin 越权\n\n- 描述：普通用户可直接读取 /admin 的全部订单\n- 复现方式：用普通用户会话 GET /admin\n- 证据文件：[e_1-admin.html]("+EvidenceDir+"/e_1-admin.html)\n")
 
-	return dir, fixtureDB{db: dbWith(fact, ev)}
+	ledger := dbWith(fact, ev)
+	ledger.Reviews = []model.Review{{
+		ID: "rv_1", FactID: "f_1", ClaimVersion: 1, Verdict: "pass",
+		VerifierRun: "run-fixture", CreatedAt: time.Now(),
+	}}
+	return dir, fixtureDB{db: ledger}
 }
 
 type fixtureDB struct {
@@ -57,17 +62,24 @@ func dbWith(f model.Fact, e model.Evidence) store.DB {
 func validate(t *testing.T, dir string, fx fixtureDB) map[string]Check {
 	t.Helper()
 	out := map[string]Check{}
-	for _, c := range Validate(dir, fx.db, DefaultStaleAfter) {
+	for _, c := range Validate(dir, fx.db) {
 		out[c.Rule] = c
 	}
 	return out
 }
 
+func writeFindings(t *testing.T, dir, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidatePassesOnCompleteReport(t *testing.T) {
 	dir, fx := fixture(t)
 	checks := validate(t, dir, fx)
-	if len(checks) != 12 {
-		t.Fatalf("expected all 12 rules to run, got %d", len(checks))
+	if len(checks) != 4 {
+		t.Fatalf("expected the four evidence-integrity rules to run, got %d: %v", len(checks), checks)
 	}
 	for rule, c := range checks {
 		if !c.OK {
@@ -76,175 +88,28 @@ func TestValidatePassesOnCompleteReport(t *testing.T) {
 	}
 }
 
-func TestValidateCatchesMissingIndex(t *testing.T) {
+// findings.json is the machine-readable half of the deliverable; if it does not
+// parse there is nothing a reader (or the precheck) can trust, and every other
+// rule has no rows to check.
+func TestValidateCatchesBrokenFindingsJSON(t *testing.T) {
 	dir, fx := fixture(t)
-	_ = os.Remove(filepath.Join(dir, IndexFile))
-	if c := validate(t, dir, fx)["index_md"]; c.OK {
-		t.Fatal("missing index.md must fail")
-	}
-}
-
-// A confirmed row must point at a fact the ledger actually verified: five
-// well-written fields are prose, not proof (D55).
-func TestValidateRejectsConfirmedUnverifiedFact(t *testing.T) {
-	dir, fx := fixture(t)
-	fx.db.Facts[0].Status = "unverified"
-	c := validate(t, dir, fx)["confirmed_verified"]
+	writeFindings(t, dir, "{not json")
+	c := validate(t, dir, fx)["findings_json"]
 	if c.OK {
-		t.Fatal("confirmed row over an unverified fact must fail")
-	}
-	if !strings.Contains(c.Detail, "f_1") {
-		t.Fatalf("detail = %q", c.Detail)
+		t.Fatal("findings.json that does not parse must fail")
 	}
 }
 
-// The report may not grade a conclusion above the ledger: over-reporting is a
-// false priority. Under-reporting is conservative, so it is recorded in the
-// detail without blocking delivery.
-func TestValidateRefusesOnlyOverReportedSeverity(t *testing.T) {
+// A withdrawn fact keeps its row for audit but must never appear in a report: the
+// operator took the assertion back, so a report carrying it would publish
+// something the ledger no longer stands behind.
+func TestValidateRejectsFindingForWithdrawnFact(t *testing.T) {
 	dir, fx := fixture(t)
-	fx.db.Facts[0].Severity = model.SeverityMedium
-	writeSeverity := func(sev string) {
-		t.Helper()
-		body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"/admin 越权","severity":"` + sev + `",
-			"location":"http://t:18099/admin","preconditions":"普通用户会话","impact":"读取全部订单",
-			"trace":"GET /admin → 200","evidence":["` + EvidenceDir + `/e_1-admin.html"]}]`
-		if err := os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	writeSeverity("high")
-	if c := validate(t, dir, fx)["severity_not_above_ledger"]; c.OK || !strings.Contains(c.Detail, "f_1") {
-		t.Fatalf("over-reported grade must fail with the fact named, got %+v", c)
-	}
-
-	writeSeverity("low")
-	c := validate(t, dir, fx)["severity_not_above_ledger"]
-	if !c.OK {
-		t.Fatalf("under-reported grade must not block delivery: %+v", c)
-	}
-	if !strings.Contains(c.Detail, "低报") {
-		t.Fatalf("under-report must be recorded in the detail, got %q", c.Detail)
-	}
-
-	// An unrecognised word is the same weight as an under-report, not a silent
-	// "ungraded": the raw value must appear in the detail and delivery stands.
-	fx.db.Facts[0].Severity = model.SeverityHigh
-	writeSeverity("severe")
-	c = validate(t, dir, fx)["severity_not_above_ledger"]
-	if !c.OK {
-		t.Fatalf("an unrecognised grade must not block delivery: %+v", c)
-	}
-	if !strings.Contains(c.Detail, `"severe"`) || !strings.Contains(c.Detail, "无法识别") {
-		t.Fatalf("invalid grade must be recorded with its raw value, got %q", c.Detail)
-	}
-}
-
-func TestValidateCatchesThinConfirmedFinding(t *testing.T) {
-	dir, fx := fixture(t)
-	body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"x","location":"http://t/a",
-		"preconditions":"","impact":"","trace":"","evidence":["evidence/e_1-admin.html"]}]`
-	_ = os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644)
-	c := validate(t, dir, fx)["confirmed_fields"]
-	if c.OK || !strings.Contains(c.Detail, "impact") {
-		t.Fatalf("thin confirmed must fail with the missing fields, got %+v", c)
-	}
-}
-
-func TestValidateCatchesEvidenceEscape(t *testing.T) {
-	dir, fx := fixture(t)
-	body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"x","location":"a","preconditions":"b",
-		"impact":"c","trace":"d","evidence":["../../etc/passwd"]}]`
-	_ = os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644)
-	if c := validate(t, dir, fx)["evidence_inside"]; c.OK {
-		t.Fatal("evidence outside the report dir must fail")
-	}
-}
-
-// findings.json is model-written and `fact` becomes a file name when the page is
-// read. `../..` used to make rule 8 read outside the report directory and turn
-// the check into a filesystem probe.
-func TestValidateCatchesFindingPageEscape(t *testing.T) {
-	dir, fx := fixture(t)
-	outside := filepath.Join(filepath.Dir(dir), "outside.md")
-	if err := os.WriteFile(outside, []byte("OUTSIDE"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	body := `[{"fact":"../../outside","verdict":"confirmed","title":"x","location":"a",
-		"preconditions":"b","impact":"c","trace":"d","evidence":[]}]`
-	if err := os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if c := validate(t, dir, fx)["finding_pages"]; c.OK {
-		t.Fatal("a finding page outside the report dir must fail the check")
-	}
-}
-
-func TestValidateCatchesEvidenceOwnedByAnotherFact(t *testing.T) {
-	dir, fx := fixture(t)
-	// A path that exists but was copied for a different evidence id.
-	_ = os.WriteFile(filepath.Join(dir, EvidenceDir, "e_9-admin.html"), []byte("x"), 0o644)
-	body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"x","location":"a","preconditions":"b",
-		"impact":"c","trace":"d","evidence":["evidence/e_9-admin.html"]}]`
-	_ = os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644)
-	c := validate(t, dir, fx)["evidence_inside"]
-	if c.OK {
-		t.Fatal("evidence belonging to another fact must fail")
-	}
-}
-
-func TestValidateCatchesUnlinkedFindingPage(t *testing.T) {
-	dir, fx := fixture(t)
-	_ = os.WriteFile(filepath.Join(dir, FindingsDir, "f_1.md"), []byte("# /admin 越权\n"), 0o644)
-	c := validate(t, dir, fx)["finding_pages"]
-	if c.OK {
-		t.Fatal("a finding page without its evidence link must fail")
-	}
-}
-
-func TestValidateCatchesStaleEvidence(t *testing.T) {
-	dir, fx := fixture(t)
-	fx.db.Facts[0].CreatedAt = time.Now().Add(-60 * 24 * time.Hour)
-	c := validate(t, dir, fx)["freshness"]
-	if c.OK {
-		t.Fatal("evidence older than stale_after must fail")
-	}
-}
-
-// A re-test is the exit from staleness. UpdateFact keeps CreatedAt, so the only
-// place a successful re-run is recorded is the review row; without reading it,
-// an old fact stayed stale forever even after today's pass.
-func TestRecentPassMakesAnOldFactFresh(t *testing.T) {
-	dir, fx := fixture(t)
-	fx.db.Facts[0].CreatedAt = time.Now().Add(-60 * 24 * time.Hour)
-	fx.db.Reviews = []model.Review{{
-		ID: "rv_1", FactID: "f_1", Verdict: "pass", ClaimVersion: 1, CreatedAt: time.Now(),
-	}}
-	if c := validate(t, dir, fx)["freshness"]; !c.OK {
-		t.Fatalf("a fact re-tested today must not be stale: %+v", c)
-	}
-}
-
-// needs_evidence is the verifier saying it could not reproduce the finding; it
-// is not a re-test, so it must not move the freshness clock.
-func TestNeedsEvidenceDoesNotRefreshAFact(t *testing.T) {
-	dir, fx := fixture(t)
-	fx.db.Facts[0].CreatedAt = time.Now().Add(-60 * 24 * time.Hour)
-	fx.db.Reviews = []model.Review{{
-		ID: "rv_1", FactID: "f_1", Verdict: "needs_evidence", ClaimVersion: 1, CreatedAt: time.Now(),
-	}}
-	if c := validate(t, dir, fx)["freshness"]; c.OK {
-		t.Fatal("needs_evidence is not a successful re-test")
-	}
-}
-
-func TestValidateCatchesMissingFindingRow(t *testing.T) {
-	dir, fx := fixture(t)
-	_ = os.WriteFile(filepath.Join(dir, Findings), []byte(`[]`), 0o644)
-	c := validate(t, dir, fx)["findings_cover_reportable"]
+	now := time.Now()
+	fx.db.Facts[0].RetractedAt = &now
+	c := validate(t, dir, fx)["fact_exists"]
 	if c.OK || !strings.Contains(c.Detail, "f_1") {
-		t.Fatalf("a reportable fact with no row must fail, got %+v", c)
+		t.Fatalf("a row for a withdrawn fact must fail and name it, got %+v", c)
 	}
 }
 
@@ -252,48 +117,81 @@ func TestValidateCatchesRowForUnknownFact(t *testing.T) {
 	dir, fx := fixture(t)
 	// A row pointing at an id nobody recorded: ownership is skipped for facts
 	// that do not resolve, so this used to pass every other rule.
-	body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"confirmed","title":"x","location":"a","preconditions":"b",
-		"impact":"c","trace":"d","evidence":[]},
-		{"fact":"f_404","verdict":"candidate","title":"凭空"}]`
-	_ = os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644)
+	writeFindings(t, dir, `[{"fact":"f_1","fact_claim_version":1,"title":"/admin 越权",
+		"description":"d","reproduction":"r","evidence":["`+EvidenceDir+`/e_1-admin.html"]},
+		{"fact":"f_404","fact_claim_version":1,"title":"凭空","description":"d","reproduction":"r"}]`)
 	c := validate(t, dir, fx)["fact_exists"]
 	if c.OK || !strings.Contains(c.Detail, "f_404") {
 		t.Fatalf("a row for an unrecorded fact must fail, got %+v", c)
 	}
 }
 
-func TestValidateCatchesRowForRejectedFact(t *testing.T) {
+// The row copies the assertion version it described. A row written against a
+// different version (or with no version at all) would let an old report claim
+// coverage of a corrected assertion.
+func TestValidateCatchesWrongClaimVersion(t *testing.T) {
 	dir, fx := fixture(t)
-	fx.db.Facts[0].Status = "rejected"
-	// The fact is no longer reportable, so its row must go too.
-	c := validate(t, dir, fx)["fact_exists"]
-	if c.OK {
-		t.Fatal("a rejected fact must not keep a finding row")
+	base := `[{"fact":"f_1","fact_claim_version":%d,"title":"/admin 越权",
+		"description":"d","reproduction":"r","evidence":["` + EvidenceDir + `/e_1-admin.html"]}]`
+
+	writeFindings(t, dir, strings.Replace(base, "%d", "2", 1))
+	c := validate(t, dir, fx)["finding_claim_versions"]
+	if c.OK || !strings.Contains(c.Detail, "f_1") {
+		t.Fatalf("a row at a different assertion version must fail, got %+v", c)
+	}
+
+	// Version-unknown is a writing error in a new report, not "current".
+	writeFindings(t, dir, strings.Replace(base, "%d", "0", 1))
+	c = validate(t, dir, fx)["finding_claim_versions"]
+	if c.OK || !strings.Contains(c.Detail, "缺少 fact_claim_version") {
+		t.Fatalf("a version-unknown row must fail, got %+v", c)
 	}
 }
 
-func TestValidateOnlyAcceptsTwoVerdicts(t *testing.T) {
+func TestValidateCatchesEvidenceEscape(t *testing.T) {
 	dir, fx := fixture(t)
-	for _, verdict := range []string{"dismissed", "inconclusive"} {
-		body := `[{"fact":"f_1","fact_claim_version":1,"verdict":"` + verdict + `","title":"x"}]`
-		_ = os.WriteFile(filepath.Join(dir, Findings), []byte(body), 0o644)
-		c := validate(t, dir, fx)["verdict_enum"]
-		if c.OK {
-			t.Fatalf("verdict %q must be refused (D41)", verdict)
-		}
+	writeFindings(t, dir, `[{"fact":"f_1","fact_claim_version":1,"title":"x",
+		"description":"d","reproduction":"r","evidence":["../../etc/passwd"]}]`)
+	if c := validate(t, dir, fx)["evidence_inside"]; c.OK {
+		t.Fatal("evidence outside the report dir must fail")
+	}
+}
+
+// A path that exists but was copied for a different evidence id is not this
+// fact's proof: a report that swaps two proofs is worse than one with no proof.
+func TestValidateCatchesEvidenceOwnedByAnotherFact(t *testing.T) {
+	dir, fx := fixture(t)
+	_ = os.WriteFile(filepath.Join(dir, EvidenceDir, "e_9-admin.html"), []byte("x"), 0o644)
+	writeFindings(t, dir, `[{"fact":"f_1","fact_claim_version":1,"title":"x",
+		"description":"d","reproduction":"r","evidence":["`+EvidenceDir+`/e_9-admin.html"]}]`)
+	c := validate(t, dir, fx)["evidence_inside"]
+	if c.OK {
+		t.Fatal("evidence belonging to another fact must fail")
+	}
+}
+
+// A cited evidence file that was not copied into the report (or was removed)
+// leaves a conclusion whose proof the client cannot open.
+func TestValidateCatchesMissingEvidenceFile(t *testing.T) {
+	dir, fx := fixture(t)
+	writeFindings(t, dir, `[{"fact":"f_1","fact_claim_version":1,"title":"x",
+		"description":"d","reproduction":"r","evidence":["`+EvidenceDir+`/e_1-gone.html"]}]`)
+	c := validate(t, dir, fx)["evidence_inside"]
+	if c.OK || !strings.Contains(c.Detail, "证据不存在") {
+		t.Fatalf("a row citing a missing report file must fail, got %+v", c)
 	}
 }
 
 // A fact whose support never became bytes still has to reach the writer: the
-// snapshot carries its refs so "we saw it there, we cannot replay it" can appear
-// under scope and limitations (D44).
+// snapshot carries its refs so "we saw it there, we cannot replay it" is not
+// silently dropped. A ref is not evidence.
 func TestSnapshotCarriesRefsWithoutEvidence(t *testing.T) {
 	dir := t.TempDir()
 	db := store.DB{Facts: []model.Fact{{
-		ID: "f_2", IntentID: "in_1", Kind: "vuln", Title: "只在线上", Status: "unverified",
+		ID: "f_2", IntentID: "in_1", Kind: "vuln", Title: "只在线上",
 		Refs: []model.Ref{{Scheme: model.RefURL, Locator: "https://target/admin"}},
 	}}}
-	if err := writeSnapshot(dir, db, map[string][]string{}, "10.0.0.0/24", nil, false); err != nil {
+	if err := writeSnapshot(dir, db, map[string][]string{}, "10.0.0.0/24", nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, Snapshot))
@@ -313,38 +211,33 @@ func TestSnapshotCarriesRefsWithoutEvidence(t *testing.T) {
 	if len(s.Facts[0].Evidence) != 0 {
 		t.Fatalf("a ref must not arrive as evidence: %+v", s.Facts[0].Evidence)
 	}
-	if s.Facts[0].Status != "unverified" {
-		t.Fatalf("status = %q", s.Facts[0].Status)
-	}
 }
 
-// The snapshot must carry each fact's latest review and the rejected
-// conclusions: §4 needs the verifier's reason a candidate has not passed, and
-// §5.2 needs the negative reason of each rejected conclusion. Before D105 the
-// prompt asked for both while the snapshot carried neither, so the writer had
-// to invent or omit them.
-func TestSnapshotCarriesReviewAndRejected(t *testing.T) {
+// The snapshot carries each reportable fact's newest review record bound to its
+// current assertion. The record is a copy of the ledger row, not a report-side
+// state: `at` is when the review was written, `by` says who recorded it.
+func TestSnapshotCarriesCurrentClaimReview(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	db := store.DB{
 		Facts: []model.Fact{
-			{ID: "f_1", Kind: "vuln", Title: "待复核的越权", Status: "unverified"},
-			{ID: "f_2", Kind: "cred", Title: "默认口令不成立", Summary: "口令已改", Status: "rejected"},
-			{ID: "f_3", Kind: "vuln", Title: "已复核的注入", Status: "verified"},
+			{ID: "f_1", Kind: "vuln", Title: "待核验的越权", ClaimVersion: 2},
+			{ID: "f_3", Kind: "vuln", Title: "已核验的注入", ClaimVersion: 1},
 		},
 		Reviews: []model.Review{
-			// Out of write order on purpose: the newest verdict must win.
-			{ID: "rv_new", FactID: "f_1", Verdict: "needs_evidence",
+			// Out of write order on purpose: the newest record must win.
+			{ID: "rv_new", FactID: "f_1", ClaimVersion: 2, Verdict: "needs_evidence",
 				Notes: "缺少可读回显，无法判定", VerifierRun: "r_2", CreatedAt: now},
-			{ID: "rv_old", FactID: "f_1", Verdict: "pass",
-				Notes: "旧结论", VerifierRun: "r_1", CreatedAt: now.Add(-time.Hour)},
-			{ID: "rv_rej", FactID: "f_2", Verdict: "reject",
-				Notes: "口令在 10 月已轮换，重放失败", VerifierRun: "r_3", CreatedAt: now},
-			{ID: "rv_pass", FactID: "f_3", Verdict: "pass",
-				Notes: "重跑注入成功", VerifierRun: "r_4", CreatedAt: now},
+			// An older assertion's record is newer in time but must not leak: a
+			// review is bound to the version it actually looked at.
+			{ID: "rv_old", FactID: "f_1", ClaimVersion: 1, Verdict: "pass",
+				Notes: "旧结论", CreatedAt: now.Add(time.Hour)},
+			// No verifier run: the actor is the operator.
+			{ID: "rv_op", FactID: "f_3", ClaimVersion: 1, Verdict: "pass",
+				Notes: "操作员确认", CreatedAt: now},
 		},
 	}
-	if err := writeSnapshot(dir, db, map[string][]string{}, "", nil, false); err != nil {
+	if err := writeSnapshot(dir, db, map[string][]string{}, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, Snapshot))
@@ -356,9 +249,8 @@ func TestSnapshotCarriesReviewAndRejected(t *testing.T) {
 		t.Fatalf("snapshot is not json: %v", err)
 	}
 
-	// Rejected conclusion: no fact row, present in rejected with its reason.
 	if len(s.Facts) != 2 {
-		t.Fatalf("facts = %+v, want only the reportable ones", s.Facts)
+		t.Fatalf("facts = %+v, want both reportable rows", s.Facts)
 	}
 	var f1, f3 *factView
 	for i := range s.Facts {
@@ -370,40 +262,92 @@ func TestSnapshotCarriesReviewAndRejected(t *testing.T) {
 		}
 	}
 	if f1 == nil || f1.Review == nil || f1.Review.Verdict != "needs_evidence" ||
-		f1.Review.Notes != "缺少可读回显，无法判定" || f1.Review.VerifierRun != "r_2" {
-		t.Fatalf("f_1 review = %+v, want the newest needs_evidence verdict", f1)
+		f1.Review.Notes != "缺少可读回显，无法判定" || f1.Review.ClaimVersion != 2 ||
+		f1.Review.By != "verifier" || f1.Review.VerifierRun != "r_2" {
+		t.Fatalf("f_1 review = %+v, want the current assertion's needs_evidence record", f1)
 	}
-	if f3 == nil || f3.Review == nil || f3.Review.Verdict != "pass" {
-		t.Fatalf("f_3 review = %+v", f3)
-	}
-	if len(s.Rejected) != 1 {
-		t.Fatalf("rejected = %+v, want one item", s.Rejected)
-	}
-	rej := s.Rejected[0]
-	if rej.ID != "f_2" || rej.Kind != "cred" || rej.Title != "默认口令不成立" || rej.Summary != "口令已改" {
-		t.Fatalf("rejected item = %+v", rej)
-	}
-	if rej.Review == nil || rej.Review.Verdict != "reject" || rej.Review.Notes != "口令在 10 月已轮换，重放失败" {
-		t.Fatalf("rejected review = %+v", rej.Review)
+	if f3 == nil || f3.Review == nil || f3.Review.Verdict != "pass" ||
+		f3.Review.By != "operator" || f3.Review.VerifierRun != "" {
+		t.Fatalf("f_3 review = %+v, want the operator record", f3)
 	}
 }
 
-// The prompt and the snapshot are one contract: the prompt may only ask the
-// writer to use review/rejected if the snapshot really carries them.
-func TestBuildPromptCarriesReviewAndRejected(t *testing.T) {
-	p := BuildPrompt(2, "")
-	for _, want := range []string{"review", "rejected", "5.2"} {
-		if !strings.Contains(p, want) {
-			t.Errorf("prompt missing %q:\n%s", want, p)
+// Re-declaring a fact starts a new assertion version. A review of the superseded
+// version is history and must not be attached as if it reviewed the new content.
+func TestSnapshotAttachesNoReviewOfTheSupersededClaim(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	fact := model.Fact{ID: "f_a", Kind: "vuln", ClaimVersion: 2, ClaimHash: "current"}
+	db := store.DB{
+		Facts:   []model.Fact{fact},
+		Reviews: []model.Review{{FactID: fact.ID, ClaimVersion: 1, ClaimHash: "superseded", Verdict: "pass", CreatedAt: now}},
+	}
+	if err := writeSnapshot(dir, db, nil, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := readSnapshotFile(t, dir)
+	if snap.Facts[0].Review != nil {
+		t.Fatalf("snapshot attached a review of the superseded claim: %+v", snap.Facts[0].Review)
+	}
+
+	// The same fact reviewed at its current version does get the record.
+	db.Reviews = append(db.Reviews, model.Review{
+		FactID: fact.ID, ClaimVersion: 2, ClaimHash: "current", Verdict: "pass", CreatedAt: now,
+	})
+	if err := writeSnapshot(dir, db, nil, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	snap = readSnapshotFile(t, dir)
+	if snap.Facts[0].Review == nil || snap.Facts[0].Review.ClaimVersion != 2 {
+		t.Fatalf("current-claim review not attached: %+v", snap.Facts[0].Review)
+	}
+}
+
+// Old reports keep their old findings row shape on disk. Reading it must not
+// fail: the new fields parse and the removed keys (a report-side verdict, grade,
+// location, ...) are ignored — never re-interpreted as the new contract.
+func TestFindingsReadNarrowedFieldsAndIgnoreRemovedOnes(t *testing.T) {
+	dir := t.TempDir()
+	writeFindings(t, dir, `[{"fact":"f_1","fact_claim_version":3,"title":"/admin 越权",
+		"description":"普通用户可读全部订单","reproduction":"普通用户会话 GET /admin",
+		"evidence":["evidence/e_1-admin.html"],
+		"verdict":"confirmed","severity":"critical","location":"l","preconditions":"p",
+		"impact":"i","trace":"t",
+		"review":{"verdict":"pass","notes":"重跑一致","claim_version":3,
+			"at":"2026-01-02T03:04:05Z","by":"verifier","verifier_run":"run_1"}}]`)
+	rows, err := ReadFindings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	row := rows[0]
+	if row.Fact != "f_1" || row.FactClaimVersion != 3 || row.Title != "/admin 越权" ||
+		row.Description != "普通用户可读全部订单" || row.Reproduction != "普通用户会话 GET /admin" ||
+		len(row.Evidence) != 1 || row.Evidence[0] != "evidence/e_1-admin.html" {
+		t.Fatalf("narrowed fields = %+v", row)
+	}
+	if row.Review == nil || row.Review.Verdict != "pass" || row.Review.ClaimVersion != 3 ||
+		row.Review.By != "verifier" || row.Review.VerifierRun != "run_1" {
+		t.Fatalf("review record = %+v", row.Review)
+	}
+	// The old keys have no field to land in, so they cannot come back out.
+	out, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"severity", "location", "preconditions", "impact", "trace"} {
+		if strings.Contains(string(out), `"`+gone+`"`) {
+			t.Fatalf("removed field %q survived the narrowed row: %s", gone, out)
 		}
 	}
 }
 
 // The report must not be built around a missing original: the deliverable's
 // promise is that every conclusion opens its proof, and a silently thinner
-// report looks complete while quietly being less (docs/08).
-// Preflight refuses before a model call, so the operator gets a 409 instead of
-// a report that silently lost a proof (D45).
+// report looks complete while quietly being less. Preflight refuses before a
+// model call, so the operator gets a 409 instead of a report that lost a proof.
 func TestPreflightRefusesMissingEvidence(t *testing.T) {
 	root := t.TempDir()
 	st, err := store.Open(filepath.Join(root, "ledger.json"))
@@ -414,7 +358,7 @@ func TestPreflightRefusesMissingEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fact, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "t", Status: "unverified", EvidenceIDs: []string{e.ID}})
+	fact, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "t", EvidenceIDs: []string{e.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,44 +472,48 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-// The outline is the skill's job (D92): the prompt carries the material, the
-// three artifacts and the hard invariants, then points at saker-report instead
-// of restating the sections. In particular the old "覆盖表" line was a leftover
-// of the design D30 removed; the prompt must not reintroduce it.
-func TestBuildPromptDefersOutlineToSkill(t *testing.T) {
-	p := BuildPrompt(2, "https://example.test")
-	for _, want := range []string{"saker-report", Snapshot, Findings, IndexFile, FindingsDir, "不增、不减、不换序", "status=verified", "refs"} {
-		if !strings.Contains(p, want) {
-			t.Errorf("prompt missing %q:\n%s", want, p)
-		}
-	}
-	if strings.Contains(p, "覆盖表") {
-		t.Errorf("prompt must not ask for a coverage table (D30):\n%s", p)
-	}
-}
-
-// Re-declaring a fact clears its current verdict. An older receipt is history
-// and cannot supply either report prose or a fresh observation date.
-func TestReportUsesOnlyReviewsOfTheCurrentClaim(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Now()
-	fact := model.Fact{ID: "f_a", Kind: "vuln", Status: "unverified", ClaimVersion: 2, ClaimHash: "current", CreatedAt: now.Add(-60 * 24 * time.Hour)}
-	db := store.DB{
-		Facts:   []model.Fact{fact},
-		Reviews: []model.Review{{FactID: fact.ID, ClaimVersion: 1, ClaimHash: "superseded", Verdict: "pass", CreatedAt: now}},
-	}
-	if err := writeSnapshot(dir, db, nil, "", nil, true); err != nil {
+func readSnapshotFile(t *testing.T, dir string) snapshot {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, Snapshot))
+	if err != nil {
 		t.Fatal(err)
 	}
-	snap := readSnapshotFile(t, dir)
-	if !snap.ReviewsDisabled || snap.Facts[0].Status != "unverified" || snap.Facts[0].Review != nil {
-		t.Fatalf("snapshot misstates review status: %+v", snap)
+	var s snapshot
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("snapshot is not json: %v", err)
 	}
-	if got := staleness(db, DefaultStaleAfter); got == "" {
-		t.Fatal("a review for the old claim made the current claim look fresh")
+	return s
+}
+
+// BuildPrompt carries the material, the two artifacts and the evidence
+// invariants; the body's shape is the skill's job. It must not reintroduce the
+// removed report-side contract: no report verdicts, no fixed section outline, no
+// grading, no per-finding pages.
+// BuildPrompt is the control-plane half: material locations, the writable count
+// and the authorization scope. The style half (two artifacts, the per-finding
+// shape, the findings.json fields, what not to write) lives in the saker-report
+// skill body the generator prepends. Before this split the prompt repeated the
+// skill's artifacts and invariants, so the two could drift apart without any
+// test noticing; this pins the single-source boundary.
+func TestBuildPromptDefersStyleToTheReportSkill(t *testing.T) {
+	p := BuildPrompt(2, "https://example.test")
+	for _, want := range []string{"saker-report", Snapshot, Findings, IndexFile, EvidenceDir, "可写结论 2 条", "https://example.test"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt missing control-plane material %q:\n%s", want, p)
+		}
 	}
-	db.Facts[0].ObservedAt = &now
-	if got := staleness(db, DefaultStaleAfter); got != "" {
-		t.Fatalf("current observation date did not make the claim fresh: %s", got)
+	for _, moved := range []string{"fact_claim_version", "review", "已撤回", "不写等级", "不做测试"} {
+		if strings.Contains(p, moved) {
+			t.Errorf("prompt repeats the report skill's %q; the skill body is the single source:\n%s", moved, p)
+		}
+	}
+	body, err := skills.Body(skills.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"fact_claim_version", "review", "已撤回", "不写等级", "不做测试"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("report skill body lost %q", want)
+		}
 	}
 }

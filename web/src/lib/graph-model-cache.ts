@@ -7,7 +7,7 @@
 // The signature must describe every field the picture and its inspectors read,
 // not just the row identities. A correction can change the display title of a
 // fact without changing its status, and an assertion correction can bump the
-// claim version while the fact stays unverified; either one must rebuild the
+// claim version while the fact keeps only active/withdrawn; either one must rebuild the
 // model (F13, docs/35). Conversely the ledger poll returns fresh arrays every
 // 6 s, so an unchanged poll must produce the identical key or the canvas
 // re-lays out and the operator's view jumps.
@@ -102,8 +102,9 @@ function factSignature(f: Fact): string {
     claim,
     f.title,
     f.kind,
-    f.status,
-    f.confidence,
+    // The withdrawal bit is the only fact state; a flip must repaint the node.
+    f.withdrawn ?? false,
+    f.declared_confidence ?? '',
     // The grade is a display label like the title, so it is outside the claim
     // and never bumps claim_version: without it here, re-grading a fact would
     // leave the cached model (and the node panel) showing the old grade.
@@ -163,8 +164,8 @@ function intentSignature(i: Intent): string {
     i.park_reason ?? '',
     i.steer_count ?? 0,
     i.say_count ?? 0,
-    i.hold ?? false,
-    i.aborted ?? false,
+    i.stopped_by ?? '',
+    i.stopped_reason ?? '',
     i.from_fact_ids ?? [],
     i.context_fact_ids ?? [],
     i.pinned_fact_ids ?? [],
@@ -179,6 +180,7 @@ function intentSignature(i: Intent): string {
 /** The run fields buildGraph consumes (latest run, model pill, warnings badge,
  *  native-subagent helper aggregate). */
 function runSignature(r: Run): string {
+  const observation = r.live_observation ?? r.observation
   return JSON.stringify([
     r.id,
     r.intent_id,
@@ -194,6 +196,8 @@ function runSignature(r: Run): string {
     r.native_subagent_calls ?? 0,
     r.native_subagent_active ?? 0,
     r.native_subagent_duration_ms ?? 0,
+    observation?.children,
+    observation?.stopped,
   ])
 }
 
@@ -288,6 +292,7 @@ function build(
   source: GraphModelSource,
   inputs: { facts: Fact[]; intents: Intent[]; goals: Goal[] },
   links: { edges: { source: string; target: string; kind: string }[]; boundary: { id: string; state: string }[] },
+  filters: GraphFiltersState,
 ): GraphModel {
   return buildGraph(
     inputs.facts,
@@ -300,6 +305,8 @@ function build(
     links.edges,
     source.data?.details ?? [],
     source.data?.fact_meta ?? [],
+    filters.showHelpers,
+    filters.onlyIds,
   )
 }
 
@@ -351,7 +358,8 @@ export function resolveGraphModelMemo(
     onlyIds: filters.onlyIds,
     now,
   })
-  const sig = graphModelSignature(source, inputs)
+  const selectedSubagents = [...(filters.onlyIds ?? [])].filter(id => id.startsWith('subagent:')).sort()
+  const sig = `${filters.showHelpers}:${JSON.stringify(selectedSubagents)}:${graphModelSignature(source, inputs)}`
   if (prev?.sig === sig) return prev
   // Positions come from the model that was on screen last, never from the fresh
   // build: a rebuild caused by a poll must not move a single node.
@@ -359,7 +367,7 @@ export function resolveGraphModelMemo(
     sig,
     model: carryNodePositions(
       prev?.model ?? null,
-      build(source, inputs, filterGraphLinks(source.data, inputs, filters.onlyIds)),
+      build(source, inputs, filterGraphLinks(source.data, inputs, filters.onlyIds), filters),
     ),
   }
 }

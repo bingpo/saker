@@ -6,11 +6,13 @@
 // if the check had passed.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { factHref, precheckVerdict, unreportedView, withReportParam } from '../src/lib/report-trace.ts'
+import { evidenceProblems, factHref, precheckVerdict, unreportedView, withReportParam } from '../src/lib/report-trace.ts'
 import type { ReportPrecheck } from '../src/lib/types.ts'
 
 function precheck(over: Partial<ReportPrecheck> = {}): ReportPrecheck {
-  return { reportable: 3, unverified: 1, rejected: 0, running: false, ...over }
+  // A fact has no verdict state after 4.1, so the precheck answers only reportable
+  // / withdrawn / running — `unverified`/`rejected` are not part of the contract.
+  return { reportable: 3, running: false, ...over }
 }
 
 test('a fact address is one record param, and the id is escaped', () => {
@@ -88,4 +90,23 @@ test('a running report and a loaded precheck stay distinct', () => {
   const loaded = precheckVerdict(precheck(), undefined)
   assert.equal(loaded.kind, 'ok')
   assert.equal(precheckVerdict(undefined, undefined).kind, 'loading')
+})
+
+test('evidence problems are absent unless the evidence check ran, then name id, facts and kind', () => {
+  // `evidence` is only returned on the generation-time request; a precheck
+  // without it must not read as "checked and clean".
+  assert.deepEqual(evidenceProblems(precheck()), [])
+  assert.deepEqual(
+    evidenceProblems(precheck({
+      evidence: {
+        checked: true,
+        missing: [{ evidence: 'e_1', fact_ids: ['f_a'], kind: 'missing' }],
+        conflicts: [{ uri: 'artifact-2', kind: 'digest_mismatch' }],
+      },
+    })),
+    [
+      { id: 'e_1', uri: '', facts: ['f_a'], kind: 'missing', label: '原件缺失' },
+      { id: 'artifact-2', uri: 'artifact-2', facts: [], kind: 'digest_mismatch', label: '摘要不匹配（保全副本被改动）' },
+    ],
+  )
 })

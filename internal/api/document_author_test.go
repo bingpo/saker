@@ -45,16 +45,19 @@ func TestDocumentHistorySignsOperatorAndCommanderWrites(t *testing.T) {
 	// A commander round may edit the goal statement only while citing a live
 	// operator instruction, and the ledger must name that run, not the operator.
 	run, _ := s.Store.AddRun(model.Run{Purpose: "commander"})
-	source, _, _ := s.Store.AddMessage(model.Message{
-		FromParticipantID: collab.OperatorID, ToParticipantID: collab.CommanderID,
-		Text: "把终点改短", Durable: true,
-	})
+	s.NativeMessageLookup = func(id string) (NativeMessage, bool) {
+		if id != "evt-op-goal" {
+			return NativeMessage{}, false
+		}
+		return NativeMessage{IOAMessageID: "ioa-op-goal", EventID: "evt-op-goal",
+			From: collab.OperatorID, To: collab.CommanderID, Text: "把终点改短"}, true
+	}
 	g, err := p.Store.AddGoal(model.Goal{Statement: "旧终点", UpdatedBy: collab.OperatorID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(map[string]any{
-		"statement": "新终点", "operator_message_id": source.ID, "revision": s.Store.GoalRevision(g.ID),
+		"statement": "新终点", "operator_message_id": "evt-op-goal", "revision": s.Store.GoalRevision(g.ID),
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/goals/"+g.ID+"/update", bytes.NewReader(body))
 	req = req.WithContext(WithIdentity(req.Context(), collab.Identity{ParticipantID: collab.CommanderID, RunID: run.ID}))

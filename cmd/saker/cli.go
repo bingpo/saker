@@ -11,7 +11,6 @@ package main
 //	saker focus --intent in_x [--layer hot|warm|cold] [--limit N] [--cursor C]
 //	saker facts [--ids f_1,f_2] [--q 关键词] [--kind vuln] [--intent in_x] [--limit N] [--cursor C]
 //	saker changes [--since N] [--cursor C] [--limit N]
-//	saker inbox [--limit N] [--after SEQ] [--box inbox|sent|all]
 //	saker readiness --intent in_x
 //	saker reviews [--fact f_x]
 //	saker wake [--intent in_x]
@@ -83,10 +82,10 @@ var cliVerbNames = map[string]bool{
 	"focus":     true,
 	"facts":     true,
 	"changes":   true,
-	"inbox":     true,
 	"readiness": true,
 	"reviews":   true,
 	"wake":      true,
+	"declare":   true,
 }
 
 // maybeRunCLI runs a read verb when args[0] names one. It returns true after the
@@ -111,8 +110,14 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 // runCLIWithEnv injects the environment lookup so tests never touch the real
 // session variables (and can run in parallel).
 func runCLIWithEnv(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	return runCLIWithIO(args, os.Stdin, stdout, stderr, getenv)
+}
+
+// runCLIWithIO is runCLIWithEnv with caller-owned stdin. Only `declare` reads
+// stdin (the declaration body); the read verbs never do.
+func runCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	if len(args) == 0 || !cliVerbNames[args[0]] {
-		fmt.Fprintln(stderr, "error=invalid_args 未知子命令（可用：board/focus/facts/changes/inbox/readiness/reviews/wake）")
+		fmt.Fprintln(stderr, "error=invalid_args 未知子命令（可用：board/focus/facts/changes/readiness/reviews/wake/declare）")
 		return 2
 	}
 	switch args[0] {
@@ -124,14 +129,14 @@ func runCLIWithEnv(args []string, stdout, stderr io.Writer, getenv func(string) 
 		return cliFacts(args[1:], stdout, stderr, getenv)
 	case "changes":
 		return cliChanges(args[1:], stdout, stderr, getenv)
-	case "inbox":
-		return cliInbox(args[1:], stdout, stderr, getenv)
 	case "readiness":
 		return cliReadinessCmd(args[1:], stdout, stderr, getenv)
 	case "reviews":
 		return cliReviews(args[1:], stdout, stderr, getenv)
 	case "wake":
 		return cliWake(args[1:], stdout, stderr, getenv)
+	case "declare":
+		return cliDeclare(args[1:], stdin, stdout, stderr, getenv)
 	}
 	return 2
 }
@@ -218,6 +223,43 @@ func (c *cliConfig) resolve(getenv func(string) string) (cliConn, error) {
 	}
 	return cliConn{
 		base:   base,
+		token:  token,
+		client: &http.Client{Timeout: cliHTTPTimeout},
+	}, nil
+}
+
+// resolveAgent finds the participant API base and credential. A declaration is
+// a write on /agent/<project>/api, so it cannot reuse the project read base
+// (which resolve builds as /p/<project>/api).
+func (c *cliConfig) resolveAgent(getenv func(string) string) (cliConn, error) {
+	project := strings.TrimSpace(c.project)
+	if project == "" {
+		project = strings.TrimSpace(getenv("SAKER_PROJECT"))
+	}
+	base := strings.TrimSpace(c.base)
+	if base == "" {
+		base = strings.TrimSpace(getenv("SAKER_AGENT"))
+	}
+	if base == "" {
+		if api := strings.TrimSpace(getenv("SAKER_API")); api != "" {
+			if project == "" {
+				return cliConn{}, errors.New("缺少项目：设置 SAKER_PROJECT 或用 --project 指定")
+			}
+			base = strings.TrimRight(api, "/") + "/agent/" + project + "/api"
+		}
+	}
+	if base == "" {
+		return cliConn{}, errors.New("缺少参与者 API 基址：设置 SAKER_AGENT（或 SAKER_API + SAKER_PROJECT），或用 --base 指定")
+	}
+	token := cliParseToken(c.token)
+	if token == "" {
+		token = cliParseToken(getenv("SAKER_AUTH"))
+	}
+	if token == "" {
+		return cliConn{}, errors.New("缺少令牌：设置 SAKER_AUTH 或用 --token 指定")
+	}
+	return cliConn{
+		base:   strings.TrimRight(base, "/"),
 		token:  token,
 		client: &http.Client{Timeout: cliHTTPTimeout},
 	}, nil
@@ -519,21 +561,16 @@ func renderBoard(out *cliWriter, resp *cliBoardResponse) {
 	out.line(cliRecord("counts", "scope", "intents",
 		"total", cliInt(v.Intents.Total),
 		"pending", cliInt(v.Intents.Pending),
-		"held", cliInt(v.Intents.Held),
-		"claimed", cliInt(v.Intents.Claimed),
+		"stopped", cliInt(v.Intents.Stopped),
 		"running", cliInt(v.Intents.Running),
 		"waiting", cliInt(v.Intents.Waiting),
-		"reviewing", cliInt(v.Intents.Reviewing),
 		"done", cliInt(v.Intents.Done),
-		"failed", cliInt(v.Intents.Failed),
-		"review_failed", cliInt(v.Intents.ReviewFailed),
 		"parked", cliInt(v.Intents.Parked)))
 	out.line(cliRecord("counts", "scope", "facts",
 		"total", cliInt(v.Facts.Total),
-		"verified", cliInt(v.Facts.Verified),
-		"unverified", cliInt(v.Facts.Unverified),
-		"rejected", cliInt(v.Facts.Rejected),
-		"with_evidence", cliInt(v.Facts.WithEvidence)))
+		"withdrawn", cliInt(v.Facts.Withdrawn),
+		"with_evidence", cliInt(v.Facts.WithEvidence),
+		"notes", cliInt(v.Facts.Notes)))
 	out.line(cliRecord("counts", "scope", "runs",
 		"total", cliInt(v.Runs.Total),
 		"running", cliInt(v.Runs.Running),
@@ -577,34 +614,22 @@ func renderBoard(out *cliWriter, resp *cliBoardResponse) {
 			"title", it.Title,
 			"attempts", cliInt(it.Attempts)))
 	}
-	for _, it := range v.Held {
-		out.line(cliRecord("intent", "status", "held",
+	for _, it := range v.Stopped {
+		out.line(cliRecord("intent", "status", "stopped",
 			"id", it.ID,
 			"title", it.Title,
 			"attempts", cliInt(it.Attempts)))
 	}
-	// Waiting/reviewing/review_failed are direction lifecycle states, not
-	// "nothing to do": a cold-loaded commander that only sees their counts would
-	// dispatch around a blocked child or an interrupted review.
-	for _, group := range []struct {
-		status string
-		items  []board.Item
-	}{
-		{"waiting", v.Waiting},
-		{"reviewing", v.Reviewing},
-		{"review_failed", v.ReviewFailed},
-	} {
-		for _, it := range group.items {
-			out.line(cliRecord("intent", "status", group.status,
-				"id", it.ID,
-				"title", it.Title,
-				"attempts", cliInt(it.Attempts),
-				"profile", it.Profile,
-				"tier", it.Tier))
-		}
+	for _, it := range v.Waiting {
+		out.line(cliRecord("intent", "status", "waiting",
+			"id", it.ID,
+			"title", it.Title,
+			"attempts", cliInt(it.Attempts),
+			"profile", it.Profile,
+			"tier", it.Tier))
 	}
 	// The frontier is the dispatch view: an open direction whose premise was
-	// rejected is dead work, not pending work.
+	// withdrawn is dead work, not pending work.
 	for _, f := range v.Frontier {
 		out.line(cliRecord("frontier",
 			"id", f.ID,
@@ -634,14 +659,14 @@ func renderBoard(out *cliWriter, resp *cliBoardResponse) {
 				"tool_failures", cliInt(it.Pulse.ToolFailures),
 				"last_kind", it.Pulse.LastKind,
 				"last_tool", it.Pulse.LastTool,
-				"last_text", it.Pulse.LastText))
+				"last_text", it.Pulse.LastText,
+				"open_tools", cliInt(it.Pulse.OpenTools)))
 		}
 	}
 	for _, it := range v.RecentFacts {
 		out.line(cliRecord("fact",
 			"id", it.ID,
 			"kind", it.Kind,
-			"status", it.Status,
 			"origin", it.Origin,
 			"evidence", cliInt(it.Evidence),
 			"intent", it.IntentID,
@@ -711,7 +736,8 @@ func renderFocus(out *cliWriter, page *retrieval.FocusPage) {
 			"scope", "focus",
 			"id", f.ID,
 			"kind", f.Kind,
-			"status", f.Status,
+			"withdrawn", cliBool(f.Withdrawn),
+			"missing", cliBool(f.Missing),
 			"temperature", f.Temperature,
 			"reasons", strings.Join(f.Reasons, ","),
 			"claim_version", cliUint(f.ClaimVersion),
@@ -802,10 +828,10 @@ func renderFacts(out *cliWriter, facts []model.Fact) {
 		out.line(cliRecord("fact",
 			"id", f.ID,
 			"kind", f.Kind,
-			"status", f.Status,
+			"withdrawn", cliBool(f.Withdrawn()),
 			"intent", f.IntentID,
 			"origin", f.Origin,
-			"confidence", f.Confidence,
+			"declared_confidence", f.DeclaredConfidence,
 			"evidence", cliInt(len(f.EvidenceIDs)),
 			"title", f.Title,
 			"summary", f.Summary))
@@ -820,10 +846,10 @@ func renderFactDetails(out *cliWriter, facts []model.Fact) {
 		out.line(cliRecord("fact",
 			"id", f.ID,
 			"kind", f.Kind,
-			"status", f.Status,
+			"withdrawn", cliBool(f.Withdrawn()),
 			"intent", f.IntentID,
 			"origin", f.Origin,
-			"confidence", f.Confidence,
+			"declared_confidence", f.DeclaredConfidence,
 			"evidence", cliInt(len(f.EvidenceIDs)),
 			"claim_version", cliUint(f.ClaimVersion),
 			"title", f.Title))
@@ -893,113 +919,19 @@ func cliChanges(args []string, stdout, stderr io.Writer, getenv func(string) str
 	return 0
 }
 
-// ---- inbox ----
-
-func cliInbox(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
-	fs, cfg := newCLIFlags("inbox")
-	limit := fs.Int("limit", cliDefaultRows, "最多读取的消息条数")
-	after := fs.Uint64("after", 0, "只读取该 seq 之后的消息（agent 邮箱游标）")
-	box := fs.String("box", "", "agent 邮箱：inbox|sent|all（缺省服务端语义）")
-	if ok, code := cliParse(fs, args, stdout, stderr); !ok {
-		return code
-	}
-	if *limit <= 0 {
-		return cliInvalid(stderr, "--limit 必须是正整数")
-	}
-	conn, agent, err := cfg.resolveMailbox(getenv)
-	if err != nil {
-		return cliConfigFail(stderr, err)
-	}
-	q := url.Values{}
-	q.Set("limit", cliInt(*limit))
-	if *after > 0 {
-		q.Set("after", cliUint(*after))
-	}
-	if b := strings.TrimSpace(*box); b != "" {
-		q.Set("box", b)
-	}
-	body, err := conn.get("/messages", q)
-	if err != nil {
-		return cliFail(stderr, err)
-	}
-	var resp struct {
-		Messages []model.Message `json:"messages"`
-		Next     uint64          `json:"next"`
-	}
-	if err := cliDecode(body, &resp); err != nil {
-		return cliFail(stderr, err)
-	}
-	out := newCLIWriter(stdout, cliMaxBytes)
-	nextCursor := ""
-	if agent && resp.Next > 0 {
-		nextCursor = cliUint(resp.Next)
-	}
-	scope := "project"
-	if agent {
-		scope = "agent"
-	}
-	renderInbox(out, resp.Messages)
-	// The next sequence is printed after the rows for the same reason as the
-	// focus cursor: a clipped body must not print a cursor that skips its tail.
-	out.line(cliRecord("inbox_page",
-		"scope", scope,
-		"count", cliInt(len(resp.Messages)),
-		"next", nextCursor))
-	out.finish(false, nextCursor)
-	return 0
-}
-
-// resolveMailbox chooses the participant mailbox when the shell exported one
-// (SAKER_AGENT). Every session, including the commander, has its own unread queue;
-// the project's /p/messages endpoint is the operator's whole-project view and
-// would neither show what is unread nor advance the after/box cursor. A shell
-// without SAKER_AGENT (old host, tests) falls back to the project view.
-func (c *cliConfig) resolveMailbox(getenv func(string) string) (cliConn, bool, error) {
-	conn, err := c.resolve(getenv)
-	if err != nil {
-		return cliConn{}, false, err
-	}
-	agent := strings.TrimRight(strings.TrimSpace(getenv("SAKER_AGENT")), "/")
-	if agent == "" {
-		return conn, false, nil
-	}
-	return cliConn{base: agent, token: conn.token, client: conn.client}, true, nil
-}
-
-func renderInbox(out *cliWriter, msgs []model.Message) {
-	for _, m := range msgs {
-		out.line(cliRecordText("message", "text", m.Text,
-			"id", m.ID,
-			"seq", cliUint(m.Seq),
-			"from", m.FromParticipantID,
-			"to", m.ToParticipantID,
-			"kind", m.Kind,
-			"status", m.Status,
-			"in_reply_to", m.InReplyTo,
-			"at", cliTime(m.CreatedAt)))
-	}
-}
-
 // ---- readiness ----
 
 type cliReadiness struct {
-	IntegrityChecked  bool   `json:"integrity_checked"`
-	IntentID          string `json:"intent_id"`
-	Policy            string `json:"policy"`
-	Ready             bool   `json:"ready"`
-	ReviewHint        string `json:"review_hint,omitempty"`
-	SelfReferenceHint string `json:"self_reference_hint,omitempty"`
-	Premises          []struct {
+	IntentID string `json:"intent_id"`
+	Premises []struct {
 		ID           string `json:"id"`
 		Title        string `json:"title,omitempty"`
 		ClaimVersion uint64 `json:"claim_version,omitempty"`
 		Status       string `json:"status"`
-		Usable       bool   `json:"usable"`
+		ObservedAt   string `json:"observed_at,omitempty"`
 		Reason       string `json:"reason,omitempty"`
+		Notice       string `json:"notice,omitempty"`
 		Integrity    string `json:"integrity"`
-		Review       *struct {
-			State string `json:"state"`
-		} `json:"review,omitempty"`
 	} `json:"premises"`
 }
 
@@ -1036,29 +968,16 @@ func cliReadinessCmd(args []string, stdout, stderr io.Writer, getenv func(string
 
 func renderReadiness(out *cliWriter, r *cliReadiness) {
 	out.line(cliRecord("readiness",
-		"intent", r.IntentID,
-		"policy", r.Policy,
-		"ready", cliBool(r.Ready),
-		"integrity_checked", cliBool(r.IntegrityChecked)))
+		"intent", r.IntentID))
 	for _, p := range r.Premises {
-		reviewState := ""
-		if p.Review != nil {
-			reviewState = p.Review.State
-		}
 		out.line(cliRecordText("premise", "reason", p.Reason,
 			"id", p.ID,
 			"status", p.Status,
-			"usable", cliBool(p.Usable),
 			"integrity", p.Integrity,
 			"claim_version", cliUint(p.ClaimVersion),
-			"review", reviewState,
+			"observed_at", p.ObservedAt,
+			"notice", p.Notice,
 			"title", p.Title))
-	}
-	if r.ReviewHint != "" {
-		out.line(cliRecordText("hint", "text", r.ReviewHint))
-	}
-	if r.SelfReferenceHint != "" {
-		out.line(cliRecordText("hint", "text", r.SelfReferenceHint, "kind", "self_reference"))
 	}
 }
 
@@ -1117,12 +1036,13 @@ func renderReviews(out *cliWriter, reviews []model.Review) {
 
 // ---- wake ----
 
-// cliWake is the one merged digest: it reads board + inbox and, when the
-// caller's own direction is known, focus + readiness in a single invocation —
-// one network round of reads, not four process calls. The sections are
-// delimited with `## name`; each has its own budget inside cliWakeMaxBytes.
-// A truncated section still prints its page cursor (focus/inbox) before the
-// rows, so "the digest was clipped" never becomes "there is no more".
+// cliWake is the one merged digest: it reads board and, when the caller's own
+// direction is known, focus + readiness in a single invocation — one network
+// round of reads, not four process calls. The sections are delimited with
+// `## name`; each has its own budget inside cliWakeMaxBytes. A truncated focus
+// section still prints its page cursor before the rows, so "the digest was
+// clipped" never becomes "there is no more". Messages are IOA-native now and are
+// read with the `ioa` tool, not through this digest.
 func cliWake(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs, cfg := newCLIFlags("wake")
 	intent := fs.String("intent", "", "意图 id（缺省取 $SAKER_SELF）")
@@ -1141,16 +1061,6 @@ func cliWake(args []string, stdout, stderr io.Writer, getenv func(string) string
 	// Read everything first: a failed read must print one error and no partial
 	// digest, so the model never mistakes a truncated round for a whole board.
 	boardBody, err := conn.get("/board", nil)
-	if err != nil {
-		return cliFail(stderr, err)
-	}
-	inboxConn, agentInbox, err := cfg.resolveMailbox(getenv)
-	if err != nil {
-		return cliConfigFail(stderr, err)
-	}
-	inboxQ := url.Values{}
-	inboxQ.Set("limit", cliInt(cliDefaultRows))
-	inboxBody, err := inboxConn.get("/messages", inboxQ)
 	if err != nil {
 		return cliFail(stderr, err)
 	}
@@ -1179,13 +1089,6 @@ func cliWake(args []string, stdout, stderr io.Writer, getenv func(string) string
 	if err := cliDecode(boardBody, &boardResp); err != nil {
 		return cliFail(stderr, err)
 	}
-	var inbox struct {
-		Messages []model.Message `json:"messages"`
-		Next     uint64          `json:"next"`
-	}
-	if err := cliDecode(inboxBody, &inbox); err != nil {
-		return cliFail(stderr, err)
-	}
 
 	out := newCLIWriter(stdout, cliWakeMaxBytes)
 	writeSection := func(title string, budget int, render func()) {
@@ -1203,27 +1106,12 @@ func cliWake(args []string, stdout, stderr io.Writer, getenv func(string) string
 			out.line(cliRecord("notice", "text", "未提供 --intent 或 SAKER_SELF：跳过焦点"))
 		})
 	}
-	writeSection("inbox", 6<<10, func() {
-		next := ""
-		if agentInbox && inbox.Next > 0 {
-			next = cliUint(inbox.Next)
-		}
-		scope := "project"
-		if agentInbox {
-			scope = "agent"
-		}
-		renderInbox(out, inbox.Messages)
-		out.line(cliRecord("inbox_page",
-			"scope", scope,
-			"count", cliInt(len(inbox.Messages)),
-			"next", next))
-	})
 	switch {
 	case readiness != nil:
 		writeSection("readiness", 6<<10, func() { renderReadiness(out, readiness) })
 	default:
 		writeSection("readiness", 1<<10, func() {
-			out.line(cliRecord("notice", "text", "未提供 --intent 或 SAKER_SELF：跳过准入"))
+			out.line(cliRecord("notice", "text", "未提供 --intent 或 SAKER_SELF：跳过 readiness"))
 		})
 	}
 	hasMore, cursor := false, ""

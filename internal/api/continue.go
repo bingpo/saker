@@ -55,8 +55,8 @@ func (s *Server) continueIntent(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if msg, blocked := s.operatorHoldRefusal(r, id); blocked {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "held_by_operator"})
+	if msg, blocked := s.operatorStopRefusal(r, id); blocked {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "stopped_by_operator"})
 		return
 	}
 	runID, continuedFrom, err := s.continueIntentRun(id, req.Note)
@@ -84,9 +84,11 @@ func (s *Server) continueIntent(w http.ResponseWriter, r *http.Request) {
 // back to a fresh session: a silent fresh dispatch would drop exactly the
 // trajectory the caller asked to keep.
 //
-// The direction's own lifecycle is the gate, not the caller: done, failed and
-// parked directions are finished turns; running/claimed/waiting/pending are
-// live or queued work that must not be given a second concurrent run.
+// The direction's own lifecycle is the gate, not the caller: done and parked
+// directions are finished turns; a pending direction counts as finished only
+// when it carries stop fields whose actor is not the operator (the last run
+// failed, or a watchdog/commander stop) — plain queued work and an operator
+// stop must not be given a second concurrent run here.
 func (s *Server) continueIntentRun(id, note string) (string, string, error) {
 	note = strings.TrimSpace(note)
 	if len([]rune(note)) > continueNoteRunes {
@@ -96,11 +98,17 @@ func (s *Server) continueIntentRun(id, note string) (string, string, error) {
 	if !ok {
 		return "", "", &continueError{"continue_conflict", fmt.Sprintf("意图 %s 不存在", id)}
 	}
-	switch in.Status {
-	case model.StatusDone, model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+	stoppedPending := in.Status == model.StatusPending &&
+		(in.StoppedBy != "" || in.StoppedReason != "")
+	switch {
+	case in.Status == model.StatusDone || in.Status == model.StatusParked || stoppedPending:
+		if in.StoppedBy == model.StopActorOperator {
+			return "", "", &continueError{"stopped_by_operator",
+				"意图由操作员停止：continue 请让操作员处理"}
+		}
 	default:
 		return "", "", &continueError{"continue_conflict",
-			fmt.Sprintf("意图 %s 是 %s，只有 done / failed / review_failed / parked 的意图可以 continue", id, in.Status)}
+			fmt.Sprintf("意图 %s 是 %s，只有 done / parked，或带停止字段的 pending 可以 continue", id, in.Status)}
 	}
 	var prev model.Run
 	if in.RunID != "" {
@@ -117,44 +125,42 @@ func (s *Server) continueIntentRun(id, note string) (string, string, error) {
 		return "", "", &continueError{"continue_unavailable",
 			"原 harness 会话已不存在（宿主重启或会话被清理）：用 retry 重派新会话"}
 	}
-	// ClaimIntent accepts pending/failed only: the explicit "this direction may
-	// run again" transition keeps the direction held until the explicit claim.
-	// The child pump must not steal this preparation as a fresh dispatch.
-	_, prepared, err := s.Store.UpdateIntentIfCurrent(id, in.Status, in.RunID, func(i *model.Intent) {
-		i.Status = model.StatusPending
-		i.Hold = true
-		i.ParkReason = ""
-		i.ClaimedBy = ""
-		// Continuing reopens a finished turn: the previous completion (declared
-		// or produced) is history, not the current state of the row.
-		i.ClearDoneDeclared()
-	})
-	if err != nil {
-		return "", "", err
-	}
-	if !prepared {
-		return "", "", &continueError{"continue_conflict", "意图已由其他请求接管，请刷新后查看当前运行"}
+	// Reserve the direction in memory while the prompt is built and the run
+	// started: the scheduler must not steal this preparation as a fresh
+	// dispatch. From parked or a failed pending the row is not pre-written —
+	// the claim accepts those states and clears the park and stop fields, so a
+	// rolled-back start leaves the direction exactly where it was. Done is the
+	// one state the claim refuses, so continue moves it to pending itself: that
+	// transition is the explicit un-done.
+	release := s.reserveIntent(id)
+	defer release()
+	if in.Status == model.StatusDone {
+		prepared, applied, err := s.Store.UpdateIntentIfCurrent(id, in.Status, in.RunID, func(i *model.Intent) {
+			i.Status = model.StatusPending
+			i.ClaimedBy = ""
+			// Continuing reopens a finished turn: the previous completion
+			// (declared or produced) is history, not the current state.
+			i.ClearDoneDeclared()
+		})
+		if err != nil {
+			return "", "", err
+		}
+		if !applied {
+			return "", "", &continueError{"continue_conflict", "意图已由其他请求接管，请刷新后查看当前运行"}
+		}
+		in = prepared
 	}
 	prompt := s.continuePrompt(in, prev, note, s.readWorkerNote(filepath.Join(s.CaseRoot, id)))
 	runID, startErr := s.startRunWith(id, prompt, prev.ID, true, true)
 	if startErr != nil {
-		// Do not leave a pending direction behind: the pump would turn an
-		// explicit continue into a silent fresh dispatch (same rule as retry).
-		// Only undo the transition this call made, and only if no concurrent
-		// stop changed the hold under us: that newer decision stays.
-		_, _ = s.Store.UpdateIntent(id, func(i *model.Intent) {
-			if i.RunID != prev.ID || i.Status != model.StatusPending {
-				return
-			}
-			if i.HeldBy != in.HeldBy || i.HoldReason != in.HoldReason {
-				return
-			}
-			i.Status = in.Status
-			i.Hold = in.Hold
-			i.HeldBy, i.HoldReason = in.HeldBy, in.HoldReason
-			i.ParkReason, i.ParkedPremiseFactIDs = in.ParkReason, in.ParkedPremiseFactIDs
-			i.ParkedPremiseClaims, i.ParkedAt = in.ParkedPremiseClaims, in.ParkedAt
-		})
+		if in.Status == model.StatusDone {
+			// Nothing started: put the done status back so the direction does
+			// not sit as bare pending work the scheduler would dispatch fresh.
+			// The declared completion stays cleared, as history does.
+			_, _, _ = s.Store.UpdateIntentIfCurrent(id, model.StatusPending, prev.ID, func(i *model.Intent) {
+				i.Status = model.StatusDone
+			})
+		}
 		return "", "", &continueError{"continue_conflict", "续跑未能启动：" + startErr.Error()}
 	}
 	return runID, prev.ID, nil
@@ -217,7 +223,7 @@ func (s *Server) continuePrompt(in model.Intent, prev model.Run, note, workerNot
 	b.WriteString("\n## 继续的方式\n")
 	// The dispatcher adds the snapshot pointer once this run's inputs are ready.
 	b.WriteString("- 按本轮输入清单与账本核对已完成项。\n")
-	b.WriteString("- 按交接契约把新结论登记成事实/证据；上一轮的结束原因只是历史，换不换路自己判断。\n")
+	b.WriteString("- 新结论写成事实/证据时按任务书「事实写入」节的写法；上一轮的结束原因只是历史，换不换路自己判断。\n")
 	b.WriteString("- 历史笔记供操作员查看，事实和证据按账本 ID 引用。\n")
 	if scope := s.scopeText(); scope != "" {
 		fmt.Fprintf(&b, "- 当前有效指令与账本版本（以操作员最新一条消息/下发为准）：%s\n", scope)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,32 +19,41 @@ func open(t *testing.T) *Store {
 	return s
 }
 
-func TestClaimOnlyFromPendingOrFailed(t *testing.T) {
+func TestClaimOnlyFromPendingOrParked(t *testing.T) {
 	s := open(t)
 	in, err := s.CreateIntent(model.Intent{Title: "内存马"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, ok, err := s.ClaimIntent(in.ID, "local")
-	if err != nil || !ok {
-		t.Fatalf("pending must be claimable: ok=%v err=%v", ok, err)
+	got, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{})
+	if err != nil {
+		t.Fatalf("pending must be claimable: %v", err)
 	}
-	if got.Attempts != 1 || got.Status != model.StatusClaimed {
+	if got.Attempts != 1 || got.Status != model.StatusRunning {
 		t.Fatalf("claim: attempts=%d status=%s", got.Attempts, got.Status)
 	}
 
-	if _, ok, _ := s.ClaimIntent(in.ID, "local"); ok {
-		t.Fatal("claimed intent must not be claimable twice")
+	if _, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{}); err == nil {
+		t.Fatal("running intent must not be claimable twice")
 	}
 
 	if _, err := s.UpdateIntent(in.ID, func(i *model.Intent) { i.Status = model.StatusParked }); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := s.ClaimIntent(in.ID, "local"); ok {
-		t.Fatal("parked intent must not be claimable without reopen")
+	// Parked claims directly: running it again is the explicit decision, and
+	// the claim clears the park snapshot.
+	got2, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{})
+	if err != nil {
+		t.Fatalf("parked must be claimable: %v", err)
+	}
+	if got2.ParkReason != "" {
+		t.Fatalf("claim kept the park snapshot: %+v", got2)
 	}
 
+	if _, err := s.UpdateIntent(in.ID, func(i *model.Intent) { i.Status = model.StatusParked }); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := s.ReopenIntent(in.ID)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
@@ -51,8 +61,8 @@ func TestClaimOnlyFromPendingOrFailed(t *testing.T) {
 	if reopened.Status != model.StatusPending || reopened.ParkReason != "" {
 		t.Fatalf("reopen result: %+v", reopened)
 	}
-	if _, ok, _ := s.ClaimIntent(in.ID, "local"); !ok {
-		t.Fatal("reopened intent must be claimable")
+	if _, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{}); err != nil {
+		t.Fatalf("reopened intent must be claimable: %v", err)
 	}
 }
 
@@ -88,8 +98,8 @@ func TestUpdateFactKeepsIdentityAndVersionsTheClaim(t *testing.T) {
 	if updated.ID != f.ID || !updated.CreatedAt.Equal(f.CreatedAt) || updated.Summary != "补了证据" {
 		t.Fatalf("update = %+v (original %+v)", updated, f)
 	}
-	if updated.ClaimVersion != 2 || updated.Status != "unverified" {
-		t.Fatalf("changed claim = v%d status=%q, want v2 unverified", updated.ClaimVersion, updated.Status)
+	if updated.ClaimVersion != 2 || updated.Withdrawn() {
+		t.Fatalf("changed claim = v%d withdrawn=%v, want v2 active", updated.ClaimVersion, updated.Withdrawn())
 	}
 }
 
@@ -153,24 +163,37 @@ func TestAddFactDefaultsToLeastTrustedOrigin(t *testing.T) {
 	if f.Origin != model.OriginHeuristic {
 		t.Fatalf("default origin = %q, want %q", f.Origin, model.OriginHeuristic)
 	}
-	if f.Status != "unverified" || f.Confidence != "observed" {
-		t.Fatalf("defaults: status=%s confidence=%s", f.Status, f.Confidence)
+	if f.DeclaredConfidence != "observed" || f.Withdrawn() {
+		t.Fatalf("defaults: base=%q withdrawn=%v", f.DeclaredConfidence, f.Withdrawn())
 	}
 }
 
-// verifiedSupport creates a reviewable fact with a pass receipt. The only
-// premise mode requires both, so goal/input fixtures use this instead of a bare
-// observation.
+// verifiedSupport creates a reviewable fact carrying original evidence. Goal and
+// input fixtures use this: the only rules they need are "exists, not withdrawn,
+// has evidence", so no review record is required to build one.
 func verifiedSupport(t *testing.T, s *Store, evidenceID, title string) model.Fact {
 	t.Helper()
 	f, err := s.AddFact(model.Fact{Kind: "vuln", Title: title, EvidenceIDs: []string{evidenceID}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReviewFact(model.Review{FactID: f.ID, Verdict: "pass", VerifierRun: "run-test"}); err != nil {
+	return f
+}
+
+// proof admits one preserved evidence row for a fixture finding. A vuln/cred
+// fact that a test reviews must cite material a reviewer can replay; the store
+// records the pass either way, so the fixture makes the review meaningful.
+func proof(t *testing.T, s *Store, intentID string) string {
+	t.Helper()
+	ev, err := s.AddEvidence(model.Evidence{
+		IntentID: intentID,
+		URI:      fmt.Sprintf("%s/proof-%d.txt", intentID, len(s.Evidence())+1),
+		Name:     "proof.txt",
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	return f
+	return ev.ID
 }
 
 func TestPinGoalRequiresRealEvidenceAndReason(t *testing.T) {

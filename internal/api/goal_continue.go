@@ -206,15 +206,18 @@ func (s *Server) goalsClosed() bool {
 	return active > 0
 }
 
-// hasOperatorInput reports whether the commander's queue holds a message that
-// asks it to do something (operator or task speech). Mechanical fact notices are
-// bookkeeping, not a new direction.
+// hasOperatorInput reports whether the commander has IOA mail it has not read
+// yet. Mechanical fact notices are bookkeeping, not a new direction.
 func (s *Server) hasOperatorInput() bool {
-	if s == nil || s.Store == nil {
+	if s == nil || s.Store == nil || s.NativeInbox == nil {
 		return false
 	}
-	for _, m := range s.Store.PendingFor(collab.CommanderID) {
-		if m.NoticeFactID == "" && m.Kind != model.NoticeKindFact {
+	msgs, err := s.NativeInbox(collab.CommanderID, s.Store.NativeInboxCursor(collab.CommanderID))
+	if err != nil {
+		return false
+	}
+	for _, m := range msgs {
+		if !nativeMessageIsNotice(m) {
 			return true
 		}
 	}

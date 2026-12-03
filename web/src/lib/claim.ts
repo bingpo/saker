@@ -4,15 +4,14 @@
 // (title/doc/evidence/…) and starts a new claim_version whenever it changes;
 // store.ReviewFact binds a verdict to the version the verifier actually proved.
 // The console therefore has to answer three different questions, and never blur
-// them into one "verified" badge:
-//   - what is the current assertion version (claim_version)?
+// them into one "verified" badge://   - what is the current assertion version (claim_version)?
 //   - which version did each review prove (review.claim_version)?
 //   - did the assertion change after the proof (a pass for vN while current is vM)?
 //
 // Everything here is a pure function over the rows the API already returns: we
 // derive the "old proof no longer covers the current assertion" state from
 // reviews[] + fact.claim_version rather than inventing a backend flag.
-import type { Fact, Review } from './types.ts'
+import type { Fact, FactReview } from './types.ts'
 
 /** 0 means "the server did not record a version" (displayed honestly, not as v1). */
 export function claimVersionOf(fact: Pick<Fact, 'claim_version'>): number {
@@ -26,20 +25,20 @@ export function claimVersionLabel(version?: number): string {
 }
 
 /** 0 means a review row predates claim-bound verifications (legacy row). */
-export function reviewVersionOf(review: Pick<Review, 'claim_version'>): number {
+export function reviewVersionOf(review: Pick<FactReview, 'claim_version'>): number {
   const version = review.claim_version ?? 0
   return Number.isFinite(version) && version > 0 ? version : 0
 }
 
 /** Version label for one review's binding. */
-export function reviewVersionLabel(review: Pick<Review, 'claim_version'>): string {
+export function reviewVersionLabel(review: Pick<FactReview, 'claim_version'>): string {
   const version = reviewVersionOf(review)
   return version > 0 ? `v${version}` : '版本未记录'
 }
 
 /** Does this review prove the assertion version the fact currently has? */
 export function reviewCoversCurrentClaim(
-  review: Pick<Review, 'claim_version'>,
+  review: Pick<FactReview, 'claim_version'>,
   fact: Pick<Fact, 'claim_version'>,
 ): boolean {
   const current = claimVersionOf(fact)
@@ -47,18 +46,18 @@ export function reviewCoversCurrentClaim(
 }
 
 /**
- * The state a reader should take away from fact + its review list.
+ * The state a reader should take away from the review records alone.
  *
- * `stale` is the important one: at least one review proved an *older* assertion
- * and the current assertion has no verdict, so the old proof must not read as
- * "this finding is verified".
+ * Reviews are append-only records: they never change the fact row. `stale` is
+ * the important one: at least one record proved an *older* assertion and the
+ * current assertion has no verdict, so the old record must not read as proof of
+ * the current claim.
  */
 export type ClaimState =
   | 'unreviewed'
-  | 'verified'
-  | 'rejected'
-  | 'withdrawn'
+  | 'pass'
   | 'needs_evidence'
+  | 'reject'
   | 'stale'
   | 'changed'
   | 'unbound'
@@ -67,21 +66,21 @@ export interface ClaimReviewSummary {
   /** Current assertion version (0 = not recorded). */
   version: number
   /** Reviews bound to the current version, newest first. */
-  currentReviews: Review[]
+  currentReviews: FactReview[]
   /** Newest review overall, which may belong to an older assertion. */
-  latestReview?: Review
+  latestReview?: FactReview
   /** Newest "pass" review: the version that was actually proven, when any. */
-  proved?: { version: number; review: Review }
+  proved?: { version: number; review: FactReview }
   /** A proof exists, but only for an older assertion version. */
   assertionChangedAfterReview: boolean
   state: ClaimState
-  /** Short badge-sized status text. */
+  /** Short badge-sized summary of the review records. */
   label: string
-  /** One sentence explaining the situation; '' when there is nothing to explain. */
+  /** One sentence explaining the records; '' when there is nothing to explain. */
   detail: string
 }
 
-function createdAt(review: Review): string {
+function createdAt(review: FactReview): string {
   return review.created_at ?? ''
 }
 
@@ -89,13 +88,13 @@ function createdAt(review: Review): string {
  *  `toSorted()` is the non-mutating sort: the caller's review array must not be
  *  reordered, and it still returns a fresh array (ES2023; web/tsconfig lib is
  *  ES2023 as well). */
-export function sortReviewsNewestFirst(reviews: Review[]): Review[] {
+export function sortReviewsNewestFirst(reviews: FactReview[]): FactReview[] {
   return reviews.toSorted((a, b) => createdAt(b).localeCompare(createdAt(a)))
 }
 
 export function claimReviewSummary(
-  fact: Pick<Fact, 'claim_version' | 'status'>,
-  reviews: Review[] = [],
+  fact: Pick<Fact, 'claim_version'>,
+  reviews: FactReview[] = [],
 ): ClaimReviewSummary {
   const version = claimVersionOf(fact)
   const sorted = sortReviewsNewestFirst(reviews)
@@ -118,22 +117,14 @@ export function claimReviewSummary(
   const current = currentReviews[0]
 
   let state: ClaimState
-  if (fact.status === 'withdrawn') {
-    // Withdrawal is not a review outcome: the row stays in the ledger, but the
-    // current assertion is out of use regardless of what any review says.
-    state = 'withdrawn'
-  } else if (fact.status === 'verified' && currentReviews.some((r) => r.verdict === 'pass')) {
-    state = 'verified'
-  } else if (fact.status === 'rejected' && current?.verdict === 'reject') {
-    state = 'rejected'
-  } else if (assertionChangedAfterReview) {
+  if (assertionChangedAfterReview) {
     state = 'stale'
   } else if (current?.verdict === 'reject') {
-    state = 'rejected'
+    state = 'reject'
   } else if (current?.verdict === 'needs_evidence') {
     state = 'needs_evidence'
   } else if (current?.verdict === 'pass') {
-    state = 'verified'
+    state = 'pass'
   } else if (reviews.length === 0) {
     state = 'unreviewed'
   } else if (sorted.every((r) => reviewVersionOf(r) === 0)) {
@@ -145,36 +136,30 @@ export function claimReviewSummary(
   }
 
   const label: Record<ClaimState, string> = {
-    unreviewed: '未复核',
-    verified: '当前断言已复核通过',
-    rejected: '当前断言已否决',
-    withdrawn: '当前断言已撤回',
-    needs_evidence: '当前断言缺证据',
-    stale: '复核的是旧断言',
-    changed: '断言已变更，待复核',
-    unbound: '旧复核未绑定断言版本',
+    unreviewed: '无核验记录',
+    pass: `核验记录：通过 ${claimVersionLabel(version)}`,
+    needs_evidence: `核验记录：缺证据 ${claimVersionLabel(version)}`,
+    reject: `核验记录：否决 ${claimVersionLabel(version)}`,
+    stale: '核验的是旧断言',
+    changed: '断言已变更，旧核验不适用',
+    unbound: '旧核验未绑定断言版本',
   }
 
   let detail = ''
   if (state === 'stale' && proved) {
-    detail = `复核通过的是 ${claimVersionLabel(proved.version)} 的断言；当前断言已是 ${claimVersionLabel(version)} 且未复核，旧结论不能证明新内容。`
+    detail = `通过记录针对的是 ${claimVersionLabel(proved.version)} 的断言；当前断言已是 ${claimVersionLabel(version)} 且没有对应记录，旧记录不能证明新内容。`
   } else if (state === 'changed') {
-    detail = `有 ${sorted.length} 条复核记录，但没有针对当前 ${claimVersionLabel(version)} 的结论。`
+    detail = `有 ${sorted.length} 条核验记录，但没有针对当前 ${claimVersionLabel(version)} 的结论。`
   } else if (state === 'unbound') {
-    detail = '这些复核记录没有记录所证明的断言版本，无法确认它们是否覆盖当前断言。'
+    detail = '这些核验记录没有记录所证明的断言版本，无法确认它们是否覆盖当前断言。'
   } else if (state === 'unreviewed') {
-    detail = '还没有复核记录：这条事实只是入账观察，不是已验证结论。'
-  } else if (state === 'verified') {
-    detail =
-      fact.status === 'verified'
-        ? `${claimVersionLabel(version)} 由复核记录证明；断言内容再变会回到未复核。`
-        : `当前 ${claimVersionLabel(version)} 有通过记录，但事实状态仍未复核（以账本状态为准）。`
-  } else if (state === 'rejected') {
-    detail = `否决记录针对当前 ${claimVersionLabel(version)}；重新打开需要新的断言版本或人工撤销。`
-  } else if (state === 'withdrawn') {
-    detail = `作者或操作员撤回了当前 ${claimVersionLabel(version)} 的记录：它不构成结论、不得作为前提，历史与证据仍可按 id 查阅。`
+    detail = '还没有核验记录：这条事实是入账观察，没有独立核验记录。'
+  } else if (state === 'pass') {
+    detail = `有 ${claimVersionLabel(version)} 的通过记录；核验记录只追加，事实行本身不因此改变。`
+  } else if (state === 'reject') {
+    detail = `有 ${claimVersionLabel(version)} 的否决记录；记录只追加，事实行本身不因此改变。`
   } else if (state === 'needs_evidence') {
-    detail = `复核判定当前 ${claimVersionLabel(version)} 缺证据，事实保持未复核。`
+    detail = `有 ${claimVersionLabel(version)} 的缺证据记录；记录只追加，事实行本身不因此改变。`
   }
 
   return {

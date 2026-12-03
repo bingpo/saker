@@ -44,12 +44,12 @@ const (
 
 // Capability-use metric orders. Orders 1-7 are the P0-5 vertical metrics.
 const (
-	orderEvalPassRate        = 8
-	orderEvalRoundsMax       = 9
-	orderEvalRoundsAvg       = 10
-	orderGuardrailActions    = 11
-	orderTrafficBodyCoverage = 12
-	orderMediaPreserved      = 13
+	orderEvalPassRate        = 7
+	orderEvalRoundsMax       = 8
+	orderEvalRoundsAvg       = 9
+	orderGuardrailActions    = 10
+	orderTrafficBodyCoverage = 11
+	orderMediaPreserved      = 12
 )
 
 // Journal event kinds owned by other packages (no import: internal/api and

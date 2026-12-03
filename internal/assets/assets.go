@@ -213,7 +213,7 @@ func (im *Importer) Import(path string) (Result, error) {
 				Title:       key,
 				Summary:     summarise(r),
 				Doc:         docFor(r),
-				Confidence:  "observed",
+				DeclaredConfidence: "observed",
 				Origin:      model.OriginDerived,
 				EvidenceIDs: []string{att.EvidenceID},
 			}); err != nil {
@@ -232,7 +232,7 @@ func (im *Importer) Import(path string) (Result, error) {
 			Title:       ip,
 			Summary:     fmt.Sprintf("%d 个端口开放", len(ports)),
 			Doc:         docForHost(ip, ports),
-			Confidence:  "observed",
+			DeclaredConfidence: "observed",
 			Origin:      model.OriginDerived,
 			EvidenceIDs: []string{att.EvidenceID},
 		}); err != nil {
@@ -248,7 +248,7 @@ func (im *Importer) Import(path string) (Result, error) {
 		Title:       "资产导入",
 		Summary:     fmt.Sprintf("%d 条结果 / %d 个主机", res.Records, res.Hosts),
 		Doc:         docForImport(order, byHost),
-		Confidence:  "observed",
+		DeclaredConfidence: "observed",
 		Origin:      model.OriginDerived,
 		EvidenceIDs: []string{att.EvidenceID},
 	}); err != nil {

@@ -74,12 +74,6 @@ func markIntentDoneReceipt(in model.Intent, facts []model.Fact) model.Intent {
 			in.DoneReceiptChanged = append(in.DoneReceiptChanged, id)
 			continue
 		}
-		// The assertion did not change, but the verdict that backed the receipt
-		// did (e.g. a re-review asked for evidence). A display edit never reaches
-		// this branch: title and other labels are outside the claim hash.
-		if was := in.DoneFactStatuses[id]; was == "verified" && f.Status != "verified" {
-			in.DoneReceiptChanged = append(in.DoneReceiptChanged, id)
-		}
 	}
 	in.DoneReceiptStale = len(in.DoneReceiptChanged) > 0
 	return in
@@ -132,6 +126,15 @@ func detachFact(f model.Fact) model.Fact {
 	return f
 }
 func detachRun(r model.Run) model.Run {
+	if live := r.LiveObservation; live != nil {
+		copy := *live
+		copy.Children = maps.Clone(live.Children)
+		for id, child := range copy.Children {
+			child.Turns = append([]model.ObservedTurn(nil), child.Turns...)
+			copy.Children[id] = child
+		}
+		r.LiveObservation = &copy
+	}
 	r.OpenToolCalls = maps.Clone(r.OpenToolCalls)
 	if r.RedispatchDisposition != nil {
 		disposition := *r.RedispatchDisposition
@@ -262,13 +265,6 @@ func detachIntent(in model.Intent) model.Intent {
 		in.ParkedPremiseClaims = claims
 	}
 	in.DoneFactClaims = copyVersions(in.DoneFactClaims)
-	if in.DoneFactStatuses != nil {
-		statuses := make(map[string]string, len(in.DoneFactStatuses))
-		for id, status := range in.DoneFactStatuses {
-			statuses[id] = status
-		}
-		in.DoneFactStatuses = statuses
-	}
 	in.DoneReceiptChanged = append([]string(nil), in.DoneReceiptChanged...)
 	if in.ParkedAt != nil {
 		at := *in.ParkedAt
@@ -296,21 +292,6 @@ func detachIntent(in model.Intent) model.Intent {
 		in.Handoff = &h
 	}
 	return in
-}
-
-// detachProposal gives a snapshot its own slices: the row is updated in place
-// under the lock (decisions replace the whole row, callers keep the returned
-// value after the lock is released).
-func detachProposal(p model.Proposal) model.Proposal {
-	p.FromFactIDs = append([]string(nil), p.FromFactIDs...)
-	p.ContextFactIDs = append([]string(nil), p.ContextFactIDs...)
-	p.PinnedFactIDs = append([]string(nil), p.PinnedFactIDs...)
-	p.Skills = append([]string(nil), p.Skills...)
-	if p.DecidedAt != nil {
-		at := *p.DecidedAt
-		p.DecidedAt = &at
-	}
-	return p
 }
 
 func detachWait(wait *model.Wait) *model.Wait {

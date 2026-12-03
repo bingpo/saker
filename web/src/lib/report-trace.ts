@@ -11,6 +11,12 @@ import type { ReportEvidenceIssue, ReportPrecheck } from './types.ts'
  *  - what the precheck actually said. A missing `unreported` block is *absent*,
  *    not zero: an older server does not answer it, and printing `0 条` would
  *    claim a fact no report cites when nobody counted.
+ *
+ * After 4.1b a finding row has no report-side verdict or grade, so nothing here
+ * reads those now-removed fields: the report-content helpers are the unreported
+ * difference and the evidence problems (`unreportedView` / `evidenceProblems`).
+ * `precheckVerdict` is the read state of the precheck request itself (loading /
+ * unavailable / running / ok), not a conclusion's verdict.
  */
 
 /** The graph view owns the fact record (`?view=graph&fact=<id>`). */

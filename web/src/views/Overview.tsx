@@ -44,7 +44,7 @@ import { StopIntentDialog, type StopTarget } from '@/components/StopIntentDialog
 import { api } from '@/lib/api'
 import { OperatorInboxCard } from '@/components/OperatorInboxCard'
 import { usageBreakdownView } from '@/lib/usage-breakdown'
-import { PHASE_LABEL, isPhaseActive, phaseDetail, phaseOf } from '@/lib/decider'
+import { PHASE_LABEL, deadlineLabel, isPhaseActive, phaseDetail, phaseOf } from '@/lib/decider'
 import {
   fmtInt,
   fmtPercent,
@@ -58,11 +58,11 @@ import {
   secondsSince,
   statusKind,
   statusLabel,
+  stopActorLabel,
 } from '@/lib/format'
 import { usePoll } from '@/lib/hooks'
 import type { AsyncState } from '@/lib/hooks'
 import { projectStatusSummary } from '@/lib/project-status'
-import { reviewSummaryText, visibleReviewAttempts } from '@/lib/review-summary'
 import { watchdogEvents } from '@/lib/watchdog-events'
 import type { BoardItem, BoardResponse, Goal, OperatorFrontierItem, OperatorInbox, ProjectInfo, Run } from '@/lib/types'
 
@@ -70,15 +70,6 @@ import type { BoardItem, BoardResponse, Goal, OperatorFrontierItem, OperatorInbo
 // guard's reap threshold (that is --idle-timeout, shown in the panel): this is
 // the "looks stuck" line, far earlier than the destructive one.
 const QUIET_SECONDS = 300
-
-// How one durable review attempt is named. Run failure, missing material and an
-// independent veto are different operator problems, and the overview must not
-// flatten them into "待复核".
-const REVIEW_OUTCOME_LABEL: Record<string, string> = {
-  run_failed: '运行失败，等待重试',
-  needs_evidence: '缺少可复现材料，等待证据或断言变化',
-  rejected: '独立复核否决',
-}
 
 /**
  * 概览 = 这个项目的作战台。
@@ -244,7 +235,7 @@ export function Overview({
       scroll={false}
     >
       <div className={cn('mx-auto flex h-full min-h-0 w-full max-w-[1680px] flex-col gap-5 overflow-y-auto overscroll-contain py-4 sm:py-5', pageGutter)}>
-        {(startNote || stopped || board?.reviews || dataError) && (
+        {(startNote || stopped || dataError) && (
           <div className="flex shrink-0 flex-col gap-3">
             {startNote && (
               <Callout tone="info">
@@ -255,8 +246,20 @@ export function Overview({
               <Callout tone="warning">
                 <div className="flex flex-wrap items-center gap-2 text-[12px] leading-relaxed">
                   <span className="min-w-0">
-                    已停止（人工）：{stopped.title}。下游意图已一并停止；恢复要用重试，不会自动重派。
+                    已停放：{stopped.title}，已移出工作视图；需要时可重开或重试。
                   </span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      void api.reopenIntent(stopped.id).then(() => {
+                        setStopped(null)
+                        refreshAll()
+                      })
+                    }}
+                  >
+                    重开
+                  </Button>
                   <Button size="xs" variant="outline" onClick={() => setRetryTarget(stopped)}>
                     重试
                   </Button>
@@ -266,31 +269,6 @@ export function Overview({
                 </div>
               </Callout>
             )}
-            {board?.reviews && (() => {
-              const r = board.reviews
-              const unverified = board.facts.reviewable_unverified ?? 0
-              const attempts = visibleReviewAttempts(r)
-              if (unverified === 0 && r.processing === 0 && r.pending === 0 && r.cooling === 0 && (r.blocked ?? 0) === 0 && (r.rejected ?? 0) === 0 && !r.paused && !r.disabled) return null
-              return (
-                <Callout tone={r.paused || r.disabled ? 'warning' : 'info'}>
-                  <div className="text-[12px] leading-relaxed">{reviewSummaryText(r, unverified)}</div>
-                  {attempts.length > 0 && (
-                    <ul className="mt-2 space-y-1 text-[11px] leading-5 text-ink-2">
-                      {attempts.map((a) => (
-                        <li key={`${a.fact}:${a.outcome}:${a.claim_version}`} className="saker-break">
-                          <span className="font-mono">{a.fact}</span>
-                          {a.title ? ` ${a.title}` : ''}：{REVIEW_OUTCOME_LABEL[a.outcome] ?? a.outcome}
-                          {a.reason ? `（${a.reason}）` : ''}
-                          {(a.missing_evidence?.length ?? 0) > 0 && (
-                            <span className="text-ink-3"> · 需补充：{a.missing_evidence!.join('、')}</span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </Callout>
-              )
-            })()}
             {dataError && (
               <Callout tone="warning" icon={<CircleAlert className="h-4 w-4" />}>
                 部分数据读取失败，当前保留上次成功结果：<span className="saker-break">{dataError}</span>
@@ -412,10 +390,7 @@ export function Overview({
                   <span>指挥官上下文 {fmtPercent(decider?.context_percent)}</span>
                   <span>交接未回执 {decider?.handoff_missing ?? 0} 轮{decider?.handoff_released ? '（已释放压力）' : ''}</span>
                   <span>非交接轮无动作 {decider?.no_action_rounds ?? 0} 轮</span>
-                  <span>未核验 {board.facts.reviewable_unverified ?? 0} · 笔记 {board.facts.notes ?? 0}</span>
-                  {!board.reviews?.disabled && (
-                    <span>待复核 {board.reviews?.pending ?? 0}</span>
-                  )}
+                  <span>已撤回 {board.facts.withdrawn ?? 0} · 笔记 {board.facts.notes ?? 0}</span>
                 </div>
                 {(board.handoff_warnings?.length ?? 0) > 0 && (
                   <Callout tone="warning" icon={<CircleAlert className="h-4 w-4" />}>
@@ -561,8 +536,9 @@ function KeyMetrics({
   project?: ProjectInfo
   onNavigate?: (view: string) => void
 }) {
-  const failed = board.runs.failed
-  const pending = Math.max(0, board.intents.pending - (board.intents.held ?? 0))
+  const pending = Math.max(0, board.intents.pending - (board.intents.stopped ?? 0))
+  // The server keeps parked directions out of the frontier, including the
+  // operator view derived from it.
   const blocked = (board.operator_frontier ?? board.frontier ?? []).filter((f) => !f.ready).length
   const limit = project?.max_runs_effective
   return (
@@ -627,14 +603,17 @@ function ProjectStatusSection({
 }) {
   const status = projectStatusSummary(board)!
   const allMet = status.goalsTotal > 0 && status.goalsMet >= status.goalsTotal
+  // The verdict is the backend's (project_actions): the project is running, the
+  // goal is open, nothing is in flight and a request waits. This only names it.
+  const waitingOperator = !status.paused && status.notes.some((note) => note.code === 'waiting_operator')
   return (
     <section aria-label="项目状态" data-testid="overview-status" className="flex shrink-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="saker-section-title flex items-center gap-1.5">
           <Activity className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" /> 项目状态
         </h2>
-        <Badge size="sm" variant={status.paused ? 'warning' : 'success'}>
-          {status.paused ? '暂停中' : '运行中'}
+        <Badge size="sm" variant={status.paused || waitingOperator ? 'warning' : 'success'}>
+          {status.paused ? '暂停中' : waitingOperator ? '等待操作员' : '运行中'}
         </Badge>
         {status.reason && (
           <span className="min-w-0 max-w-full truncate text-[11px] text-ink-3" title={status.reason}>
@@ -796,6 +775,7 @@ function CommanderStrip({ board, onNavigate }: { board: BoardResponse; onNavigat
   const paused = phase === 'paused'
   const blocked = phase === 'blocked'
   const dot = active ? 'motion-safe:animate-pulse bg-info' : paused ? 'bg-warning' : blocked ? 'bg-caution' : 'bg-ink-3/50'
+  const deadline = deadlineLabel(dec?.deadline)
 
   return (
     <div
@@ -812,6 +792,15 @@ function CommanderStrip({ board, onNavigate }: { board: BoardResponse; onNavigat
         </span>
       ) : (
         <span className="min-w-0 flex-1 truncate text-[12px] text-ink-2" title={detail}>{detail}</span>
+      )}
+      {deadline && (
+        <span
+          className={cn('shrink-0 text-[11px] saker-nums', deadline.overdue ? 'text-warning' : 'text-ink-3')}
+          title={dec?.deadline?.note ? `指挥官自设截止时间，备注：${dec.deadline.note}` : '指挥官自设截止时间'}
+          data-testid="overview-commander-deadline"
+        >
+          {deadline.text}
+        </span>
       )}
       {active && since > 0 && <span className="shrink-0 font-mono text-[11px] saker-nums text-ink-3">{elapsed}s</span>}
       {dec?.enabled && (
@@ -845,6 +834,8 @@ function ExecutorPanel({
   className?: string
 }) {
   const running = board.running_intents ?? []
+  const stoppedCount = board.intents.stopped ?? 0
+  const queuedCount = Math.max(0, board.intents.pending - stoppedCount)
   const recent = useMemo(
     () => runs.toSorted((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at)).slice(0, 5),
     [runs],
@@ -858,9 +849,14 @@ function ExecutorPanel({
           <Badge size="sm" variant={running.length > 0 ? 'primary' : 'muted'}>
             {running.length} 在跑
           </Badge>
-          {board.intents.pending > 0 && (
+          {queuedCount > 0 && (
             <Badge size="sm" variant="warning">
-              {board.intents.pending} 排队
+              {queuedCount} 排队
+            </Badge>
+          )}
+          {stoppedCount > 0 && (
+            <Badge size="sm" variant="secondary">
+              {stoppedCount} 已停止
             </Badge>
           )}
         </div>
@@ -1390,12 +1386,6 @@ function GoalsPanel({
   )
 }
 
-const frontierStatusLabels: Record<string, string> = {
-  parked: '已停放',
-  failed: '上轮失败',
-  review_failed: '复核未通过',
-}
-
 function FrontierPanel({
   items,
   waiting = [],
@@ -1413,22 +1403,24 @@ function FrontierPanel({
   onOpen: () => void
   /** Cross-page link: a frontier row selects its step node (`s:<intent id>`). */
   onOpenNode?: (graphNodeID: string) => void
-  /** Sticky operator stop, with a mandatory reason and subtree warning. */
+  /** Unified stop/park with mandatory reason. */
   onStop?: (target: StopTarget) => void
   className?: string
   style?: React.CSSProperties
 }) {
-  const blocked = items.filter((f) => !f.ready).length
+  // The server keeps parked directions out of the working frontier view.
+  const activeItems = items
+  const blocked = activeItems.filter((f) => !f.ready).length
   // Blocked first: the question this panel answers is "why is work not moving",
   // so the rows that carry a reason come before the ones that are ready to run.
-  const ordered = items.toSorted((a, b) => Number(a.ready) - Number(b.ready))
+  const ordered = activeItems.toSorted((a, b) => Number(a.ready) - Number(b.ready))
   return (
     <Panel
       title={
         <span className="flex items-center gap-1.5">
           <Target className="h-3.5 w-3.5 text-ink-3" /> 阻塞原因
           {blocked > 0 && (
-            <Badge size="sm" variant="warning" title="当前列表中前提未就绪、挂起、停放或上轮失败的意图">
+            <Badge size="sm" variant="warning" title="当前列表中已停止（被叫停或上一轮运行失败）的意图">
               {blocked} 被挡
             </Badge>
           )}
@@ -1461,9 +1453,6 @@ function FrontierPanel({
                   <div className="truncate text-[12px] text-ink" title={item.title}>
                     {item.title}
                   </div>
-                  {item.status && (
-                    <div className="mt-0.5 text-[11px] text-ink-3">{statusLabel(item.status)}</div>
-                  )}
                 </div>
               )
               return (
@@ -1501,13 +1490,13 @@ function FrontierPanel({
           </ul>
         </div>
       )}
-      {items.length === 0 ? (
+      {activeItems.length === 0 ? (
         waiting.length === 0 ? (
           <EmptyState
             compact
             icon={Target}
             title="没有待办意图"
-            description="指挥官派发或你新建意图后，这里显示每个意图的前提是否成立。"
+            description="指挥官派发或你新建意图后，这里显示每个意图挂载事实的现状。"
             action={
               <Button size="xs" variant="outline" onClick={onOpen}>
                 去图谱
@@ -1517,9 +1506,9 @@ function FrontierPanel({
         ) : null
       ) : (
         <ul className="divide-y divide-hairline/70">
-          {items.length > 0 && blocked === 0 && (
+          {activeItems.length > 0 && blocked === 0 && (
             <li className="px-3 py-2 text-[11px] text-ink-3" data-testid="overview-no-blockers">
-              当前列表未发现阻塞。派发前还会校验原件。
+              当前列表没有不可起跑的意图。
             </li>
           )}
           {ordered.map((f) => {
@@ -1544,7 +1533,7 @@ function FrontierPanel({
                   {f.last_declared !== undefined && <span>声明 {f.last_declared}</span>}
                   {changedText && <span className="text-warning">{changedText}</span>}
                   {!f.premise_issues?.length && f.blocked_on?.length
-                    ? <span className="text-caution">前提 {f.blocked_on.join('、')}</span> : null}
+                    ? <span className="text-caution">挂载事实失效：{f.blocked_on.join('、')}</span> : null}
                 </div>
                 {!!f.no_evidence_facts?.length && (
                   <div className="mt-1 text-[11px] leading-relaxed text-ink-3">
@@ -1558,19 +1547,20 @@ function FrontierPanel({
                         <span className="font-mono">{fact_id}</span> · {reason}
                       </div>
                     ))}
-                    {!!f.omitted_premise_issues && <div>另有 {f.omitted_premise_issues} 条前提未就绪</div>}
+                    {!!f.omitted_premise_issues && <div>另有 {f.omitted_premise_issues} 条挂载事实失效</div>}
                   </div>
                 )}
               </div>
             )
-            const hasPremiseIssue = Boolean(f.premise_issues?.length || f.blocked_on?.length)
             const gateLabel = f.ready
-              ? '前提初检通过'
-              : frontierStatusLabels[f.status ?? ''] ?? (f.held ? '已挂起' : hasPremiseIssue ? '前提未就绪' : '被挡')
+              ? '可起跑'
+              : f.stopped_by
+                ? `已停止（${stopActorLabel(f.stopped_by)}）`
+                : '上一轮运行失败'
             const gate = (
               <StatusIndicator
                 compact
-                status={f.ready ? 'success' : 'error'}
+                status={f.ready ? 'success' : 'warning'}
                 label={gateLabel}
                 className="mt-0.5 shrink-0"
               />
@@ -1598,7 +1588,7 @@ function FrontierPanel({
                     </div>
                   )}
                 </div>
-                {onStop && f.status !== 'parked' && (
+                {onStop && (
                   <StopIntentButton
                     title={f.title}
                     onStop={() => onStop({ id: f.id, title: f.title })}
@@ -1676,7 +1666,7 @@ function FactsDisclosure({
                         IOA · 账本外
                       </Badge>
                     )}
-                    <StatusIndicator compact status={statusKind(f.status)} label={statusLabel(f.status)} />
+                    {f.withdrawn && <Badge variant="warning" size="sm">已撤回</Badge>}
                   </div>
                 </div>
               )
@@ -1732,11 +1722,14 @@ function BriefingBar({ board }: { board: BoardResponse }) {
   const last = dec?.last_digest ?? ''
   const same = Boolean(digest && last && digest === last)
 
-  const held = board.intents.held ?? 0
-  const pending = Math.max(0, board.intents.pending - held)
+  const stopped = board.intents.stopped ?? 0
+  const pending = Math.max(0, board.intents.pending - stopped)
   const running = board.running_intents ?? []
   const quiet = running.filter((it) => (it.pulse?.idle_seconds ?? 0) >= QUIET_SECONDS)
-  const blocked = (board.frontier ?? []).filter((f) => !f.ready)
+  // The annotation, not `!ready`: stopped pending rows have their own brief
+  // entries, and a mounted-fact annotation does not clear ready. The server keeps
+  // parked directions out of the frontier.
+  const blocked = (board.frontier ?? []).filter((f) => (f.blocked_on?.length ?? 0) > 0)
   const ports = board.ports ?? []
   const uncovered = (board.coverage ?? []).filter((c) => !c.open && !c.running)
 
@@ -1745,9 +1738,9 @@ function BriefingBar({ board }: { board: BoardResponse }) {
     board.intents.running > 0
       ? `${fmtInt(board.intents.running)} 个在跑${quiet.length ? `（${quiet.length} 个静默 >5m）` : ''}`
       : '没有在跑的 run',
-    blocked.length ? `${blocked.length} 个前提被挡` : null,
+    blocked.length ? `${blocked.length} 条挂载事实失效` : null,
     (board.intents.waiting ?? 0) > 0 ? `${board.intents.waiting} 个意图等待中` : null,
-    held ? `${held} 个已停放` : null,
+    stopped ? `${stopped} 个已停止` : null,
     ports.length ? `${ports.length} 组端口` : null,
     uncovered.length ? `${uncovered.length} 台主机没有意图覆盖` : null,
   ].filter(Boolean)
@@ -1785,7 +1778,7 @@ function BriefingBar({ board }: { board: BoardResponse }) {
 
       {open && (
         <div className="grid gap-x-5 gap-y-3 border-t border-hairline px-3 py-3 text-[11px] xl:grid-cols-2">
-          <BriefGroup label="前提被挡" empty="没有意图卡在前提上">
+          <BriefGroup label="挂载事实失效" empty="没有挂载事实失效的意图">
             {blocked.map((f) => (
               <div key={f.id} className="truncate" title={f.title}>
                 {f.title}

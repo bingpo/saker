@@ -183,21 +183,21 @@ func cliBoardFixture(t *testing.T) string {
 		ProjectPauseKind string `json:"project_pause_kind,omitempty"`
 	}{
 		View: board.View{
-			Intents:  board.Counts{Total: 4, Pending: 2, Held: 1, Running: 1, Done: 1},
-			Facts:    board.FactStats{Total: 3, WithEvidence: 2, Verified: 1, Unverified: 2},
+			Intents:  board.Counts{Total: 4, Pending: 2, Stopped: 1, Running: 1, Done: 1},
+			Facts:    board.FactStats{Total: 3, WithEvidence: 2, Withdrawn: 1, Notes: 1},
 			Evidence: 2,
 			Runs:     board.RunCounts{Total: 2, Running: 1, Done: 1},
 			Goals:    board.GoalStats{Total: 1, Open: []board.GoalItem{{ID: "g_1", Statement: "拿下管理员"}}},
 			Open: []board.Item{{
 				ID: "in_1", Title: longTitle, Status: "pending", Attempts: 1, CreatedAt: cliTestTime(),
 			}},
-			Held: []board.Item{{ID: "in_2", Title: "\x1b[31m停放\x1b[0m意图", Status: "pending", Attempts: 2, CreatedAt: cliTestTime()}},
+			Stopped: []board.Item{{ID: "in_2", Title: "\x1b[31m停止\x1b[0m意图", Status: "pending", Attempts: 2, CreatedAt: cliTestTime()}},
 			Running: []board.Item{{
 				ID: "in_3", Title: "在跑意图", Status: "running", Attempts: 1, CreatedAt: cliTestTime(),
-				Pulse: &board.RunPulse{Run: "r_1", IdleSeconds: 42, Events: 17, DeclaredFacts: 1, LastKind: "tool_call", LastTool: "bash", LastText: "nmap -sV 10.0.0.5"},
+				Pulse: &board.RunPulse{Run: "r_1", IdleSeconds: 42, Events: 17, DeclaredFacts: 1, LastKind: "tool_call", LastTool: "bash", LastText: "nmap -sV 10.0.0.5", OpenTools: 1},
 			}},
 			RecentFacts: []board.Item{{
-				ID: "f_1", Title: "ThinkPHP RCE", Summary: "命令执行", Status: "verified",
+				ID: "f_1", Title: "ThinkPHP RCE", Summary: "命令执行",
 				Kind: "vuln", Origin: "declared", Evidence: 2, IntentID: "in_1", CreatedAt: cliTestTime(),
 			}},
 			Playbooks: board.PlaybookStats{},
@@ -220,7 +220,7 @@ func cliFocusFixture(t *testing.T) string {
 		Cold:   2,
 		Facts: []retrieval.FocusFact{{
 			ID: "f_1", Kind: "vuln", Title: "ThinkPHP RCE", Summary: "入口已确认",
-			Status: "verified", Temperature: "hot", Reasons: []string{"required", "pinned"},
+			Temperature: "hot", Reasons: []string{"required", "pinned"},
 			ClaimVersion: 2, Query: "/api/facts/f_1",
 		}},
 		PageInfo: retrieval.PageInfo{HasMore: true, NextCursor: "cur-focus-1", Total: 3},
@@ -237,8 +237,8 @@ func cliFactsFixture(t *testing.T) string {
 	fixture := retrieval.FactPage{
 		Facts: []model.Fact{{
 			ID: "f_1", Kind: "vuln", IntentID: "in_1", Title: "ThinkPHP RCE",
-			Summary: "命令执行", Confidence: "observed", Origin: "declared",
-			Status: "unverified", EvidenceIDs: []string{"e_1"}, CreatedAt: cliTestTime(),
+			Summary: "命令执行", DeclaredConfidence: "observed", Origin: "declared",
+			EvidenceIDs: []string{"e_1"}, CreatedAt: cliTestTime(),
 		}},
 		PageInfo: retrieval.PageInfo{HasMore: true, NextCursor: "cur-facts-1", Total: 7},
 	}
@@ -250,7 +250,7 @@ func cliFactsFixture(t *testing.T) string {
 }
 
 func cliFactFixture(id, title string) string {
-	return fmt.Sprintf(`{"fact":{"id":%q,"kind":"vuln","intent_id":"in_1","title":%q,"summary":"s","confidence":"observed","origin":"declared","status":"verified","evidence_ids":["e_1"]},"version":{"epoch":"ep","seq":1},"reviews":[{"id":"rv_1","fact_id":%q,"verdict":"pass","claim_version":2,"verifier_run":"r_9","notes":"重跑一致","created_at":"2026-01-02T03:04:05Z"}]}`, id, title, id)
+	return fmt.Sprintf(`{"fact":{"id":%q,"kind":"vuln","intent_id":"in_1","title":%q,"summary":"s","declared_confidence":"observed","origin":"declared","evidence_ids":["e_1"],"withdrawn":false},"version":{"epoch":"ep","seq":1},"reviews":[{"id":"rv_1","fact_id":%q,"verdict":"pass","claim_version":2,"verifier_run":"r_9","notes":"重跑一致","created_at":"2026-01-02T03:04:05Z"}]}`, id, title, id)
 }
 
 func cliChangesFixture(t *testing.T) string {
@@ -272,26 +272,10 @@ func cliChangesFixture(t *testing.T) string {
 	return string(b)
 }
 
-func cliMessagesFixture(t *testing.T) string {
-	t.Helper()
-	fixture := struct {
-		Messages []model.Message `json:"messages"`
-	}{Messages: []model.Message{{
-		ID: "m_1", Seq: 7, ProjectID: "p1", FromParticipantID: "pt_in_1",
-		ToParticipantID: "commander", Kind: "say", Text: "请确认日志写入点",
-		Status: "queued", CreatedAt: cliTestTime(),
-	}}}
-	b, err := json.Marshal(fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
 
-const cliReadinessFixture = `{"integrity_checked":true,"intent_id":"in_1","policy":"verified_only","ready":false,` +
-	`"premises":[{"id":"f_1","title":"前提：入口可达","claim_version":3,"status":"unverified","usable":false,` +
-	`"reason":"缺少绑定当前断言的独立核验收据","integrity":"not_checked","review":{"state":"running"}}],` +
-	`"review_hint":"前提复核：1 条正在独立复核，等下一轮唤醒。","self_reference_hint":""}`
+const cliReadinessFixture = `{"intent_id":"in_1",` +
+	`"premises":[{"id":"f_1","title":"前提：入口可达","claim_version":3,"status":"recorded",` +
+	`"observed_at":"2026-11-30 12:58","integrity":"not_checked","notice":"来源 in_9 还没收口，按当前断言 v3 冻结；来源之后更正时会出现 premise_changed，按 id 重读"}]}`
 
 func cliReviewsFixture(t *testing.T) string {
 	t.Helper()
@@ -317,7 +301,6 @@ func cliFullRoutes(t *testing.T) map[string]string {
 		cliTestPath("/facts/f_1"):              cliFactFixture("f_1", "单个事实一"),
 		cliTestPath("/facts/f_2"):              cliFactFixture("f_2", "单个事实二"),
 		cliTestPath("/changes"):                cliChangesFixture(t),
-		cliTestPath("/messages"):               cliMessagesFixture(t),
 		cliTestPath("/reviews"):                cliReviewsFixture(t),
 		cliTestPath("/intents/in_1/readiness"): cliReadinessFixture,
 	}
@@ -335,15 +318,16 @@ func TestCLIBoardFormatting(t *testing.T) {
 	cliAssertModelReadable(t, out)
 	for _, want := range []string{
 		"type=project\tpaused=false",
-		"type=counts\tscope=intents\ttotal=4\tpending=2\theld=1",
-		"type=counts\tscope=facts\ttotal=3\tverified=1",
+		"type=counts\tscope=intents\ttotal=4\tpending=2\tstopped=1",
+		"type=counts\tscope=facts\ttotal=3\twithdrawn=1\twith_evidence=2\tnotes=1",
 		"type=counts\tscope=runs\ttotal=2\trunning=1",
 		"type=counts\tscope=goals\ttotal=1\tmet=0\topen=1",
 		"type=intent\tstatus=open\tid=in_1",
-		"type=intent\tstatus=held\tid=in_2",
+		"type=intent\tstatus=stopped\tid=in_2",
 		"type=intent\tstatus=running\tid=in_3",
 		"type=pulse\tintent=in_3\tidle_seconds=42\tevents=17",
-		"type=fact\tid=f_1\tkind=vuln\tstatus=verified",
+		"open_tools=1",
+		"type=fact\tid=f_1\tkind=vuln\torigin=declared",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("board output missing %q:\n%s", want, out)
@@ -355,8 +339,8 @@ func TestCLIBoardFormatting(t *testing.T) {
 		t.Fatalf("title field = %d runes, want <= %d: %q", utf8.RuneCountInString(got), cliFieldRunes, got)
 	}
 	// The ANSI sequence copied into a title is stripped but the text stays.
-	heldLine := cliFindLine(t, out, "type=intent\tstatus=held")
-	if !strings.Contains(heldLine, "停放意图") {
+	heldLine := cliFindLine(t, out, "type=intent\tstatus=stopped")
+	if !strings.Contains(heldLine, "停止意图") {
 		t.Fatalf("cleaned title lost its text: %q", heldLine)
 	}
 	requests := ts.snapshot()
@@ -380,7 +364,7 @@ func TestCLIFocusLayerAndCursor(t *testing.T) {
 	cliAssertModelReadable(t, out)
 	for _, want := range []string{
 		"type=counts\tscope=focus\tintent=in_1\tlayer=hot\thot=1\twarm=0\tcold=2\ttotal=3",
-		"type=fact\tscope=focus\tid=f_1\tkind=vuln\tstatus=verified\ttemperature=hot\treasons=required,pinned",
+		"type=fact\tscope=focus\tid=f_1\tkind=vuln\twithdrawn=false\tmissing=false\ttemperature=hot\treasons=required,pinned",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("focus output missing %q:\n%s", want, out)
@@ -423,36 +407,6 @@ func TestCLIFocusCursorAndLimit(t *testing.T) {
 
 // An executor reads its own mailbox, not the operator's whole-project message
 // view; the after/box cursor is what makes an inbox read incremental.
-func TestCLIInboxUsesAgentMailboxForADirection(t *testing.T) {
-	base := "/agent/p1/api"
-	messages := `{"messages":[{"id":"m_9","seq":9,"from_participant_id":"commander","to_participant_id":"pt_in_1","kind":"say","status":"queued","text":"go","created_at":"2026-01-02T03:04:05Z"}],"next":9}`
-	_, srv := newCLITestServer(t, map[string]string{base + "/messages": messages})
-	env := func(key string) string {
-		switch key {
-		case "SAKER_BATTLE":
-			return srv.URL + cliTestPathPrefix
-		case "SAKER_AGENT":
-			return srv.URL + base
-		case "SAKER_AUTH":
-			return "Authorization: Bearer " + cliTestToken
-		case "SAKER_PROJECT":
-			return "p1"
-		case "SAKER_SELF":
-			return "in_1"
-		}
-		return ""
-	}
-	out, errOut, code := runCLITestEnv(t, srv, env, "inbox", "--after", "5", "--box", "inbox", "--limit", "3")
-	if code != 0 {
-		t.Fatalf("exit = %d, stderr = %s", code, errOut)
-	}
-	if !strings.Contains(out, "type=inbox_page	scope=agent") || !strings.Contains(out, "next_cursor=9") {
-		t.Fatalf("agent inbox page missing:\n%s", out)
-	}
-	if !strings.Contains(out, "type=message	id=m_9") || !strings.Contains(out, "text=go") {
-		t.Fatalf("agent message missing:\n%s", out)
-	}
-}
 
 // ---- facts ----
 
@@ -465,7 +419,7 @@ func TestCLIFactsQuery(t *testing.T) {
 	}
 	cliAssertTrailer(t, out, true, "cur-facts-1")
 	cliAssertModelReadable(t, out)
-	if !strings.Contains(out, "type=fact\tid=f_1\tkind=vuln\tstatus=unverified\tintent=in_1\torigin=declared\tconfidence=observed\tevidence=1") {
+	if !strings.Contains(out, "type=fact\tid=f_1\tkind=vuln\twithdrawn=false\tintent=in_1\torigin=declared\tdeclared_confidence=observed\tevidence=1") {
 		t.Fatalf("facts output:\n%s", out)
 	}
 	req := ts.snapshot()[0]
@@ -529,21 +483,6 @@ func TestCLIChangesCursor(t *testing.T) {
 
 // ---- inbox ----
 
-func TestCLIInbox(t *testing.T) {
-	ts, srv := newCLITestServer(t, cliFullRoutes(t))
-	out, errOut, code := runCLITest(t, srv, "inbox", "--limit", "3")
-	if code != 0 {
-		t.Fatalf("exit = %d, stderr = %s", code, errOut)
-	}
-	cliAssertTrailer(t, out, false, "")
-	cliAssertModelReadable(t, out)
-	if !strings.Contains(out, "type=message\tid=m_1\tseq=7\tfrom=pt_in_1\tto=commander\tkind=say\tstatus=queued") {
-		t.Fatalf("inbox output:\n%s", out)
-	}
-	if got := ts.snapshot()[0].query; got != "limit=3" {
-		t.Fatalf("query = %q", got)
-	}
-}
 
 // ---- readiness / reviews ----
 
@@ -556,9 +495,8 @@ func TestCLIReadiness(t *testing.T) {
 	cliAssertTrailer(t, out, false, "")
 	cliAssertModelReadable(t, out)
 	for _, want := range []string{
-		"type=readiness\tintent=in_1\tpolicy=verified_only\tready=false\tintegrity_checked=true",
-		"type=premise\tid=f_1\tstatus=unverified\tusable=false\tintegrity=not_checked\tclaim_version=3\treview=running",
-		"type=hint\ttext=前提复核：1 条正在独立复核，等下一轮唤醒。",
+		"type=readiness\tintent=in_1",
+		"type=premise\tid=f_1\tstatus=recorded\tintegrity=not_checked\tclaim_version=3\tobserved_at=2026-11-30 12:58\tnotice=来源 in_9 还没收口，按当前断言 v3 冻结；来源之后更正时会出现 premise_changed，按 id 重读\ttitle=前提：入口可达",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("readiness output missing %q:\n%s", want, out)
@@ -653,7 +591,6 @@ func TestCLIInvalidArguments(t *testing.T) {
 		{"board", "extra"},
 		{"facts", "--limit", "-1"},
 		{"changes", "--since", "abc"},
-		{"inbox", "--limit", "0"},
 	} {
 		_, errOut, code := runCLITest(t, srv, args...)
 		if code != 2 || !strings.Contains(errOut, "error=invalid_args") {
@@ -675,14 +612,14 @@ func TestCLIWakeSingleRoundOfRequests(t *testing.T) {
 	}
 	cliAssertTrailer(t, out, true, "cur-focus-1")
 	cliAssertModelReadable(t, out)
-	for _, section := range []string{"## board", "## focus", "## inbox", "## readiness"} {
+	for _, section := range []string{"## board", "## focus", "## readiness"} {
 		if !strings.Contains(out, section+"\n") {
 			t.Fatalf("wake output missing section %q:\n%s", section, out)
 		}
 	}
 	requests := ts.snapshot()
-	if len(requests) != 4 {
-		t.Fatalf("wake made %d requests (%+v), want exactly one round of 4", len(requests), requests)
+	if len(requests) != 3 {
+		t.Fatalf("wake made %d requests (%+v), want exactly one round of 3", len(requests), requests)
 	}
 	seen := map[string]int{}
 	for _, r := range requests {
@@ -690,14 +627,14 @@ func TestCLIWakeSingleRoundOfRequests(t *testing.T) {
 	}
 	for _, path := range []string{
 		cliTestPath("/board"), cliTestPath("/focus"),
-		cliTestPath("/messages"), cliTestPath("/intents/in_1/readiness"),
+		cliTestPath("/intents/in_1/readiness"),
 	} {
 		if seen[path] != 1 {
 			t.Fatalf("wake read %s %d times, want 1 (%+v)", path, seen[path], requests)
 		}
 	}
 
-	// Without an intent, only board + inbox are readable: two requests, and the
+	// Without an intent, only board is readable: one request, and the
 	// two direction sections say why they are skipped instead of failing.
 	ts2, srv2 := newCLITestServer(t, cliFullRoutes(t))
 	base := srv2.URL + cliTestPathPrefix
@@ -711,10 +648,10 @@ func TestCLIWakeSingleRoundOfRequests(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("wake without intent exit = %d", code)
 	}
-	if n := len(ts2.snapshot()); n != 2 {
-		t.Fatalf("wake without intent made %d requests, want 2", n)
+	if n := len(ts2.snapshot()); n != 1 {
+		t.Fatalf("wake without intent made %d requests, want 1", n)
 	}
-	if !strings.Contains(out, "跳过焦点") || !strings.Contains(out, "跳过准入") {
+	if !strings.Contains(out, "跳过焦点") || !strings.Contains(out, "跳过 readiness") {
 		t.Fatalf("wake without intent should explain skipped sections:\n%s", out)
 	}
 }
@@ -730,7 +667,7 @@ func TestCLIOutputByteCaps(t *testing.T) {
 			items := make([]board.Item, 0, 200)
 			for i := 0; i < 200; i++ {
 				items = append(items, board.Item{
-					ID: fmt.Sprintf("f_%d", i), Kind: "vuln", Status: "unverified",
+					ID: fmt.Sprintf("f_%d", i), Kind: "vuln",
 					Origin: "declared", Title: strings.Repeat("B", 120),
 				})
 			}
@@ -760,7 +697,6 @@ func TestCLIOutputByteCaps(t *testing.T) {
 	// The wake digest has its own, larger cap.
 	_, wakeSrv := newCLITestServer(t, map[string]string{
 		cliTestPath("/board"):                  string(b),
-		cliTestPath("/messages"):               cliMessagesFixture(t),
 		cliTestPath("/focus"):                  cliFocusFixture(t),
 		cliTestPath("/intents/in_1/readiness"): cliReadinessFixture,
 	})

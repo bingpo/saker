@@ -33,7 +33,7 @@ func TestDrainRunningDeliversBoundedNoticeThenCancelsWithRestart(t *testing.T) {
 	var texts []string
 	var deliveryID string
 	var statusAtNotice string
-	s.SayEvent = func(_ context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string) (string, error) {
+	s.SayEvent = func(_ context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string, _ DeliveryMeta) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		texts = append(texts, text)
@@ -102,7 +102,7 @@ func TestDrainRunningDeliversBoundedNoticeThenCancelsWithRestart(t *testing.T) {
 	if len(gotTexts) != 1 {
 		t.Fatalf("cleanup notices delivered = %d, want 1", len(gotTexts))
 	}
-	if !strings.Contains(gotTexts[0], "事实交接契约") {
+	if !strings.Contains(gotTexts[0], "按「事实写入」的写法提交") {
 		t.Fatalf("cleanup notice lost the handoff contract: %q", gotTexts[0])
 	}
 	if gotID != "cleanup:"+runID {
@@ -140,8 +140,8 @@ func TestDrainRunningDeliversBoundedNoticeThenCancelsWithRestart(t *testing.T) {
 	if gotIn.Attempts != 0 {
 		t.Fatalf("intent attempts = %d, want 0 (a drain is not a failure)", gotIn.Attempts)
 	}
-	if gotIn.Hold {
-		t.Fatal("a drain held the direction instead of making it retryable")
+	if gotIn.StoppedBy != "" || gotIn.StoppedReason != "" {
+		t.Fatal("a drain stamped a stop instead of making the direction retryable")
 	}
 
 	// Idempotent: nothing live is left, so nothing is delivered or canceled.
@@ -232,13 +232,13 @@ func TestReconcileAfterRestartConvergesLeftoversWithoutReplay(t *testing.T) {
 		t.Fatalf("commander stop_reason = %q, want preserved", gotCmd.StopReason)
 	}
 
-	// The direction is retryable: pending, attempt returned, not done, no hold.
+	// The direction is retryable: pending, attempt returned, not done, no stop.
 	gotIn, ok := st.GetIntent(in.ID)
 	if !ok {
 		t.Fatal("intent disappeared")
 	}
-	if gotIn.Status != model.StatusPending || gotIn.Attempts != 0 || gotIn.Hold {
-		t.Fatalf("reconciled intent = status %q attempts %d hold %v, want pending/0/false", gotIn.Status, gotIn.Attempts, gotIn.Hold)
+	if gotIn.Status != model.StatusPending || gotIn.Attempts != 0 || gotIn.StoppedBy != "" || gotIn.StoppedReason != "" {
+		t.Fatalf("reconciled intent = status %q attempts %d, want a bare pending/0", gotIn.Status, gotIn.Attempts)
 	}
 	if gotIn.RunID != run.ID {
 		t.Fatalf("reconciled intent points at run %q, want %q", gotIn.RunID, run.ID)

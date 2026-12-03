@@ -16,14 +16,9 @@ func FactIndex(facts []Fact) map[string]Fact {
 
 // SourceProblem is the single provenance predicate: it returns the first reason
 // a playbook's sources cannot support the "confirmed" label, or "" when every
-// source qualifies. The check order is fixed so one row always reports the same
-// reason: source missing / not verified / no evidence / withdrawn or rejected.
-//
-// A fact may prove a tactic only when a verifier proved the current assertion
-// (Status==verified) and the proof carries bytes (EvidenceIDs). A note is never
-// reviewed, so a playbook built on notes stays a candidate forever — that is
-// deliberate: the label means "this was re-run and held", not "the writer said
-// so".
+// source qualifies. Checks run in order: source missing, bound claim version
+// match, fact kind (notes cannot confirm), original evidence present, and not
+// withdrawn or rejected.
 func (p Playbook) SourceProblem(facts map[string]Fact) string {
 	for _, id := range p.FromFactIDs {
 		f, ok := facts[id]
@@ -37,16 +32,13 @@ func (p Playbook) SourceProblem(facts map[string]Fact) string {
 		if f.ClaimVersion != stamped {
 			return fmt.Sprintf("来源事实 %s 已更新（确认时 v%d，当前 v%d），需按新版本重新确认", id, stamped, f.ClaimVersion)
 		}
-		if f.Status != "verified" {
-			return fmt.Sprintf("来源事实 %s 未核验（status=%s）", id, f.Status)
+		if !ReviewableKind(f.Kind) {
+			return fmt.Sprintf("来源事实 %s 是线索（%s），不能确认打法", id, f.Kind)
 		}
 		if len(f.EvidenceIDs) == 0 {
 			return fmt.Sprintf("来源事实 %s 没有原始证据", id)
 		}
 		if f.Unusable() {
-			// Unreachable today: a withdrawn or rejected row already fails the
-			// verified check above. It stays last and explicit so a future
-			// status that is both "verified" and retracted cannot pass silently.
 			return fmt.Sprintf("来源事实 %s 已撤回或已否定", id)
 		}
 	}
@@ -66,7 +58,7 @@ func (p Playbook) WithSourceState(facts map[string]Fact) Playbook {
 // the writer declared; it is never the answer by itself. A confirmed label needs
 // a non-empty provenance and every source to pass SourceProblem, re-derived on
 // every read: a source withdrawn afterwards downgrades the row without rewriting
-// it, and a later passing review restores it without a migration.
+// it, and re-citing the source at its current claim version restores it.
 func (p Playbook) Confirmed(facts map[string]Fact) bool {
 	return p.Status == PlaybookConfirmed && len(p.FromFactIDs) > 0 && p.SourceProblem(facts) == ""
 }

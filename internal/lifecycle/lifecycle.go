@@ -18,10 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/kksty/saker/internal/collab"
 	"log"
-	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,12 +30,11 @@ import (
 
 // Gates are the project's admission switches. They are shared with the API
 // handlers that display or flip them; the lifecycle service is the writer for
-// pause/delete/shutdown/review pause dispatch semantics.
+// pause/delete/shutdown dispatch semantics.
 type Gates struct {
-	Closing       *atomic.Bool
-	Paused        *atomic.Bool
-	Deleting      *atomic.Bool
-	ReviewsPaused *atomic.Bool
+	Closing  *atomic.Bool
+	Paused   *atomic.Bool
+	Deleting *atomic.Bool
 }
 
 // Options are the dependencies the API supplies. A nil required callback is a
@@ -60,8 +56,6 @@ type Options struct {
 	RunningIntentCount func() int
 	MaxWorkers         func() int
 	GlobalRunning      func() int
-	// BlockedPremises lists from_facts whose premise no longer stands.
-	BlockedPremises func(model.Intent) []string
 
 	// PlanRun resolves node and model binding and returns the run row whose
 	// frozen versions the claim will persist. It must not claim the intent.
@@ -71,16 +65,11 @@ type Options struct {
 	Dispatch func(ctx context.Context, in model.Intent, runID, nodeID string, resume bool, prompt string, keepPrompt bool)
 
 	// Settlement seams keep journal/identity/ingest/prompt in the API.
-	RevokeRun         func(runID string)
-	RemoveRunIdentity func(intentID, runID string)
-	Redact            func(string) string
-	AfterSettle       func(intentID, runID, status string)
-	WakeDecider       func(reason string)
-	// ReviewAfterRun is the fixed settlement review: it claims a completed
-	// direction into reviewing and reports true when it owns the wake (the review
-	// completion calls AfterSettle/WakeDecider itself). False means there was
-	// nothing to review and the normal wake path continues.
-	ReviewAfterRun       func(intentID, runID string) bool
+	RevokeRun            func(runID string)
+	RemoveRunIdentity    func(intentID, runID string)
+	Redact               func(string) string
+	AfterSettle          func(intentID, runID, status string)
+	WakeDecider          func(reason string)
 	AfterProviderFailure func(runID, intentID, status string, res executor.Result)
 
 	// Pump is the API scheduler; Recover and the reapers wake it after a fix.
@@ -140,14 +129,12 @@ func mustOptions(o Options) {
 		// The API only builds a service for a real project store; a nil store is
 		// a bare test server, which has no lifecycle and must not construct one.
 		missing("Store")
-	case o.Gates.Closing == nil || o.Gates.Paused == nil || o.Gates.Deleting == nil || o.Gates.ReviewsPaused == nil:
+	case o.Gates.Closing == nil || o.Gates.Paused == nil || o.Gates.Deleting == nil:
 		missing("Gates")
 	case o.ProjectLimit == nil:
 		missing("ProjectLimit")
 	case o.RunningIntentCount == nil:
 		missing("RunningIntentCount")
-	case o.BlockedPremises == nil:
-		missing("BlockedPremises")
 	case o.PlanRun == nil:
 		missing("PlanRun")
 	case o.Dispatch == nil:
@@ -167,9 +154,6 @@ func (s *Service) SetPaused(paused bool) { s.o.Gates.Paused.Store(paused) }
 // SetDeleting closes dispatch for a project that is being removed.
 func (s *Service) SetDeleting(deleting bool) { s.o.Gates.Deleting.Store(deleting) }
 
-// SetReviewsPaused arms/disarms the review kill switch (D137).
-func (s *Service) SetReviewsPaused(paused bool) { s.o.Gates.ReviewsPaused.Store(paused) }
-
 // Paused reports the project pause flag.
 func (s *Service) Paused() bool { return s.o.Gates.Paused.Load() }
 
@@ -178,9 +162,6 @@ func (s *Service) Deleting() bool { return s.o.Gates.Deleting.Load() }
 
 // Closing reports the process shutdown flag.
 func (s *Service) Closing() bool { return s.o.Gates.Closing.Load() }
-
-// ReviewsPaused reports the review kill switch.
-func (s *Service) ReviewsPaused() bool { return s.o.Gates.ReviewsPaused.Load() }
 
 // Restarted reports whether a crash sweep settled leftover runs. The commander
 // consumes it once so its first round knows the note may name cancelled runs.
@@ -248,6 +229,48 @@ func (s *Service) CancelReason(runID string) string {
 	return s.cancelReasons[runID]
 }
 
+// AdoptRun registers a boot-time takeover observer as the live cancel handle of
+// a run whose host turn is still running. The observer owns the row (it is what
+// keeps ReconcileAfterRestart and ReapOrphans away from it) and the existing
+// cancel paths — operator stop, park, project pause, delete, shutdown and the
+// idle watchdog — reach it through the same registry a dispatched run uses.
+//
+// A pause is deliberately not a reason to cancel here: at boot the project is
+// paused only until recovery finishes, while the host turn is already running.
+// Closing and deleting are the gates that must not be raced.
+//
+// The returned release is idempotent and must run after the observer settled
+// the run (the settlement reads the recorded cause).
+func (s *Service) AdoptRun(runID string, cancel context.CancelFunc) func() {
+	s.mu.Lock()
+	s.cancels[runID] = cancel
+	switch {
+	case s.o.Gates.Closing.Load():
+		s.canceled[runID] = true
+		s.cancelReasons[runID] = "控制面正在关闭：取消接续观察"
+		s.cancelCauses[runID] = model.CancelCauseRestart
+		cancel()
+	case s.o.Gates.Deleting.Load():
+		s.canceled[runID] = true
+		s.cancelReasons[runID] = "项目正在删除：取消接续观察"
+		s.cancelCauses[runID] = model.CancelCauseProjectStop
+		cancel()
+	}
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.cancels, runID)
+			delete(s.canceled, runID)
+			delete(s.cancelReasons, runID)
+			delete(s.cancelCauses, runID)
+			s.mu.Unlock()
+		})
+	}
+}
+
 // CancelCause is the structured reason a canceled run ended, "" when it did not
 // go through the registry.
 func (s *Service) CancelCause(runID string) string {
@@ -277,15 +300,6 @@ func (s *Service) RunActive(runID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cancels[runID] != nil || s.purposeRuns[runID] != nil || s.reviewRuns[runID] != nil
-}
-
-// HasReviewRun reports whether a verifier run is registered. It closes the gap
-// between the verifier marking a fact busy and registering its cancel func; the
-// review switch and delete/shutdown use the same registration snapshot.
-func (s *Service) HasReviewRun() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.reviewRuns) > 0
 }
 
 // BeginDrain seals admission for a bounded stop: it closes the process-lifetime
@@ -366,20 +380,6 @@ func (s *Service) CancelProjectWorkExcept(cause, reason, skipRunID string) int {
 	return len(ids)
 }
 
-// CancelReviewsWithCause stops the live reviews only; project work is untouched.
-func (s *Service) CancelReviewsWithCause(cause, reason string) int {
-	s.mu.Lock()
-	ids := make([]string, 0, len(s.reviewRuns))
-	for id := range s.reviewRuns {
-		ids = append(ids, id)
-	}
-	s.mu.Unlock()
-	for _, id := range ids {
-		_ = s.cancelWithCause(id, cause, reason)
-	}
-	return len(ids)
-}
-
 // TrackPurposeRun hands one report run to the lifecycle. The returned func
 // unregisters it and reports the structured cancel cause ("" when nobody
 // stopped it); report.Generate calls it exactly once after the executor returns
@@ -412,7 +412,7 @@ func (s *Service) trackPurposeRun(runID string, cancel context.CancelFunc, close
 }
 
 // TrackReviewRun hands one verifier run to the lifecycle. The project pause does
-// not cancel it: only delete/shutdown, or the explicit review switch (D137).
+// not cancel it: only delete or shutdown does.
 func (s *Service) TrackReviewRun(runID string, cancel context.CancelFunc) func() string {
 	s.mu.Lock()
 	p := &purposeRun{cancel: cancel}
@@ -423,9 +423,6 @@ func (s *Service) TrackReviewRun(runID string, cancel context.CancelFunc) func()
 		cancel()
 	case s.o.Gates.Deleting.Load():
 		p.cause = model.CancelCausePause
-		cancel()
-	case s.o.Gates.ReviewsPaused.Load():
-		p.cause = model.CancelCauseReviewPause
 		cancel()
 	}
 	s.reviewRuns[runID] = p
@@ -498,13 +495,6 @@ func (s *Service) ProjectCapacity() (running, limit int) {
 
 // ---- start ----
 
-// proposalClaim identifies the proposal row whose dispatch receipt commits with
-// the intent claim and run row. A nil claim is a normal start.
-type proposalClaim struct {
-	ID              string
-	ExpectedVersion uint64
-}
-
 // Start claims one direction and launches its run. It is the only admission
 // entry point: handlers and the scheduler both call it, so the closing/deleting/
 // paused gates, project/instance capacity, blocked premises, CAS claim
@@ -514,45 +504,23 @@ type proposalClaim struct {
 // wake or a replacement session all arrive here with the prompt already built
 // (keeping prompt assembly in the API).
 func (s *Service) Start(id, prompt, continuedFrom string, resume, keepPrompt bool, owner string) (string, error) {
-	_, runID, err := s.start(id, prompt, continuedFrom, resume, keepPrompt, owner, nil, "")
-	return runID, err
+	return s.start(id, prompt, continuedFrom, resume, keepPrompt, owner, "")
 }
 
 // StartAutoRedispatch records provenance on the same transaction as the new run.
 func (s *Service) StartAutoRedispatch(id, prompt, continuedFrom string, resume, keepPrompt bool, previousRun string) (string, error) {
-	_, runID, err := s.start(id, prompt, continuedFrom, resume, keepPrompt, "", nil, previousRun)
-	return runID, err
+	return s.start(id, prompt, continuedFrom, resume, keepPrompt, "", previousRun)
 }
 
-// StartProposal is Start for a proposal dispatch. The proposal version check,
-// the intent claim, the run row and the dispatch receipt are committed by one
-// store transaction before the executor is launched; a retry after the response
-// was lost returns the recorded run instead of starting a second one.
-func (s *Service) StartProposal(proposalID string, expectedVersion uint64, id, prompt, continuedFrom string, resume, keepPrompt bool, owner string) (model.Proposal, string, error) {
-	// A completed dispatch is a receipt, not a new start. Check it before the
-	// admission gates: the intent may already have settled since, and a retry
-	// must still be answered with the original run.
-	if p, ok := s.o.Store.GetProposal(proposalID); ok && p.Status == model.ProposalDispatched {
-		if p.RunID == "" {
-			return model.Proposal{}, "", fmt.Errorf("%w：提议 %s 已派发但缺少运行回执", store.ErrProposalConflict, p.ID)
-		}
-		if run, found := s.o.Store.GetRun(p.RunID); !found || run.IntentID != p.IntentID {
-			return model.Proposal{}, "", fmt.Errorf("%w：提议 %s 的回执运行 %s 不在账本中", store.ErrProposalConflict, p.ID, p.RunID)
-		}
-		return p, p.RunID, nil
-	}
-	return s.start(id, prompt, continuedFrom, resume, keepPrompt, owner, &proposalClaim{ID: proposalID, ExpectedVersion: expectedVersion}, "")
-}
-
-func (s *Service) start(id, prompt, continuedFrom string, resume, keepPrompt bool, owner string, claim *proposalClaim, autoRedispatchedFrom string) (model.Proposal, string, error) {
+func (s *Service) start(id, prompt, continuedFrom string, resume, keepPrompt bool, owner string, autoRedispatchedFrom string) (string, error) {
 	if s.o.Gates.Closing.Load() {
-		return model.Proposal{}, "", errors.New("控制台正在关闭：不能再派发")
+		return "", errors.New("控制台正在关闭：不能再派发")
 	}
 	if s.o.Gates.Deleting.Load() {
-		return model.Proposal{}, "", errors.New("项目正在删除：不能再派发")
+		return "", errors.New("项目正在删除：不能再派发")
 	}
 	if s.o.Gates.Paused.Load() {
-		return model.Proposal{}, "", errors.New("项目已暂停：点「继续」后再派发")
+		return "", errors.New("项目已暂停：点「继续」后再派发")
 	}
 	// Concurrent starts are serialized so the cap is a real cap: two API calls
 	// arriving together must not both observe "one slot free".
@@ -567,30 +535,25 @@ func (s *Service) start(id, prompt, continuedFrom string, resume, keepPrompt boo
 
 	in, ok := s.o.Store.GetIntent(id)
 	if !ok {
-		return model.Proposal{}, "", fmt.Errorf("intent %s 不存在", id)
+		return "", fmt.Errorf("intent %s 不存在", id)
 	}
 	if resume && continuedFrom != "" && in.RunID != continuedFrom {
-		return model.Proposal{}, "", fmt.Errorf("意图已切换运行，拒绝续接过期 run %s", continuedFrom)
+		return "", fmt.Errorf("意图已切换运行，拒绝续接过期 run %s", continuedFrom)
 	}
 	if limit := s.o.ProjectLimit(); limit > 0 && s.o.RunningIntentCount() >= limit {
-		return model.Proposal{}, "", fmt.Errorf("并发已到上限 %d：等一个 run 结束，或在「设置 → 项目并发」/ --max-runs 调大", limit)
+		return "", fmt.Errorf("并发已到上限 %d：等一个 run 结束，或在「设置 → 项目并发」/ --max-runs 调大", limit)
 	}
 	if maxWorkers := s.o.MaxWorkers(); maxWorkers > 0 && s.o.GlobalRunning != nil {
 		if running := s.o.GlobalRunning(); running >= maxWorkers {
-			return model.Proposal{}, "", fmt.Errorf("实例并发已到上限 %d（--max-workers）：等一个 run 结束再派发", maxWorkers)
+			return "", fmt.Errorf("实例并发已到上限 %d（--max-workers）：等一个 run 结束再派发", maxWorkers)
 		}
 	}
-	// The graph is the memory: a direction whose from_facts are gone or were
-	// rejected is dead work, not queued work (D52).
-	if blocked := s.o.BlockedPremises(in); len(blocked) > 0 {
-		return model.Proposal{}, "", fmt.Errorf("意图 %s 的前提事实不成立：%s", id, strings.Join(blocked, "；"))
-	}
-	if in.Status == model.StatusRunning || in.Status == model.StatusClaimed {
-		return model.Proposal{}, "", fmt.Errorf("intent %s 已在运行", id)
+	if in.Status == model.StatusRunning {
+		return "", fmt.Errorf("intent %s 已在运行", id)
 	}
 	run, nodeID, err := s.o.PlanRun(in, continuedFrom)
 	if err != nil {
-		return model.Proposal{}, "", err
+		return "", err
 	}
 
 	run.AutoRedispatchedFrom = autoRedispatchedFrom
@@ -600,26 +563,12 @@ func (s *Service) start(id, prompt, continuedFrom string, resume, keepPrompt boo
 	s.mu.Lock()
 	if s.o.Gates.Paused.Load() || s.o.Gates.Deleting.Load() || s.o.Gates.Closing.Load() {
 		s.mu.Unlock()
-		return model.Proposal{}, "", errors.New("项目已暂停、正在删除或控制台关闭：不能再派发")
+		return "", errors.New("项目已暂停、正在删除或控制台关闭：不能再派发")
 	}
-	var claimed model.Intent
-	var dispatched model.Proposal
-	created := false
-	if claim != nil {
-		dispatched, claimed, run, created, err = s.o.Store.StartProposalRun(claim.ID, claim.ExpectedVersion, nodeID, owner, run)
-	} else {
-		claimed, run, err = s.o.Store.StartIntentRun(id, nodeID, owner, run)
-		created = err == nil
-	}
+	claimed, run, err := s.o.Store.StartIntentRun(id, nodeID, owner, run)
 	if err != nil {
 		s.mu.Unlock()
-		return model.Proposal{}, "", err
-	}
-	if !created {
-		// Another request committed this dispatch between our read and the
-		// transaction. The receipt is the answer; nothing is launched here.
-		s.mu.Unlock()
-		return dispatched, run.ID, nil
+		return "", err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancels[run.ID] = cancel
@@ -637,7 +586,7 @@ func (s *Service) start(id, prompt, continuedFrom string, resume, keepPrompt boo
 		}()
 		s.o.Dispatch(ctx, claimed, run.ID, nodeID, resume, prompt, keepPrompt)
 	}()
-	return dispatched, run.ID, nil
+	return run.ID, nil
 }
 
 // ---- settlement ----
@@ -667,13 +616,20 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 			cause = model.CancelCauseOperator
 		}
 	}
+	// Structured declarations commit while the run is live, so a run that
+	// declared through the structured entry settles with declared==0 from the
+	// file channel alone. The ledger rows this run produced are the real handoff
+	// volume; take the larger of the two counts so both transports (and a run
+	// that used both) report what it actually declared. Counted before the run
+	// write: the count reads the same lock the update holds.
+	committedFacts := s.o.Store.RunFactCount(runID)
 	_, runErr := s.o.Store.UpdateRun(runID, func(r *model.Run) {
 		r.Status = status
 		r.EndedAt = &now
 		r.ExitReason = reason
 		r.CancelCause = cause
 		r.Events = res.Events
-		r.DeclaredFacts = declared
+		r.DeclaredFacts = max(declared, committedFacts)
 		r.StopReason = res.StopReason
 		r.FailureClass = res.FailureClass
 		if s.o.Redact != nil {
@@ -687,6 +643,28 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 		// purpose runs (executor.UsageOf). Unknown stays unknown (Known=false),
 		// not a fabricated zero.
 		r.Usage = executor.UsageOf(res)
+		r.UsageSource = res.UsageSource
+		r.EvalModelHash = res.EvalModelHash
+		r.EvalRounds = res.EvalRounds
+		r.EvalMaxRounds = res.EvalMaxRounds
+		// The evaluator's verdict rides the run row like the round counters: nil
+		// stays nil so "no verdict" never reads as "failed".
+		r.EvalPass = res.EvalPass
+		r.EvalReason = res.EvalReason
+		if res.SessionActivity != "" {
+			r.SessionActivity = res.SessionActivity
+		}
+		if len(res.Children) > 0 {
+			// The subagent subtotal is part of Tokens/Usage above; keeping it
+			// separately lets the durable projection add late child usage without
+			// making the run's own coverage look measured.
+			r.ChildUsage = &model.ChildUsage{
+				Tokens: res.ChildUsage.Tokens, InputTokens: res.ChildUsage.InputTokens,
+				OutputTokens: res.ChildUsage.OutputTokens, CachedInputTokens: res.ChildUsage.CachedInputTokens,
+				CacheWriteTokens: res.ChildUsage.CacheWriteTokens, UsageRequests: res.ChildUsage.UsageRequests,
+				UsageMissing: res.ChildUsage.UsageMissing, UsageKnown: res.ChildUsage.UsageKnown,
+			}
+		}
 		if res.ContextTokens > r.ContextTokens {
 			r.ContextTokens = res.ContextTokens
 		}
@@ -713,9 +691,9 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 		return
 	}
 	if status == model.RunFailed {
-		// Retry-with-memory: put messages that arrived after the last turn
-		// start back on the queue so the retry carries them.
-		s.redeliverPossiblyUnread(intentID, runID)
+		// Retry-with-memory is IOA's job now: a message that was not delivered
+		// live stays a saved record and the retry reads it from the native inbox.
+		// There is no ledger queue to requeue.
 	}
 	// Provider auth/quota bookkeeping is independent of the business settlement:
 	// a successful run on a profile must still end that profile's credential
@@ -725,36 +703,9 @@ func (s *Service) Finish(runID, intentID, status, reason string, res executor.Re
 	if s.o.AfterProviderFailure != nil {
 		go s.o.AfterProviderFailure(runID, intentID, status, res)
 	}
-	// A successful direction is not done until its new report-bound facts have
-	// been reviewed. The review phase owns the wake: it publishes done or
-	// review_failed after the verdicts, so no commander round or parent waiter
-	// can act on unreviewed conclusions.
-	if status == model.RunDone && outcome.Status == model.StatusDone &&
-		s.o.ReviewAfterRun != nil && s.o.ReviewAfterRun(intentID, runID) {
-		return
-	}
 	go s.o.AfterSettle(intentID, runID, status)
 	if cause != model.CancelCauseActionWait && cause != model.CancelCauseOperatorWait {
 		s.o.WakeDecider("intent_" + status)
-	}
-}
-
-// redeliverPossiblyUnread is the failure-path message requeue. It is a ledger
-// read plus one store call; there is no end-to-end receipt (D87), so the
-// structured proxy is the run's last turn_started.
-func (s *Service) redeliverPossiblyUnread(intentID, runID string) {
-	run, ok := s.o.Store.GetRun(runID)
-	if !ok {
-		return
-	}
-	var since time.Time
-	if run.LastTurnStartedAt != nil {
-		since = *run.LastTurnStartedAt
-	}
-	if n, err := s.o.Store.RedeliverPossiblyUnread(participantID(intentID), runID, since); err != nil {
-		log.Printf("finish %s: 重投可能未读消息失败：%v", runID, err)
-	} else if n > 0 {
-		log.Printf("run %s（%s）失败：%d 条已投递未确认的消息回队，等待重试注入", runID, intentID, n)
 	}
 }
 
@@ -767,7 +718,7 @@ func (s *Service) redeliverPossiblyUnread(intentID, runID string) {
 // no live run holds, settle a wait whose deadline passed — and it may tell the
 // boot path that reconciliation finished. It must never:
 //
-//   - create, approve, park or rewrite an intent or a proposal;
+//   - create, park or rewrite an intent;
 //   - build or edit a task brief (it passes the prompt it was handed);
 //   - choose what runs next (its only dispatch call is Options.Dispatch, for a
 //     run the API already admitted and registered);
@@ -779,10 +730,12 @@ func (s *Service) redeliverPossiblyUnread(intentID, runID string) {
 // packages, and the test next to this file fails if they stop being separate.
 
 // ReconcileAfterRestart is the crash sweep's settlement half: at startup no
-// goroutine owns any run, so a run recorded as running necessarily belongs to a
-// process that is gone. It converges that row to canceled/restart, keeps the
-// stop_reason the dead process had already recorded, and returns the direction to
-// a retryable state without replaying anything.
+// goroutine owns any run, so a recorded running row belongs to a process that is
+// gone — unless a boot takeover observer has adopted it for a host turn that is
+// still running (see AdoptRun); that row is left to the observer. It converges
+// the remaining rows to canceled/restart, keeps the stop_reason the dead process
+// had already recorded, and returns the direction to a retryable state without
+// replaying anything.
 //
 // It never re-dispatches by itself: it only converges rows, and the boot path
 // opens paused until it has finished. The hub's restart recovery is what clears
@@ -796,6 +749,12 @@ func (s *Service) ReconcileAfterRestart() (int, error) {
 		changed := false
 		switch {
 		case r.Status == model.RunRunning:
+			// A run with a live cancel handle is being executed by this
+			// process (a boot takeover observer adopted the host turn), not a
+			// leftover of a dead process: it owns the row.
+			if s.RunActive(r.ID) {
+				continue
+			}
 			if _, err := s.o.Store.UpdateRun(r.ID, func(x *model.Run) {
 				x.Status = model.RunCanceled
 				x.CancelCause = model.CancelCauseRestart
@@ -816,17 +775,13 @@ func (s *Service) ReconcileAfterRestart() (int, error) {
 			continue
 		}
 		if r.Purpose == "commander" {
-			n, err := s.o.Store.RedeliverPossiblyUnread(collab.CommanderID, r.ID, time.Time{})
-			if err != nil {
-				return settled, fmt.Errorf("重启对账恢复指挥官运行 %s 的未确认输入：%w", r.ID, err)
-			}
-			if n > 0 && !changed {
-				settled++
-			}
+			// A commander round has no intent to repair. Its pending input is
+			// IOA mail read by the next prompt; there is no delivery row to
+			// requeue.
 			continue
 		}
 		in, ok := s.o.Store.GetIntent(r.IntentID)
-		if !ok || in.RunID != r.ID || (in.Status != model.StatusRunning && in.Status != model.StatusClaimed) {
+		if !ok || in.RunID != r.ID || in.Status != model.StatusRunning {
 			continue
 		}
 		_, applied, err := s.recoverInterruptedIntent(in, true)
@@ -843,9 +798,6 @@ func (s *Service) ReconcileAfterRestart() (int, error) {
 
 // Recover repairs durable state left by the previous process.
 func (s *Service) Recover() (int, error) {
-	if err := s.o.Store.RecoverMessageDeliveries(); err != nil {
-		return 0, fmt.Errorf("重启对账恢复消息投递：%w", err)
-	}
 	if err := s.o.Store.RecoverHandoffs(); err != nil {
 		return 0, fmt.Errorf("重启对账恢复交接：%w", err)
 	}
@@ -883,7 +835,7 @@ func (s *Service) ReapOrphans() {
 			continue
 		}
 		if in, ok := s.o.Store.GetIntent(r.IntentID); ok && in.RunID == r.ID {
-			if in.Status == model.StatusRunning || in.Status == model.StatusClaimed {
+			if in.Status == model.StatusRunning {
 				_, applied, err := s.recoverInterruptedIntent(in, true)
 				if err != nil {
 					log.Printf("回收意图 %s 失败：%v", in.ID, err)
@@ -914,26 +866,33 @@ func (s *Service) ReapIdle(idleTimeout time.Duration) {
 			last = *r.LastEventAt
 		}
 		idle := now.Sub(last)
-		// A native child can work without parent events. Give the in-flight
-		// tool a bounded two-hour silence window, still honoring the run cap.
-		if r.NativeSubagentActive > 0 && idle < 2*time.Hour {
+		// A child session with an open turn is actual work, not an inference
+		// from tool calls: the parent can be silent while the child is busy, so
+		// idle reaping waits. "unknown" is not evidence of activity; it falls
+		// through to the normal idle rule and says so in the cancel reason.
+		if r.SessionActivity == executor.SessionActivityActive {
 			continue
 		}
 		if idle < idleTimeout {
 			continue
 		}
 		in, ok := s.o.Store.GetIntent(r.IntentID)
-		if !ok || in.RunID != r.ID || (in.Status != model.StatusRunning && in.Status != model.StatusClaimed) {
+		if !ok || in.RunID != r.ID || in.Status != model.StatusRunning {
 			continue
 		}
 		reason := fmt.Sprintf("守卫取消：距最近运行事件（或运行开始）已 %s，静默阈值 %s", idle.Round(time.Second), idleTimeout)
 		if n := len(r.OpenToolCalls); n > 0 {
 			reason += fmt.Sprintf("，%d 个工具调用尚未收到结果", n)
 		}
+		if r.SessionActivity == executor.SessionActivityUnknown {
+			reason += "；子会话观测未知，不推断其仍在活动"
+		}
+		// Stamp the stop before cancelling, so the settlement keeps the
+		// direction pending, stamped by the watchdog and out of automatic
+		// dispatch, instead of reading the cancel cause as free work.
 		if _, applied, err := s.o.Store.UpdateIntentIfCurrent(in.ID, in.Status, r.ID, func(i *model.Intent) {
-			i.Hold = true
-			i.HeldBy = model.HoldActorWatchdog
-			i.HoldReason = reason
+			i.StoppedBy = model.StopActorWatchdog
+			i.StoppedReason = reason
 		}); err != nil || !applied {
 			continue
 		}
@@ -943,85 +902,13 @@ func (s *Service) ReapIdle(idleTimeout time.Duration) {
 	}
 }
 
-// ReapClaims returns a claimed intent whose dispatcher vanished (AddRun or the
-// goroutine failed after the claim) to pending.
-func (s *Service) ReapClaims() {
-	for _, in := range s.o.Store.ListIntents() {
-		if in.Status != model.StatusClaimed {
-			continue
-		}
-		if in.RunID != "" {
-			if r, ok := s.o.Store.GetRun(in.RunID); ok && r.Status == model.RunRunning {
-				continue
-			}
-		}
-		_, applied, err := s.recoverInterruptedIntent(in, false)
-		if err != nil {
-			log.Printf("回收认领意图 %s 失败：%v", in.ID, err)
-		}
-		if !applied {
-			continue
-		}
-		log.Printf("watchdog: claimed intent %s lost its dispatcher", in.ID)
-		s.o.WakeDecider("watchdog")
-	}
-}
-
-// reviewPhaseGrace is the quiet period a reviewing direction gets before the
-// watchdog treats its phase as dead (the goroutine died with the process or lost
-// its host). It is a variable so the recovery test can exercise the expiry
-// without waiting two minutes; production keeps the default.
-var reviewPhaseGrace = 2 * time.Minute
-
 // ReapDanglingIntents repairs the other half of a crash between finish's two
-// writes: a run reached a terminal state, but its intent stayed running.
+// writes: a run reached a terminal state, but its intent stayed running. It
+// applies the same settlement mapping as SettleIntentForRun to the recorded
+// run outcome.
 func (s *Service) ReapDanglingIntents() {
 	now := time.Now()
 	for _, in := range s.o.Store.ListIntents() {
-		if in.Status == model.StatusReviewing {
-			if s.o.Gates.ReviewsPaused != nil && s.o.Gates.ReviewsPaused.Load() {
-				// A review pause is an operator emergency stop, not a crash. The
-				// phase is suspended (the direction stays reviewing) and
-				// resumeReviewPhases re-arms it; recovery must not turn the pause
-				// into a verdict.
-				continue
-			}
-			// The review goroutine died with the process (or lost its host).
-			// Give a live verifier run time to finish, then publish a retryable
-			// review failure instead of leaving the direction in reviewing forever.
-			if reviewPhaseLive(s.o.Store, in.ID) || now.Sub(in.UpdatedAt) < reviewPhaseGrace {
-				continue
-			}
-			// The interrupted phase still owed these conclusions. Record them,
-			// otherwise a retry run that declares nothing new would flip
-			// review_failed to done without re-reviewing anything.
-			pending := unreviewedConclusionIDs(s.o.Store, in.ID)
-			failedFacts := mergeFactIDs(s.o.Store, in.ReviewFailedFacts, pending)
-			_, applied, err := s.o.Store.UpdateIntentIfCurrent(in.ID, model.StatusReviewing, in.RunID, func(i *model.Intent) {
-				i.Status = model.StatusReviewFailed
-				i.Hold = false
-				i.Wait = nil
-				i.ReviewFailedFacts = failedFacts
-				i.Notes = append(i.Notes, model.IntentNote{
-					At:   now,
-					Kind: model.IntentNoteReview,
-					Text: "复核阶段中断：进程退出或复核宿主丢失；请重试原意图",
-				})
-			})
-			if err != nil {
-				log.Printf("watchdog: 对账复核中的意图 %s 失败：%v", in.ID, err)
-				continue
-			}
-			if applied {
-				log.Printf("watchdog: 意图 %s 的复核阶段已中断，标记 review_failed（%d 条未核验结论待重试）", in.ID, len(failedFacts))
-				go s.o.AfterSettle(in.ID, in.RunID, model.RunDone)
-				s.o.WakeDecider("review_recovered")
-				if s.o.Pump != nil {
-					s.o.Pump()
-				}
-			}
-			continue
-		}
 		if in.Status != model.StatusRunning {
 			continue
 		}
@@ -1039,116 +926,21 @@ func (s *Service) ReapDanglingIntents() {
 			continue
 		}
 
-		status := model.StatusFailed
-		_, applied, err := s.o.Store.UpdateIntentIfCurrent(in.ID, in.Status, in.RunID, func(i *model.Intent) {
-			switch run.Status {
-			case model.RunDone:
-				status = model.StatusDone
-			case model.RunCanceled:
-				status = model.StatusPending
-			}
-			// Derive wait/stop semantics from the current row under the lock:
-			// either may have changed since the sweep inspected the direction.
-			heldCancel := run.Status == model.RunCanceled && (i.Aborted || model.CancelHoldsIntent(run.CancelCause))
-			if heldCancel {
-				status, i.Hold, i.Wait = model.StatusFailed, true, nil
-				// The crash may have happened before the stop path stamped the
-				// actor (or the row predates HeldBy). Derive the two causes that
-				// can only come from one actor so the restart rule still works.
-				if i.HeldBy == "" {
-					switch run.CancelCause {
-					case model.CancelCauseOperator:
-						i.HeldBy = model.HoldActorOperator
-					case model.CancelCauseModelStall:
-						i.HeldBy = model.HoldActorWatchdog
-					case model.CancelCauseWorkerKill:
-						i.HeldBy = model.HoldActorWorker
-					}
-				}
-			} else if i.Wait != nil {
-				status = model.StatusWaiting
-			}
-			i.Status = status
-			i.ClaimedBy = ""
-			if status == model.StatusPending || heldCancel {
-				// The same rule as finish: our cancellation is not an attempt.
-				uncountAttempt(i)
-			} else if status != model.StatusWaiting {
-				i.Hold = false
-			}
-		})
+		// The crash sweep owns no mapping of its own: the run's recorded
+		// outcome settles through the same table finish uses, so a recovered
+		// row cannot disagree with a normally settled one. At startup this
+		// ordering is guaranteed by Recover (cmd/saker/hub.go runs srv.Recover()
+		// before go srv.Watch(ctx)): RecoverHandoffs runs first and parks a
+		// direction with an interrupted handoff operation, so by the time the
+		// patrol started here sees one it is already parked, not running.
+		outcome, err := s.o.Store.SettleIntentForRun(in.ID, in.RunID, run.Status, run.CancelCause)
 		if err != nil {
 			log.Printf("watchdog: 对账意图 %s 失败：%v", in.ID, err)
 			continue
 		}
-		if !applied {
-			continue
-		}
-		log.Printf("watchdog: 意图 %s 是 running，但 run %s 已是 %s；对账为 %s", in.ID, in.RunID, run.Status, status)
-		// This is Finish's crash-recovery half. The run already reached RunDone,
-		// so its declared conclusions must pass the same fixed review before the
-		// direction is done; the review phase owns the settlement wake now, and
-		// publishing done here would bypass the gate Finish enforces.
-		if status == model.StatusDone && s.o.ReviewAfterRun != nil && s.o.ReviewAfterRun(in.ID, run.ID) {
-			continue
-		}
+		log.Printf("watchdog: 意图 %s 是 running，但 run %s 已是 %s；对账为 %s", in.ID, in.RunID, run.Status, outcome.Status)
 		s.o.WakeDecider("watchdog")
 	}
-}
-
-// Apply recovery only to the run and state inspected by the sweep. Dispatch,
-// handoff and cancellation may replace either before the store lock is taken.
-func reviewPhaseLive(st interface {
-	Runs() []model.Run
-}, intentID string) bool {
-	for _, r := range st.Runs() {
-		if r.Purpose == "verifier" && r.IntentID == intentID && r.Status == model.RunRunning {
-			return true
-		}
-	}
-	return false
-}
-
-// unreviewedConclusionIDs is the direction's declared, still-unproven vuln/cred
-// set: the conclusions a fixed review phase owes at settlement. The API keeps the
-// same rule for its settlement review set (settlementReviewFacts); this copy
-// exists because the lifecycle service reconciles a dead phase without the API.
-func unreviewedConclusionIDs(st *store.Store, intentID string) []string {
-	ids := []string{}
-	if st == nil {
-		return ids
-	}
-	for _, f := range st.ListFacts(intentID, 0) {
-		if f.IntentID != intentID || f.Status != "unverified" || f.Origin == model.OriginDerived {
-			continue
-		}
-		switch f.Kind {
-		case "vuln", "cred":
-			ids = append(ids, f.ID)
-		}
-	}
-	sort.Strings(ids)
-	return ids
-}
-
-// mergeFactIDs keeps the existing unresolved ids that still resolve and adds the
-// fresh set, deduplicated and sorted: recovery preserves what an earlier
-// review_failed phase recorded and appends what the dead phase still owed.
-func mergeFactIDs(st *store.Store, existing, fresh []string) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, id := range append(append([]string{}, existing...), fresh...) {
-		if seen[id] {
-			continue
-		}
-		if _, ok := st.FactByID(id); !ok {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func (s *Service) recoverInterruptedIntent(in model.Intent, uncount bool) (model.Intent, bool, error) {

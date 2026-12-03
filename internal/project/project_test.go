@@ -281,8 +281,7 @@ func TestMaxRunsOverridePersists(t *testing.T) {
 
 // verify_auto is retired. A manifest that still carries it must keep loading —
 // no error, no migration — and the value must survive an unrelated save
-// untouched, so an old engagement is never silently rewritten. Nothing reads it:
-// the review policy comes from the premise policy alone.
+// untouched, so an old engagement is never silently rewritten. Nothing reads it.
 func TestLegacyVerifyAutoManifestIsParsedAndIgnored(t *testing.T) {
 	root := t.TempDir()
 	m, err := Open(root)
@@ -322,8 +321,8 @@ func TestLegacyVerifyAutoManifestIsParsedAndIgnored(t *testing.T) {
 	if got == nil {
 		t.Fatal("project disappeared after reload")
 	}
-	if got.PremisePolicyView() != PremisePolicyVerifiedOnly {
-		t.Fatalf("retired verify_auto changed the review policy: %q", got.PremisePolicyView())
+	if got.VerifyAuto == nil || !*got.VerifyAuto {
+		t.Fatalf("retired verify_auto did not survive the reload: %+v", got.VerifyAuto)
 	}
 
 	// An unrelated save rewrites the manifest. It must carry the legacy value
@@ -473,5 +472,63 @@ func TestOpenSkipsProjectWithoutSQLiteWithoutCreatingEmptyLedger(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != string(original) {
 		t.Fatal("old project changed")
+	}
+}
+
+// The manifest carries no premise_policy: the concept is gone, and a fresh
+// engagement must not write a key no reader interprets. A legacy manifest that
+// still carries the key keeps loading — the unknown field is ignored — until its
+// next save rewrites the manifest without it.
+func TestManifestHasNoPremisePolicyKey(t *testing.T) {
+	root := t.TempDir()
+	m, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := m.Create("policy-free", "acme.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(p.Dir, ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest["premise_policy"]; ok {
+		t.Fatalf("a fresh manifest still writes premise_policy: %v", manifest)
+	}
+	// A legacy manifest loads unchanged and an unrelated save drops the key.
+	manifest["premise_policy"] = "verified_only"
+	legacy, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(p.Dir, ManifestFile)
+	if err := os.WriteFile(path, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(root)
+	if err != nil {
+		t.Fatalf("a legacy manifest must still load: %v", err)
+	}
+	if reopened.Get(p.ID) == nil {
+		t.Fatal("legacy project was not loaded")
+	}
+	if err := reopened.SetScope(p.ID, "still here"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(after, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := saved["premise_policy"]; ok {
+		t.Fatalf("the save rewrote premise_policy instead of dropping it: %v", saved)
 	}
 }

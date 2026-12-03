@@ -152,7 +152,7 @@ func TestResumeArchivesTheBriefItActuallyCarried(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume brief missing: %v", err)
 	}
-	for _, want := range []string{continuationBriefHeader, "## 续话", "## 交接（必做）"} {
+	for _, want := range []string{continuationBriefHeader, "## 续话", "## 事实写入"} {
 		if !strings.Contains(string(archived), want) {
 			t.Fatalf("resume brief lacks %q:\n%s", want, archived)
 		}

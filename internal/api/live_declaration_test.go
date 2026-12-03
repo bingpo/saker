@@ -182,8 +182,8 @@ func TestLiveCorrectionInvalidatesAnInflightReview(t *testing.T) {
 	stop := s.watchFacts(context.Background(), in.ID, work, run.ID)
 	waitFor(t, 5*time.Second, func() bool { return len(st.ListFacts(in.ID, 10)) == 1 })
 	fact := findFactByTitle(t, st, in.ID, "会被复核的结论")
-	if fact.Status != "unverified" {
-		t.Fatalf("fresh live fact status = %q", fact.Status)
+	if fact.Withdrawn() {
+		t.Fatalf("fresh live fact is already withdrawn: %+v", fact)
 	}
 
 	// A review needs material to replay: the live row gains one before it is
@@ -229,7 +229,7 @@ func TestLiveCorrectionInvalidatesAnInflightReview(t *testing.T) {
 		t.Fatal("review did not finish")
 	}
 	got, _ := st.FactByID(fact.ID)
-	if got.Status != "unverified" || got.Summary != "更正后的断言" {
+	if got.Withdrawn() || got.Summary != "更正后的断言" {
 		t.Fatalf("stale verdict was applied: %+v", got)
 	}
 }

@@ -26,12 +26,12 @@ func TestCompleteGoalRequiresEvidence(t *testing.T) {
 	}
 }
 
-// A receipt's citations are its proof: citing an unproven observation next to a
-// proven one would smuggle it into the page as "basis" (D97).
+// A receipt's citations are its proof: citing an evidence-free observation next
+// to an evidenced one would smuggle it into the page as "basis" (D97).
 func TestCompleteGoalRejectsCitationWithoutEvidence(t *testing.T) {
 	st := newStore(t)
 	ev, _ := st.AddEvidence(model.Evidence{Name: "p.txt", URI: "p.txt"})
-	proven, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "有证据", Status: "verified", EvidenceIDs: []string{ev.ID}})
+	proven, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "有证据", EvidenceIDs: []string{ev.ID}})
 	guess, _ := st.AddFact(model.Fact{Kind: "note", Title: "只是观察"})
 	g, _ := st.AddGoal(model.Goal{Statement: "覆盖认证面"})
 	if _, err := CompleteGoal(st, g.ID, []string{proven.ID, guess.ID}, "范围已覆盖"); err == nil || !strings.Contains(err.Error(), guess.ID) {
@@ -51,24 +51,29 @@ func TestCompleteGoalRequiresReason(t *testing.T) {
 	}
 }
 
-// D66's "cited vuln/cred needs a verified fact" gate is revoked (D97): the
-// commander judges the goal against its own statement + quantified target, and
-// verification stays the report's delivery gate. The engine must not turn that
-// judgement into a count.
-func TestCompleteGoalRejectsUnverifiedCitation(t *testing.T) {
+// T9: A fact with original evidence can stamp a goal as completed; no review
+// record is required, because reviews are records and gate nothing here.
+func TestCompleteGoalAcceptsUnreviewedCitationWithEvidence(t *testing.T) {
 	st := newStore(t)
 	ev, _ := st.AddEvidence(model.Evidence{Name: "p.txt", URI: "p.txt"})
-	f, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "未复核但有实测", Status: "unverified", EvidenceIDs: []string{ev.ID}})
+	f, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "未复核但有实测", EvidenceIDs: []string{ev.ID}})
 	g, _ := st.AddGoal(model.Goal{Statement: "拿到 shell", QuantifiedTarget: "口径：认证面有一条实测结论"})
-	if _, err := CompleteGoal(st, g.ID, []string{f.ID}, "未复核结论不能直接盖章"); err == nil {
-		t.Fatal("unverified citation accepted as completion proof")
+	pinned, err := CompleteGoal(st, g.ID, []string{f.ID}, "已有实测与原始证据，目标达成")
+	if err != nil {
+		t.Fatalf("unreviewed citation with evidence rejected: %v", err)
+	}
+	if !pinned.Met {
+		t.Fatal("goal was not marked met")
 	}
 }
 
-func TestCompleteGoalPinsVerifiedVulnWithReceipt(t *testing.T) {
+// A pass record does not change the fact, so the receipt's rules are exactly
+// "exists, not withdrawn, has evidence": the review changes neither the
+// admitted set nor the pinned claim version.
+func TestCompleteGoalPinsVulnWithReceipt(t *testing.T) {
 	st := newStore(t)
 	ev, _ := st.AddEvidence(model.Evidence{Name: "p.txt", URI: "p.txt"})
-	f, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "已复核", Status: "unverified", EvidenceIDs: []string{ev.ID}})
+	f, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "已复核", EvidenceIDs: []string{ev.ID}})
 	if _, err := st.ReviewFact(model.Review{FactID: f.ID, Verdict: "pass", VerifierRun: "run-test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +84,9 @@ func TestCompleteGoalPinsVerifiedVulnWithReceipt(t *testing.T) {
 	}
 	if !pinned.Met || pinned.EvidenceID != ev.ID {
 		t.Fatalf("goal = %+v", pinned)
+	}
+	if pinned.FromClaimVersions[f.ID] != f.ClaimVersion {
+		t.Fatalf("receipt pinned v%d, want the reviewed assertion v%d", pinned.FromClaimVersions[f.ID], f.ClaimVersion)
 	}
 	if pinned.Note != "复核通过：验证码可跳过，实测可反复试口令" || len(pinned.From) != 1 || pinned.From[0] != f.ID {
 		t.Fatalf("receipt = %+v", pinned)

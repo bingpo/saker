@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kksty/saker/internal/executor"
+	"github.com/kksty/saker/internal/ledger"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
@@ -20,6 +22,10 @@ import (
 type harness struct {
 	svc   *Service
 	store *store.Store
+	// intent/runID pin the fixture direction the most recent test built; tests
+	// that build several use their own locals.
+	intent model.Intent
+	runID  string
 
 	closing       atomic.Bool
 	paused        atomic.Bool
@@ -30,7 +36,6 @@ type harness struct {
 	maxWorkers    int
 	instanceLock  *sync.Mutex
 	globalRunning func() int
-	blocked       []string
 	profileErr    error
 	planErr       error
 	browserActive atomic.Int64
@@ -62,10 +67,9 @@ func newHarness(t *testing.T, configure ...func(*harness)) *harness {
 	options := Options{
 		Store: st,
 		Gates: Gates{
-			Closing:       &h.closing,
-			Paused:        &h.paused,
-			Deleting:      &h.deleting,
-			ReviewsPaused: &h.reviewsPaused,
+			Closing:  &h.closing,
+			Paused:   &h.paused,
+			Deleting: &h.deleting,
 		},
 		ProjectLimit:       func() int { return h.projectLimit },
 		RunningIntentCount: h.runningIntentCount,
@@ -78,7 +82,6 @@ func newHarness(t *testing.T, configure ...func(*harness)) *harness {
 		},
 		InstanceDispatch: func() *sync.Mutex { return h.instanceLock },
 
-		BlockedPremises: func(model.Intent) []string { return h.blocked },
 		PlanRun: func(in model.Intent, continuedFrom string) (model.Run, string, error) {
 			if h.planErr != nil {
 				return model.Run{}, "", h.planErr
@@ -252,17 +255,6 @@ func TestStartRefusesProjectInstanceAndProfileCapacity(t *testing.T) {
 	})
 }
 
-func TestStartRefusesBlockedPremisesBeforeClaiming(t *testing.T) {
-	h := newHarness(t, func(h *harness) { h.blocked = []string{"f_1（不存在）"} })
-	in := h.createIntent(t, "前提意图")
-	if _, err := h.svc.Start(in.ID, "", "", false, false, ""); err == nil || !strings.Contains(err.Error(), "前提事实不成立") {
-		t.Fatalf("blocked premise error = %v", err)
-	}
-	if runs := h.store.Runs(); len(runs) != 0 {
-		t.Fatal("blocked premise created a run")
-	}
-}
-
 func TestStaleRunCannotCancelOrSettleANewerHolder(t *testing.T) {
 	h := newHarness(t)
 	in := h.createIntent(t, "换手意图")
@@ -315,7 +307,7 @@ func TestStaleRunCannotCancelOrSettleANewerHolder(t *testing.T) {
 	waitChan(t, h.stopped, "second dispatch to stop")
 }
 
-func TestExplicitlyCanceledRunSettlesFailedAndHeld(t *testing.T) {
+func TestExplicitlyCanceledRunSettlesParked(t *testing.T) {
 	h := newHarness(t)
 	in := h.createIntent(t, "人工取消意图")
 	runID, err := h.svc.Start(in.ID, "", "", false, false, "")
@@ -327,15 +319,15 @@ func TestExplicitlyCanceledRunSettlesFailedAndHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitChan(t, h.stopped, "dispatch to stop")
-	// The dispatcher settled the canceled run before unregistering; the explicit
-	// stop path must hold the direction rather than leave it pending.
+	// The dispatcher settled the canceled run before unregistering; a cancel is
+	// a stop decision, so the direction settles parked, not pending.
 	settled := waitChan(t, h.settled, "settlement")
 	if settled != in.ID {
 		t.Fatalf("settled intent = %s", settled)
 	}
 	got, _ := h.store.GetIntent(in.ID)
-	if got.Status != model.StatusFailed || !got.Hold {
-		t.Fatalf("explicit cancel settled = %+v, want failed+hold", got)
+	if got.Status != model.StatusParked || got.StoppedBy != model.StopActorOperator {
+		t.Fatalf("explicit cancel settled = %+v, want parked by operator", got)
 	}
 	if got.Attempts != 0 {
 		t.Fatalf("attempts = %d, want the cancellation uncounted", got.Attempts)
@@ -365,6 +357,120 @@ func TestDoneRunSettlesWithoutCancelCause(t *testing.T) {
 	run, ok := h.store.GetRun(runID)
 	if !ok || run.Status != model.RunDone || run.CancelCause != "" || run.Events != 3 || run.DeclaredFacts != 2 {
 		t.Fatalf("done run = %+v", run)
+	}
+}
+
+// Structured declarations commit while the run is live, so a run that declared
+// everything through the structured entry settles with declared==0 from the file
+// channel. Before the fix Finish wrote that 0 over the run row, and every
+// surface reading declared_facts showed an empty handoff for exactly the runs
+// that produced the most. Boundary: the settled value is the larger of the file
+// count and the ledger rows attributed to this run, so a file-channel-only run
+// keeps its old number and an empty run still settles at 0.
+func TestFinishCountsStructuredDeclaredFacts(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.dispatchOverride = func(ctx context.Context, in model.Intent, runID string) {
+			ing := &ledger.Ingestor{Store: h.store}
+			for _, id := range []string{"a08-first", "a08-second"} {
+				df := ledger.DeclaredFact{
+					Kind:          "note",
+					Title:         "结构化声明" + id,
+					DeclarationID: id,
+					DeclaredByRun: runID,
+				}
+				if _, _, _, err := ing.DeclareStructured(runID, in.ID, "", "", df); err != nil {
+					t.Errorf("structured declare %s: %v", id, err)
+				}
+			}
+			h.svc.Finish(runID, in.ID, model.RunDone, "completed", executor.Result{Events: 1}, 0)
+		}
+	})
+	in := h.createIntent(t, "结构化声明意图")
+	if _, err := h.svc.Start(in.ID, "", "", false, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	runID := waitChan(t, h.started, "dispatch")
+	waitChan(t, h.stopped, "dispatch to return")
+	waitFor(t, "intent done", func() bool {
+		got, ok := h.store.GetIntent(in.ID)
+		return ok && got.Status == model.StatusDone
+	})
+	run, ok := h.store.GetRun(runID)
+	if !ok {
+		t.Fatal("run missing")
+	}
+	if run.DeclaredFacts != 2 {
+		t.Fatalf("declared_facts = %d, want the 2 structured declarations counted", run.DeclaredFacts)
+	}
+}
+
+// The evaluator's verdict rides the run row so a reader can tell "the executor
+// stopped and the evaluator asked for another round" from "still working"
+// without re-parsing the run log's status text. Before the fix only the round
+// counters were structured; the pass/fail and its reason lived in LastState.
+// Boundary: a run the evaluator never judged keeps EvalPass nil and the fields
+// out of the JSON — nil is "no verdict", never "failed".
+func TestFinishRecordsEvaluatorVerdict(t *testing.T) {
+	pass := true
+	h := newHarness(t, func(h *harness) {
+		h.dispatchOverride = func(ctx context.Context, in model.Intent, runID string) {
+			h.svc.Finish(runID, in.ID, model.RunDone, "completed", executor.Result{
+				EvalPass: &pass, EvalReason: "还有明确没试的路",
+			}, 0)
+		}
+	})
+	in := h.createIntent(t, "带评估意图")
+	if _, err := h.svc.Start(in.ID, "", "", false, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	runID := waitChan(t, h.started, "dispatch")
+	waitChan(t, h.stopped, "dispatch to return")
+	run, ok := h.store.GetRun(runID)
+	if !ok {
+		t.Fatal("run missing")
+	}
+	if run.EvalPass == nil || !*run.EvalPass || run.EvalReason != "还有明确没试的路" {
+		t.Fatalf("verdict = %+v / %q, want pass=true with the reason", run.EvalPass, run.EvalReason)
+	}
+	b, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"eval_pass":true`, `"eval_reason":"还有明确没试的路"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("run JSON missing %s: %s", want, b)
+		}
+	}
+}
+
+// A run without a verdict must not look judged: EvalPass stays nil and omitempty
+// keeps both fields out of the JSON, so an absent verdict cannot be read back as
+// a failure.
+func TestFinishWithoutVerdictLeavesEvalFieldsAbsent(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.dispatchOverride = func(ctx context.Context, in model.Intent, runID string) {
+			h.svc.Finish(runID, in.ID, model.RunDone, "completed", executor.Result{}, 0)
+		}
+	})
+	in := h.createIntent(t, "无评估意图")
+	if _, err := h.svc.Start(in.ID, "", "", false, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	runID := waitChan(t, h.started, "dispatch")
+	waitChan(t, h.stopped, "dispatch to return")
+	run, ok := h.store.GetRun(runID)
+	if !ok {
+		t.Fatal("run missing")
+	}
+	if run.EvalPass != nil || run.EvalReason != "" {
+		t.Fatalf("no-verdict run recorded %+v / %q, want nil and empty", run.EvalPass, run.EvalReason)
+	}
+	b, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "eval_pass") || strings.Contains(string(b), "eval_reason") {
+		t.Fatalf("absent verdict still appears in JSON: %s", b)
 	}
 }
 
@@ -416,19 +522,46 @@ func TestPurposeAndReviewRunsHaveDistinctCancellationScopes(t *testing.T) {
 		t.Fatalf("purpose cause = %q", cause)
 	}
 
-	// The review switch stops only reviews.
-	if n := h.svc.CancelReviewsWithCause(model.CancelCauseReviewPause, "复核暂停"); n != 1 {
-		t.Fatalf("reviews canceled = %d, want 1", n)
+	// CancelAllWithCause stops live verifier runs as well (shutdown/delete).
+	if n := h.svc.CancelAllWithCause(model.CancelCauseRestart, "重启"); n != 1 {
+		t.Fatalf("runs canceled = %d, want 1", n)
 	}
 	if reviewCtx.Err() == nil {
-		t.Fatal("review run survived the review switch")
+		t.Fatal("review run survived CancelAllWithCause")
 	}
-	if cause := releaseReview(); cause != model.CancelCauseReviewPause {
+	if cause := releaseReview(); cause != model.CancelCauseRestart {
 		t.Fatalf("review cause = %q", cause)
 	}
-	// Unregistering twice must not duplicate or lose the cause.
-	if again := releaseReview(); again != model.CancelCauseReviewPause {
+	if again := releaseReview(); again != model.CancelCauseRestart {
 		t.Fatalf("second unregister = %q", again)
+	}
+}
+
+// T1: A successful run settles the intent directly to done with no reviewing
+// phase in the ledger.
+func TestFinishSettlesDirectlyToDoneWithoutReviewing(t *testing.T) {
+	h := newHarness(t)
+	in, err := h.store.CreateIntent(model.Intent{Title: "direct done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := h.store.AddRun(model.Run{IntentID: in.ID, Status: model.RunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateIntent(in.ID, func(i *model.Intent) {
+		i.Status = model.StatusRunning
+		i.RunID = run.ID
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.Finish(run.ID, in.ID, model.RunDone, "completed", executor.Result{}, 0)
+	got, ok := h.store.GetIntent(in.ID)
+	if !ok {
+		t.Fatal("intent missing")
+	}
+	if got.Status != model.StatusDone {
+		t.Fatalf("intent status = %q, want %q", got.Status, model.StatusDone)
 	}
 }
 

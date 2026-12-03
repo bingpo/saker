@@ -28,7 +28,6 @@ const done = {
   done_note: '执行者已拿到 shell，run 收口失败但证据齐全',
   done_fact_ids: ['f_shell', 'f_priv'],
   done_fact_claims: { f_shell: 1, f_priv: 2 },
-  done_fact_statuses: { f_shell: 'verified', f_priv: 'unverified' },
   done_run_ids: ['r_9f2'],
   done_at: '2026-11-25T01:30:00Z',
 }
@@ -37,7 +36,7 @@ test('a commander-declared completion is labelled as one, with note, versions an
   const html = render({ ...done, done_declared_by: 'commander' })
   assert.match(html, /指挥官判定完成/)
   assert.match(html, /说明：执行者已拿到 shell/)
-  assert.match(html, /证据事实：f_shell（断言 v1 \/ 已核验），f_priv（断言 v2 \/ 未核验）/)
+  assert.match(html, /证据事实：f_shell（断言 v1），f_priv（断言 v2）/)
   assert.match(html, /证据运行：r_9f2/)
 })
 
@@ -52,7 +51,7 @@ test('a receipt whose claim moved is marked stale while its original note stays'
   })
   assert.match(html, /操作员判定完成 · 依据已变/)
   assert.match(html, /依据已变化：f_shell/)
-  assert.match(html, /证据事实：f_shell（断言 v1 \/ 已核验）/)
+  assert.match(html, /证据事实：f_shell（断言 v1）/)
   assert.match(html, /warning/)
 })
 

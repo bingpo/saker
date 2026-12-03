@@ -1,24 +1,26 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/kksty/saker/internal/model"
 )
 
-// reviewsOffGoalFixture is the deadlock case from 2026-11-25: one unverified
-// vuln fact with an evidence file and one open goal, reviews switched off. No
-// verdict can ever arrive, so completion must not demand one — otherwise the
-// project can never be closed and the operator's manual stamp is blocked by the
-// same gate.
-func reviewsOffGoalFixture(t *testing.T, reviewsOff bool, factStatus string) (*Server, *http.ServeMux, *model.Goal) {
+// reviewsOffGoalFixture is the deadlock case from 2026-11-25: one vuln fact
+// with an evidence file and one open goal, reviews switched off. A review is an
+// append-only record now, so no record can ever arrive — completion must not
+// demand one, otherwise the project can never be closed and the operator's
+// manual stamp is blocked by the same gate.
+func reviewsOffGoalFixture(t *testing.T, _ bool, withdrawn bool) (*Server, *http.ServeMux, *model.Goal) {
 	t.Helper()
 	s, _, st := newCommanderServer(t)
 	s.Project = nil
-	s.SetReviewsDisabled(reviewsOff)
 	mux := http.NewServeMux()
 	s.Register(mux)
 
@@ -27,8 +29,8 @@ func reviewsOffGoalFixture(t *testing.T, reviewsOff bool, factStatus string) (*S
 	if err != nil {
 		t.Fatal(err)
 	}
-	if factStatus != "" {
-		if _, err := st.UpdateFact(f.ID, func(x *model.Fact) { x.Status = factStatus }); err != nil {
+	if withdrawn {
+		if _, err := st.WithdrawFact(f.ID, "operator", "", "撤回"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -39,11 +41,10 @@ func reviewsOffGoalFixture(t *testing.T, reviewsOff bool, factStatus string) (*S
 	return s, mux, &g
 }
 
-// The commander's evidence-gated complete must work when reviews are off: the
-// cited facts cannot have proofs, and requiring one would make the goal
-// un-stampable for as long as reviews stay disabled.
-func TestCommanderCompletesGoalWhenReviewsAreDisabled(t *testing.T) {
-	s, mux, g := reviewsOffGoalFixture(t, true, "")
+// The commander's evidence-gated complete accepts a fact whose only record is
+// its evidence: no review record is required.
+func TestCommanderCompletesGoalWithUnreviewedFacts(t *testing.T) {
+	s, mux, g := reviewsOffGoalFixture(t, true, false)
 	run, err := s.Store.AddRun(model.Run{Purpose: "commander", Node: "local"})
 	if err != nil {
 		t.Fatal(err)
@@ -60,29 +61,9 @@ func TestCommanderCompletesGoalWhenReviewsAreDisabled(t *testing.T) {
 	}
 }
 
-// With reviews on the verdict gate still applies: an unverified finding cannot
-// close the project.
-func TestCommanderCompleteStillRefusesUnverifiedWhenReviewsAreOn(t *testing.T) {
-	s, mux, g := reviewsOffGoalFixture(t, false, "")
-	run, err := s.Store.AddRun(model.Run{Purpose: "commander", Node: "local"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := `{"from":["` + goalFactID(t, s) + `"],"note":"未复核也想盖章"}`
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, commanderStampRequest(http.MethodPost, "/api/goals/"+g.ID+"/complete", body, run.ID))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("commander complete with reviews on = %d %s", rec.Code, rec.Body.String())
-	}
-	if goalByIDFromStore(t, s, g.ID).Met {
-		t.Fatal("unverified fact closed the goal while reviews are on")
-	}
-}
-
-// Dropping the verdict gate must not drop the other premises: a withdrawn fact
-// stays unusable even with reviews off.
-func TestWithdrawnFactStillBlocksCompletionWhenReviewsAreOff(t *testing.T) {
-	s, mux, g := reviewsOffGoalFixture(t, true, "withdrawn")
+// A withdrawn fact stays unusable for goal completion.
+func TestWithdrawnFactStillBlocksCompletion(t *testing.T) {
+	s, mux, g := reviewsOffGoalFixture(t, true, true)
 	run, err := s.Store.AddRun(model.Run{Purpose: "commander", Node: "local"})
 	if err != nil {
 		t.Fatal(err)
@@ -98,11 +79,10 @@ func TestWithdrawnFactStillBlocksCompletionWhenReviewsAreOff(t *testing.T) {
 	}
 }
 
-// The operator's manual pin is the documented way out when the session cannot
-// cite a proof. The console sends only the evidence row, so an empty from must
-// be accepted while reviews are off.
-func TestOperatorManualMetWorksWhenReviewsAreDisabled(t *testing.T) {
-	s, mux, g := reviewsOffGoalFixture(t, true, "")
+// The operator's manual pin accepts an evidence row with an empty from list
+// even when the project's facts are unverified.
+func TestOperatorManualMetWorksWithUnreviewedFacts(t *testing.T) {
+	s, mux, g := reviewsOffGoalFixture(t, true, false)
 	body := `{"evidence_id":"` + goalEvidenceID(t, s, g.ID) + `","note":"操作员核对原始响应后确认"}`
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/goals/"+g.ID+"/met", strings.NewReader(body)))
@@ -115,17 +95,67 @@ func TestOperatorManualMetWorksWhenReviewsAreDisabled(t *testing.T) {
 	}
 }
 
-// With reviews on the operator's pin still has to cite facts: the manual stamp
-// is not a way around the verdict gate.
-func TestOperatorManualMetStillRequiresFactsWhenReviewsAreOn(t *testing.T) {
-	s, mux, g := reviewsOffGoalFixture(t, false, "")
-	body := `{"evidence_id":"` + goalEvidenceID(t, s, g.ID) + `","note":"复核开着，但仍不引用事实"}`
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/goals/"+g.ID+"/met", strings.NewReader(body)))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("operator met with reviews on = %d %s", rec.Code, rec.Body.String())
+// The completion receipt rule is unchanged by the premise-gate removal: a goal
+// may only be closed on facts that exist, stand, are assertions rather than
+// notes, and carry their own evidence with intact originals.
+func TestCompletionStillRefusesUnsupportableFacts(t *testing.T) {
+	s, p := newBindingServer(t)
+	st := p.Store
+	ev := addEvidenceFile(t, st, s.CaseRoot, "in_1/p.txt", "p.txt", "text/plain", []byte("proof"))
+	run, err := st.AddRun(model.Run{Purpose: "commander", Node: "local"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if goalByIDFromStore(t, s, g.ID).Met {
-		t.Fatal("operator closed the goal without citing facts while reviews are on")
+
+	withdrawn, err := st.AddFact(model.Fact{Kind: "vuln", Title: "被撤回的结论", EvidenceIDs: []string{ev.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WithdrawFact(withdrawn.ID, "operator", "", "撤回"); err != nil {
+		t.Fatal(err)
+	}
+	note, err := st.AddFact(model.Fact{Kind: "note", Title: "一段线索", EvidenceIDs: []string{ev.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := st.AddFact(model.Fact{Kind: "vuln", Title: "没有证据的结论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered, err := st.AddFact(model.Fact{Kind: "vuln", Title: "原件被改过的结论", EvidenceIDs: []string{ev.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.CaseRoot, "in_1", "p.txt"), []byte("rewritten"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		from []string
+	}{
+		{"withdrawn fact", []string{withdrawn.ID}},
+		{"note fact", []string{note.ID}},
+		{"fact without evidence", []string{bare.ID}},
+		{"fact with a broken original", []string{tampered.ID}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := st.AddGoal(model.Goal{Statement: "目标：" + tc.name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := json.Marshal(map[string]any{"from": tc.from, "note": "证据覆盖目标"})
+			rec := httptest.NewRecorder()
+			mux2 := http.NewServeMux()
+			s.Register(mux2)
+			mux2.ServeHTTP(rec, commanderStampRequest(http.MethodPost, "/api/goals/"+g.ID+"/complete", string(body), run.ID))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s complete = %d %s, want 400", tc.name, rec.Code, rec.Body.String())
+			}
+			if goalByIDFromStore(t, s, g.ID).Met {
+				t.Fatalf("%s closed the goal", tc.name)
+			}
+		})
 	}
 }

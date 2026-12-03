@@ -5,7 +5,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 )
 
@@ -65,7 +64,7 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 	var routing *routeIndex
 	live := []model.Intent{}
 	for _, in := range s.db.Intents {
-		if !model.Settled(in.Status) && !in.Hold && !in.Aborted {
+		if !model.Settled(in.Status) && in.StoppedBy == "" && in.StoppedReason == "" {
 			live = append(live, in)
 		}
 	}
@@ -96,11 +95,17 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 				}
 			}
 			add("goal:"+c.ID, c, "goal_changed", "目标或完成证明发生变化", "")
+		case "document":
+			// The start point and the built-in constraints are the operator's
+			// words. Nothing runs "for" a document, so no intent can consume this
+			// change locally: counting it as a local event meant an edit reached
+			// the commander only when some other event happened to buy a round.
+			add("document:"+c.ID, c, "document_changed", "项目文档原文发生变化："+documentLabel(c.ID), "")
 		case "instruction":
 			add("instruction:"+c.ID, c, "instruction_changed", "操作员的持久约束发生变化", "")
 		case "intent":
 			in := r.value.(model.Intent)
-			if in.Status == model.StatusDone || in.Status == model.StatusFailed || in.Status == model.StatusReviewFailed || in.Status == model.StatusParked {
+			if model.Settled(in.Status) {
 				detail := "意图已结束，没有局部承接者；需要全局判断"
 				if in.Status == model.StatusParked {
 					// A parked direction is not an open to-do. Carry its own reason
@@ -113,30 +118,40 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 					detail += "；需要判断是否重开或换路"
 				}
 				add("intent:"+in.ID, c, "unowned_result", detail, in.ID)
-			} else if in.Status == model.StatusPending && !in.Hold && in.Wait == nil {
+			} else if in.Status == model.StatusPending && in.StoppedBy == "" && in.StoppedReason != "" {
+				// A direction whose last run failed has no holder — the run that
+				// owned it is over. State the facts and carry the recorded
+				// failure verbatim; what to do next is the round's judgement.
+				detail := "意图上一轮运行失败，没有局部承接者；需要全局判断"
+				if reason := clipEventText(in.StoppedReason, 120); reason != "" {
+					detail += "。失败原因：" + reason
+				}
+				add("intent:"+in.ID, c, "unowned_result", detail, in.ID)
+			} else if in.Status == model.StatusPending && in.StoppedBy == "" && in.StoppedReason == "" && in.Wait == nil {
 				add("intent:"+in.ID, c, "unowned_work", "待推进意图没有局部承接者", in.ID)
 			} else {
 				out.Local++
 			}
 		case "fact":
 			f := r.value.(model.Fact)
-			// A review (or a corrected assertion) can clear the exact blocker a
-			// parked direction recorded. Signal it once here, before the
-			// local-consumption branches below: the premise may have been produced
-			// by a direction that is still running, and that must not swallow the
-			// parked direction's notice.
-			if f.Status == "verified" {
+			// A corrected assertion can clear the exact blocker a parked
+			// direction recorded: the fact stands again (present, not withdrawn
+			// or rejected), whatever its review state. Signal it once here,
+			// before the local-consumption branches below: the premise may have
+			// been produced by a direction that is still running, and that must
+			// not swallow the parked direction's notice.
+			if !f.Unusable() {
 				for _, parked := range s.db.Intents {
 					if parked.Status != model.StatusParked || !hasID(parked.ParkedPremiseFactIDs, f.ID) {
 						continue
 					}
-					if !parkedPremiseReady(parked, facts, s.db.Reviews) {
+					if !parkedPremiseReady(parked, facts) {
 						continue
 					}
 					reasons["parked:"+parked.ID] = AttentionReason{
 						Code: "parked_premise_ready", Kind: "intent", ID: parked.ID, IntentID: parked.ID,
 						Seq: c.Seq, Version: c.Version,
-						Detail: "停放意图的前提已复核通过，可重开或确认合并",
+						Detail: "停放意图的前提已更正，可重开或确认合并",
 					}
 				}
 			}
@@ -146,7 +161,7 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 				}
 			}
 			in, ok := intents[f.IntentID]
-			if ok && !model.Settled(in.Status) && !in.Hold && !in.Aborted {
+			if ok && !model.Settled(in.Status) && in.StoppedBy == "" && in.StoppedReason == "" {
 				out.Local++
 				continue
 			}
@@ -176,13 +191,9 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 	if !out.More {
 		out.Through = mem.Seq
 	}
-	// Explicit requests are already durable messages. Only queued messages may
-	// buy another round; unknown transport outcomes are never blindly replayed.
-	for _, m := range s.db.Messages {
-		if m.ToParticipantID == collab.CommanderID && m.Status == model.MessageQueued {
-			reasons["message:"+m.ID] = AttentionReason{Code: "direct_request", Kind: "message", ID: m.ID, Seq: m.Seq, Detail: "有明确发给指挥官的请求"}
-		}
-	}
+	// Explicit requests reach the commander through IOA: the hub's observer
+	// records a native_request reason for saved mail (below). There is no ledger
+	// message queue to scan here.
 	if d, ok := mem.Deliveries["commander"]; ok && deliveryDue(d, at) {
 		detail := "上一轮工作上下文尚未确认，保留原交付重试"
 		if d.Attempts > 0 {
@@ -205,11 +216,9 @@ func (s *Store) CommanderAttentionAt(at time.Time) AttentionBatch {
 	return out
 }
 
-// parkedPremiseReady reports whether every premise that blocked a parked
-// direction at park time is usable now. It uses the same assertion and proof
-// rules as the dispatch gate, without re-hashing original files: the signal is
-// "the blocker cleared", not a substitute for the final readiness check.
-func parkedPremiseReady(in model.Intent, facts map[string]model.Fact, reviews []model.Review) bool {
+// parkedPremiseReady reports whether every mounted fact that blocked a parked
+// direction at park time is present and not withdrawn or rejected now.
+func parkedPremiseReady(in model.Intent, facts map[string]model.Fact) bool {
 	if len(in.ParkedPremiseFactIDs) == 0 {
 		return false
 	}
@@ -218,14 +227,23 @@ func parkedPremiseReady(in model.Intent, facts map[string]model.Fact, reviews []
 		if !ok {
 			return false
 		}
-		if model.PremiseIssue(f, model.PremiseVerifiedOnly) != "" {
-			return false
-		}
-		if _, ok := model.CurrentProof(f, reviews); !ok {
+		if f.Unusable() {
 			return false
 		}
 	}
 	return true
+}
+
+// documentLabel names the project document behind a history row. An unknown
+// kind keeps its raw name: a mapping bug must stay visible, not be mislabeled.
+func documentLabel(kind string) string {
+	switch kind {
+	case DocumentScope:
+		return "起点"
+	case DocumentConstraints:
+		return "内置约束"
+	}
+	return kind
 }
 
 func hasID(ids []string, want string) bool {

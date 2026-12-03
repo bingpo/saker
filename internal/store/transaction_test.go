@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/kksty/saker/internal/model"
 )
@@ -34,16 +33,8 @@ func TestFailedLedgerWritesRestoreWholeCommittedState(t *testing.T) {
 				},
 				func() error { _, e := s.CreateIntent(model.Intent{Title: "phantom"}); return e },
 				func() error { _, e := s.AddFact(model.Fact{IntentID: parent.ID, Title: "phantom"}); return e },
-				func() error {
-					_, _, e := s.AddMessage(model.Message{Text: "phantom", FromParticipantID: "a", ToParticipantID: "b"})
-					return e
-				},
 				func() error { _, _, e := s.StartIntentRun(parent.ID, "local", "", model.Run{}); return e },
 				func() error { _, e := s.BeginHandoff(parent.ID, 0); return e },
-				func() error {
-					_, _, e := s.CreateProposal(proposalFixture("pr_phantom"))
-					return e
-				},
 			}
 			for i, mutate := range mutations {
 				if err := mutate(); err == nil {
@@ -110,7 +101,7 @@ func TestHandoffHasOneOwnerThroughSaveReleaseAndClaim(t *testing.T) {
 	if _, err := s.SaveHandoff(in.ID, 0, model.Handoff{}, "loser"); !errors.Is(err, ErrHandoffConflict) {
 		t.Fatalf("loser save=%v", err)
 	}
-	if err := s.ReleaseHandoffHold(in.ID, "loser", "loser"); !errors.Is(err, ErrHandoffConflict) {
+	if err := s.ReleaseHandoff(in.ID, "loser", "loser"); !errors.Is(err, ErrHandoffConflict) {
 		t.Fatalf("loser release=%v", err)
 	}
 	if _, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{}); !errors.Is(err, ErrHandoffConflict) {
@@ -120,14 +111,14 @@ func TestHandoffHasOneOwnerThroughSaveReleaseAndClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.Hold {
-		t.Fatal("loser released winner's hold")
+	if saved.HandoffOperation == "" {
+		t.Fatal("loser released winner's handoff operation")
 	}
 	if _, _, err := s.StartIntentRun(in.ID, "local", owner, model.Run{}); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ := s.GetIntent(in.ID)
-	if cur.HandoffOperation != "" || cur.Hold || cur.Attempts != 1 {
+	if cur.HandoffOperation != "" || cur.Attempts != 1 {
 		t.Fatalf("claim=%+v", cur)
 	}
 }
@@ -146,41 +137,12 @@ func TestInterruptedHandoffRecoveryRequiresExplicitRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur, _ := reopened.GetIntent(in.ID)
-	if cur.HandoffOperation != "" || !cur.Hold || cur.Status != model.StatusFailed {
+	if cur.HandoffOperation != "" || cur.Status != model.StatusParked ||
+		cur.StoppedBy != model.StopActorWatchdog || cur.StoppedReason == "" {
 		t.Fatalf("recovery=%+v", cur)
 	}
 }
 
-// A row claimed but never finished is not evidence that the bytes left. The
-// restart put it back on the queue with a [重投] marker, because a duplicate the
-// model can recognise is better than a message no path will ever deliver.
-func TestMessageDeliveryIsExclusiveAndRestartRequeues(t *testing.T) {
-	s := open(t)
-	m, _, _ := s.AddMessage(model.Message{FromParticipantID: "a", ToParticipantID: "b", Text: "hello"})
-	if _, ok, err := s.BeginMessageDelivery(m.ID); err != nil || !ok {
-		t.Fatalf("begin=%v %v", ok, err)
-	}
-	if _, ok, err := s.BeginMessageDelivery(m.ID); err != nil || ok {
-		t.Fatalf("duplicate=%v %v", ok, err)
-	}
-	if n, err := s.SweepQueued(time.Now().Add(48*time.Hour), time.Hour, 1); err != nil || n != 0 {
-		t.Fatalf("sweep=%d %v", n, err)
-	}
-	reopened, err := Open(s.Path())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopened.RecoverMessageDeliveries(); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := reopened.MessageByID(m.ID)
-	if got.Status != model.MessageQueued || got.Redeliveries != 1 {
-		t.Fatalf("recovery=%+v, want queued with one redelivery", got)
-	}
-	if pending := reopened.PendingFor("b"); len(pending) != 1 || pending[0].ID != m.ID {
-		t.Fatalf("recovery queue=%+v", pending)
-	}
-}
 
 func TestOldRunSettlementCannotConsumeHandoffWait(t *testing.T) {
 	for _, terminal := range []string{model.RunDone, model.RunCanceled, model.RunFailed} {
@@ -211,7 +173,7 @@ func TestOldRunSettlementCannotConsumeHandoffWait(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !saved.Hold || saved.Wait == nil || saved.Handoff.Wait.Operator.Response != "anonymous only" {
+			if saved.HandoffOperation == "" || saved.Wait == nil || saved.Handoff.Wait.Operator.Response != "anonymous only" {
 				t.Fatalf("saved=%+v", saved)
 			}
 			// Neither the returned immutable handoff nor its nested receipt can

@@ -4,16 +4,11 @@
 
 export type IntentStatus =
   | 'pending'
-  | 'claimed'
   | 'running'
   | 'waiting'
-  | 'reviewing'
   | 'done'
-  | 'failed'
-  | 'review_failed'
   | 'parked'
 export type RunStatus = 'running' | 'done' | 'failed' | 'canceled'
-export type FactStatus = 'unverified' | 'verified' | 'rejected' | 'withdrawn'
 
 export interface AccessEntry {
   id: string; name: string; kind: 'browser' | 'state' | 'request'; origin: string; url: string
@@ -318,8 +313,8 @@ export interface IntentNote {
 
 export interface Intent {
   /**
-   * Explicit reads the direction selected (references), distinct from the hard
-   * prerequisites in from_fact_ids: a reference is context, not a gate.
+   * Explicit reads the direction selected (references), distinct from the facts
+   * mounted in from_fact_ids: a reference is reading material only.
    */
   context_fact_ids?: string[]
   /** Pinned reads: context the operator/commander wants first in the focus view. */
@@ -345,6 +340,9 @@ export interface Intent {
   created_by_participant_id?: string
   /** Acceptance criterion handed to the harness's own goal evaluator (-e). */
   eval?: string
+  /** Evaluator pacing spec: a hard round cap (number) or "keep going" prose.
+   *  Empty means the harness default (cap 20, no extra guidance). */
+  eval_rounds?: string
   max_turns?: number
   handoff_version?: number
   status: IntentStatus
@@ -363,20 +361,15 @@ export interface Intent {
   parked_premise_claims?: Record<string, number>
   parked_at?: string
   run_id?: string
-  /** Operator/commander stop: an auto-dispatch must not resurrect it (D19). */
-  hold?: boolean
-  /** Who set the current hold: operator / commander / watchdog / a parent
-   *  participant id. Empty on legacy rows. */
-  held_by?: string
-  /** The stop reason recorded with held_by (audit context, not an instruction). */
-  hold_reason?: string
-  /** No-premise harness direction after facts exist: operator must confirm the
-   *  first touch; a session cannot retry/run it itself. */
-  bootstrap?: boolean
-  /** Facts still unresolved from the last fixed-review phase. */
-  review_failed_facts?: string[]
-  /** Subtree cancelled: a child settles as failed so a parent wait cannot hang. */
-  aborted?: boolean
+  /** Who stopped this direction and took it out of automatic dispatch:
+   *  `operator` / `commander` / `watchdog`, or empty when only the last run
+   *  failed. The operator's stop is not the commander's to override. */
+  stopped_by?: string
+  /** The reason recorded with stopped_by, or the failure of the last run when
+   *  stopped_by is empty (audit context, not an instruction). A pending row
+   *  carrying these fields is not auto-dispatched: an explicit run / retry /
+   *  continue clears them. */
+  stopped_reason?: string
   /** Business state while a direction yields for delegated children. */
   wait?: IntentWait
   /** The person or commander that declared this direction done on recorded
@@ -390,14 +383,11 @@ export interface Intent {
   /** Runs cited as proof of the declared completion. */
   done_run_ids?: string[]
   done_at?: string
-  /** Claim version and review status each cited fact had when the direction was
-   *  declared done. The stored receipt is never moved by a later edit. */
+  /** Claim version each cited fact had when the direction was declared done.
+   *  The stored receipt is never moved by a later edit. */
   done_fact_claims?: Record<string, number>
-  done_fact_statuses?: Record<string, string>
-  /** The settlement-time verdict: the cited facts were not all verified. */
-  done_unverified?: boolean
-  /** Read-side observation: a cited claim was corrected, withdrawn or rejected
-   *  after the receipt was written. The original note stays; the console asks for
+  /** Read-side observation: a cited claim was corrected or withdrawn after the
+   *  receipt was written. The original note stays; the console asks for
    *  re-confirmation instead of rewriting history. */
   done_receipt_stale?: boolean
   done_receipt_changed?: string[]
@@ -466,7 +456,14 @@ export interface Fact {
   title: string
   summary: string
   doc?: string
-  confidence: string // observed|inferred
+  /** The writer's own base, not a derived trust score: observed|inferred. A
+   *  review record never changes it. */
+  declared_confidence?: string
+  /** The only state a fact carries: the author or operator withdrew the record.
+   *  There is no verified/unverified/rejected verdict state; independent reviews
+   *  are separate append-only records (GET /api/reviews?fact=). The view derives
+   *  this bit from the retraction fields. */
+  withdrawn?: boolean
   /** Operator-facing triage label: critical|high|medium|low, absent = unlabelled. It is a
    *  display tag like the title, not claim content: it stays out of claim_hash,
    *  so changing it never bumps claim_version or re-opens a review. The console
@@ -482,7 +479,6 @@ export interface Fact {
   proof?: string // dynamic|static
   evidence_ids?: string[]
   refs?: Ref[]
-  status: FactStatus
   /** Withdrawal audit: who retracted this assertion, when, and why. */
   retracted_at?: string
   retracted_by?: string
@@ -653,7 +649,14 @@ export interface AppendGoalErrorBody {
   pause_reason?: string
 }
 
-export interface Review {
+/**
+ * One review record in a fact's append-only review log (`GET /api/reviews`, or
+ * `reviews[]` on a fact detail). It is a record, not the fact's state: a review
+ * never turns a fact into "verified"/"rejected", it only binds a verdict to the
+ * assertion version it actually proved. The report snapshot carries its own
+ * narrow copy ({@link ReviewRecord}) — do not reuse this ledger shape there.
+ */
+export interface FactReview {
   /** The assertion version this verdict actually proved (0 = legacy unbound row). */
   claim_version?: number
   /** Fingerprint of the assertion the verifier proved. */
@@ -680,6 +683,8 @@ export interface TokenUsage {
 }
 
 export interface TokenTotals {
+  subagent_sessions?: { open: number; closed: number; unknown: number }
+  subagent_tokens?: number
   total_tokens: number
   hour_tokens: number
   input_tokens: number
@@ -832,10 +837,45 @@ export interface BriefArchive {
   at?: string
 }
 
+export interface ObservedChildUsage {
+  tokens?: number
+  input_tokens?: number
+  output_tokens?: number
+  cached_input_tokens?: number
+  cache_write_tokens?: number
+  usage_requests?: number
+  usage_missing?: number
+  usage_known?: boolean
+}
+
+export interface ObservedChild {
+  session_id: string
+  parent_tool_call_id?: string
+  run_mode?: string
+  context_mode?: string
+  ended?: boolean
+  closed?: boolean
+  turns?: { ended?: boolean }[]
+  usage: ObservedChildUsage
+}
+
+interface RunObservation {
+  children?: Record<string, ObservedChild>
+  stopped?: string
+}
+
 export interface Run {
+  observation?: RunObservation
+  live_observation?: RunObservation
   native_subagent_calls?: number
+  /** Legacy: a tool-call counter from before child sessions were observed. */
   native_subagent_active?: number
   native_subagent_duration_ms?: number
+  /**
+   * Observed subagent session state: active | ended | unknown. Absent means the
+   * run never delegated; prefer this over native_subagent_active.
+   */
+  session_activity?: 'active' | 'ended' | 'unknown' | string
   commander_round?: number
   note_read?: NoteRef
   note_writes?: NoteRef[]
@@ -891,7 +931,9 @@ export interface Run {
   last_turn_started_at?: string
   ended_at?: string
   exit_reason?: string
-  /** Structured reason for a canceled run: steer/retry/stop_loss/restart/watchdog. */
+  /** Structured reason for a canceled run (model.CancelCause*): steer / retry /
+   *  park / handoff / restart / watchdog / operator / project_stop /
+   *  worker_kill / pause / operator_wait / model_stall / round_timeout. */
   cancel_cause?: string
   /** How the run died, recorded by the side that saw it die: transport (the link
    *  broke), intentional (the host closed on purpose), unknown (no reason). The
@@ -902,6 +944,10 @@ export interface Run {
   auto_resume_attempt?: number
   events: number
   declared_facts: number
+  /** Last evaluator verdict of this run (null/absent = never judged). */
+  eval_pass?: boolean
+  /** The verdict's reason, shown next to eval_pass in the run detail. */
+  eval_reason?: string
   /** Structured settlement of this run's handoff. Absent on old rows. */
   ingest?: RunIngest
   /** A satisfied wait this run was started to carry; it is redelivered after an
@@ -975,9 +1021,6 @@ export interface RetryResult {
   redelivered: number
 }
 
-/** One participant-to-participant message (not a fact: it never enters the graph). */
-export type MessageStatus = 'queued' | 'sending' | 'accepted' | 'confirmed' | 'unknown' | string
-
 /** One executor recipient of an operator chat turn: a ledger row with its
  *  delivery state, or a skipped direction with the reason. */
 export interface ChatItem {
@@ -1029,76 +1072,6 @@ export interface InstructionHistoryResponse {
   next_cursor?: string
 }
 
-export type ProposalStatus = 'proposed' | 'approved' | 'rejected' | 'dispatched' | 'withdrawn'
-
-/**
- * One executor suggestion for a next intent. It is control state, not a fact:
- * the proposer only asks, an approval creates a pending intent, and a separate
- * dispatch starts the run. The console shows the queue and decides (the
- * commander does the same through its own API).
- */
-export interface Proposal {
-  id: string
-  status: ProposalStatus
-  version: number
-  title: string
-  description?: string
-  doc?: string
-  /** The acceptance criterion the commander judges the resulting intent by. */
-  eval?: string
-  /** Why the proposer thinks this step is worth doing now. */
-  rationale?: string
-  from_fact_ids?: string[]
-  context_fact_ids?: string[]
-  pinned_fact_ids?: string[]
-  skills?: string[]
-  node?: string
-  max_turns?: number
-  from_participant_id: string
-  from_intent_id?: string
-  from_run_id?: string
-  from_generation?: number
-  decided_by?: string
-  decision_note?: string
-  decided_at?: string
-  /** The pending intent an approval created; empty before approval. */
-  intent_id?: string
-  /** The run a dispatch started; empty before dispatch. */
-  run_id?: string
-  created_at: string
-  updated_at: string
-}
-
-/** GET /api/proposals */
-export interface ProposalPage {
-  proposals: Proposal[]
-  total?: number
-  truncated?: boolean
-  next_cursor?: string
-}
-
-/** The delivery receipt of the one notification a proposal transition sends. */
-export interface ProposalNotification {
-  notified: boolean
-  message_id?: string
-  error?: string
-}
-
-/** POST /api/proposals/<id>/approve | reject | dispatch */
-export interface ProposalDecisionResponse {
-  proposal: Proposal
-  intent_id?: string
-  run_id?: string
-  notification?: ProposalNotification
-}
-
-/** POST /api/proposals (executor side; the console never creates one). */
-export interface ProposalCreateResponse {
-  proposal: Proposal
-  created: boolean
-  notification?: ProposalNotification
-}
-
 /** POST /api/chat: one operator sentence into the project conversation. */
 export interface ChatResult {
   to: ChatTarget
@@ -1132,20 +1105,38 @@ export interface DirectiveRequest {
   idempotency_key: string
 }
 
+/** The API view of one send. It is not a ledger row: the record lives in IOA;
+ *  `id`/`event_id` are the application identity and `delivery_id` the IOA
+ *  transport id. */
+export interface SentMessage {
+  id: string
+  event_id?: string
+  from_participant_id: string
+  to_participant_id: string
+  kind?: string
+  text: string
+  fact_refs?: string[]
+  in_reply_to?: string
+  status: string
+  delivery_id?: string
+  delivery_path?: string
+  created_at: string
+}
+
 export interface DirectiveResponse {
   batch_id?: string
   total?: number
   failed?: number
-  recipients?: {intent_id: string; message?: Message; created: boolean; error?: string}[]
+  recipients?: {intent_id: string; message?: SentMessage; created: boolean; error?: string}[]
   kind: DirectiveKind
   target: DirectiveTarget
   persistent: boolean
   /** false when the idempotency key already named this directive (retry, no duplicate). */
   created: boolean
   intent_id?: string
-  /** Present for kind=message: the durable row's delivery state. */
-  delivery?: MessageStatus
-  message?: Message
+  /** Present for kind=message: ioA accepted the record (not a read receipt). */
+  delivery?: string
+  message?: SentMessage
   /** Present for kind=instruction: the created/revived instruction row. */
   instruction?: Instruction
   /** Present for kind=steer: the new run continuing the same trajectory. */
@@ -1153,81 +1144,6 @@ export interface DirectiveResponse {
   /** Present when the server turned a direction message into an escalation the
    *  commander has to answer. Absent means the commander was not told. */
   escalation?: { id: string; intent_id?: string }
-}
-
-export interface MessageDelivery {
-  delivery_id?: string
-  run_id?: string
-  path?: string
-  at: string
-  error?: string
-}
-
-export interface Message {
-  /** Mechanical fact-change notice: which fact and record version changed. */
-  notice_fact_id?: string
-  notice_version?: number
-  /** Mechanical local-result notice: task and run to inspect, not new premises. */
-  notice_intent_id?: string
-  /** How many later changes to the same fact this queued notice absorbed. */
-  coalesced?: number
-  id: string
-  seq: number
-  project_id: string
-  from_participant_id: string
-  from_run_id?: string
-  from_generation?: number
-  to_participant_id: string
-  to_generation?: number
-  /** Set on an instruction-change notice: which row, which revision. */
-  instruction_id?: string
-  instruction_version?: number
-  kind?: string
-  text: string
-  fact_refs?: string[]
-  in_reply_to?: string
-  idempotency_key?: string
-  status: MessageStatus
-  delivery_id?: string
-  /** The run the message was delivered to, when delivery got that far. */
-  delivered_run_id?: string
-  /** How it reached the peer: the dispatch brief or the live-run IOA bridge. */
-  delivery_path?: 'prompt' | 'ioa' | string
-  /** Run of the in-flight delivery attempt; a receipt is checked against it. */
-  current_delivery_run_id?: string
-  /** Append-only delivery rounds, oldest first. The fields above stay current. */
-  deliveries?: MessageDelivery[]
-  /** How many times a retry re-injected this unconfirmed message. */
-  redeliveries?: number
-  error?: string
-  created_at: string
-  updated_at: string
-  acked_at?: string
-  /** The delivery attempt the receipt confirmed; set once, never rewritten. */
-  acked_delivery_id?: string
-  acked_run_id?: string
-}
-
-/** One recipient's queue pressure (GET /api/communication; store.QueueStats).
- *  Cursor is a journal sequence the router advanced to, not a read receipt. */
-export interface CommunicationQueue {
-  recipient: string
-  pending: number
-  bytes: number
-  /** Oldest queued/in-flight row, when the queue is not empty. */
-  oldest?: string
-  /** A change was deferred because this queue was full; it is retried, not lost. */
-  deferred: boolean
-  cursor: number
-}
-
-/** GET /api/communication: per-recipient backlog plus the declared bounds. */
-export interface CommunicationStatus {
-  queues: CommunicationQueue[]
-  max_messages: number
-  max_bytes: number
-  /** The project switch: notices persist while paused but are not delivered. */
-  paused?: boolean
 }
 
 /** A delegated child direction as the parent's panel shows it. */
@@ -1312,9 +1228,55 @@ export interface IOARecord {
   }
 }
 
+/** One addressable participant in the project IOA projection. A session id is
+ *  opaque on the wire; the projection is the only thing that maps it to a
+ *  person, so an address outside this map must stay unlabelled. */
+export interface IOAProjectedParticipant {
+  id: string
+  kind: 'commander' | 'intent'
+  intent_id?: string
+  title: string
+  session?: string
+  run_id?: string
+  generation?: number
+}
+
+/** One direct IOA message as the project projection reads it (oldest first).
+ *  `from`/`to` are participant ids and stay absent when the record's address is
+ *  not a project participant; the console shows the raw id instead of a guess. */
+export interface IOAProjectedMessage {
+  sender_node?: string
+  ioa_message_id: string
+  event_id?: string
+  from?: string
+  from_title?: string
+  to?: string
+  to_title?: string
+  text?: string
+  content_type?: string
+  /** Message semantics the sender declared (question/result/notice/...). */
+  kind?: string
+  /** Fact ids the message cites (Saker writes them into IOA content). */
+  fact_refs?: string[]
+  created_at?: string
+  refs_messages?: string[]
+  in_reply_to?: string
+  /** The delivery position the control plane can prove: `saved` means the
+   *  record is in IOA but the target session was not live at creation;
+   *  `delivered` means a live run received it into its inbox. */
+  status: 'saved' | 'delivered'
+  /** A later message cites this one through `refs.messages`. It is a separate
+   *  marker: a reply never changes the original record's delivery status. */
+  replied?: boolean
+}
+
 export interface IOAObservations {
   records: IOARecord[]
   sessions?: Record<string, string>
+  /** Project participants keyed by participant id (project endpoint only). */
+  participants?: Record<string, IOAProjectedParticipant>
+  /** Project-scoped projection messages (project endpoint only). */
+  messages?: IOAProjectedMessage[]
   cursor?: string
 }
 
@@ -1322,7 +1284,9 @@ export interface BoardItem {
   id: string
   title: string
   summary?: string
-  status?: string
+  /** Fact rows only: the author/operator withdrew the record. Board lists do not
+   *  carry fact verdict states (there are none). */
+  withdrawn?: boolean
   kind?: string
   origin?: string
   /** Stable external identity; historical "ioa:" records describe lifecycle observations. */
@@ -1355,47 +1319,29 @@ export interface RunPulse {
   last_text?: string
 }
 
-/** One durable automatic-review attempt as the overview shows it. */
-export interface ReviewAttemptDetail {
-  fact: string
-  title?: string
-  claim_version: number
-  /** run_failed | needs_evidence | rejected */
-  outcome: string
-  reason?: string
-  /** Originals the fact cites: what a needs_evidence verdict is waiting for. */
-  missing_evidence?: string[]
-  retry_at?: string
-  run_id?: string
-}
-
 export interface BoardView {
   generated_at: string
   case?: string
   intents: {
     total: number
     pending: number
-    /** Subset of pending the operator/commander stopped (D19). */
-    held?: number
-    claimed: number
+    /** Subset of pending that carries stop fields: someone stopped it, or its
+     *  last run failed. The scheduler skips it until an explicit run/retry/
+     *  continue clears the fields (omitempty). */
+    stopped?: number
     running: number
     /** Directions whose turn yielded for an external result or a human action. */
     waiting?: number
-    /** Successful runs whose fixed review phase is still running. */
-    reviewing?: number
     done: number
-    failed: number
-    /** Directions whose fixed review rejected at least one conclusion. */
-    review_failed?: number
     parked: number
   }
   facts: {
-    reviewable_unverified?: number
     notes?: number
     total: number
     with_evidence: number
     with_refs?: number
-    verified: number
+    /** Rows the author/operator withdrew: audit material, not work. */
+    withdrawn?: number
     by_kind: Record<string, number>
     by_origin: Record<string, number>
   }
@@ -1407,8 +1353,6 @@ export interface BoardView {
   playbooks?: { total: number; confirmed: number; candidates: number; retired?: number;archived?:number }
   open_intents: BoardItem[]
   waiting_intents?: BoardItem[]
-  reviewing_intents?: BoardItem[]
-  review_failed_intents?: BoardItem[]
   running_intents: BoardItem[]
   recent_facts: BoardItem[]
   done_intents: string[]
@@ -1418,8 +1362,9 @@ export interface BoardView {
   ports?: PortGroup[]
   /** Known-host map: what the ledger has actually seen, not the scope text. */
   coverage?: CoverageItem[]
-  /** Directions the operator/commander explicitly stopped. */
-  held_intents?: BoardItem[]
+  /** Pending directions that carry stop fields (a subset of the work above):
+   *  someone stopped them, or their last run failed. */
+  stopped_intents?: BoardItem[]
   /** Recent runs whose handoff settlement did not commit (bounded). */
   ingest_pending?: IngestPendingItem[]
 }
@@ -1449,23 +1394,29 @@ export interface FrontierItem {
   id: string
   title: string
   status?: string
+  /** True when the direction itself can start: it carries no stop fields.
+   *  It says nothing about the mounted facts. */
   ready: boolean
+  /** Mounted fact ids that are missing or withdrawn. An annotation,
+   *  not a dispatch blocker. */
   blocked_on?: string[]
   last_stop?: string
   last_declared?: number
-  /** Number of hard premises (from_fact_ids) the direction cites. */
+  /** Number of mounted facts (from_fact_ids) the direction cites. */
   prerequisites?: number
-  /** True when the direction has no hard premise: it can start without a prior
-   *  assertion. A reference/pin is not a premise and does not clear this. */
+  /** True when the direction has no mounted fact: it can start without a prior
+   *  assertion. A reference/pin is not a mounted fact and does not clear this. */
   no_premise?: boolean
-  /** Premise fact ids whose claim version changed after this direction was
+  /** Mounted fact ids whose claim version changed after this direction was
    *  created. An old conclusion cannot stand in for the new assertion. */
   premise_changed?: string[]
   /** Open descendant directions below this one (the parent may be waiting). */
 }
 
 export interface OperatorFrontierItem extends FrontierItem {
-  held?: boolean
+  /** Who stopped this direction (operator / commander / watchdog), when it
+   *  carries a stop stamp. Empty means it is queued work. */
+  stopped_by?: string
   premise_issues?: { fact_id: string; reason: string }[]
   /** Premises whose original evidence is missing or damaged. Advisory only:
    *  the direction can still dispatch. */
@@ -1524,6 +1475,18 @@ export interface DeciderStatus {
   /** Long-session cache size and how many old rounds were dropped (D56). */
   session_rounds?: number
   session_dropped?: number
+  /** The time box the commander set for itself (PUT /api/commander/deadline); absent when it set none. */
+  deadline?: CommanderDeadline
+  /** Goal open, nothing in flight and a request waiting on the operator: which ones, and since when. */
+  waiting_operator?: { requests: string[]; since: string }
+}
+
+/** The commander's own deadline (internal/store CommanderDeadline). */
+export interface CommanderDeadline {
+  due_at: string
+  note?: string
+  set_at: string
+  set_by_run?: string
 }
 
 /** What the commander is doing right now (internal/decider Activity). */
@@ -1535,26 +1498,12 @@ export interface DeciderActivity {
   wake?: string
   detail?: string
   tool?: string
-  /** When the current phase began; the card derives its bar from this. */
+  /** When the current phase began. */
   since?: string
 }
 
 export interface BoardResponse extends BoardView {
   operator_frontier?: OperatorFrontierItem[]
-  /** Automatic review queue state. Pending is the queued set only; cooling and
-   *  blocked are waiting on their own conditions, and rejected is an independent
-   *  verdict, not a queue failure. */
-  reviews?: {
-    automatic: boolean
-    paused: boolean
-    disabled?: boolean
-    pending: number
-    processing: number
-    cooling: number
-    blocked?: number
-    rejected?: number
-    details?: ReviewAttemptDetail[]
-  }
   usage?: TokenTotals
   decider: DeciderStatus
   project_paused?: boolean
@@ -1618,7 +1567,7 @@ export interface ProjectActionFacts {
   goals_active: number
   goals_stale_receipt?: number
   pending_directions: number
-  held_directions?: number
+  stopped_directions?: number
   parked_directions?: number
   running_directions?: number
   unread_messages?: number
@@ -1715,8 +1664,13 @@ export interface Poc {
   name?: string
   severity?: string
   tags?: string
+  author?: string
   file: string
   size: number
+  // metadata_only marks a template whose header could not be parsed: it is
+  // still a real file in the library, it just carries no structured fields.
+  metadata_only?: boolean
+  metadata_error?: string
 }
 
 /** The latest verifier verdict on a mirrored vuln row. The library keeps only
@@ -1739,7 +1693,9 @@ export interface VulnEntry {
   title: string
   summary?: string
   doc?: string
-  confidence?: string
+  /** The writer's own base copied from the source fact (observed|inferred). The
+   *  library never derives or rewrites a confidence label. */
+  declared_confidence?: string
   /** Copied from the source fact when the library entry was written (the library
    *  is a projection, not a second judge): critical|high|medium|low, absent =
    *  unlabelled. */
@@ -1747,29 +1703,16 @@ export interface VulnEntry {
   /** dynamic|static, mirrored from the source fact; absent falls back to the
    *  fact default (dynamic), same as the graph inspector reads it. */
   proof?: 'dynamic' | 'static'
-  /** Latest review verdict; absent means never reviewed. */
+  /** One independent review record copied from the project ledger. It is a
+   *  record, not the entry's state: it changes no field of the entry. */
   review?: VulnReview
-  status: string
+  /** The source fact was withdrawn: kept for audit, not as a conclusion. */
+  withdrawn?: boolean
   evidence?: string[]
   evidence_dropped?: string[]
   created_at: string
   updated_at: string
   orphaned?: boolean
-}
-
-/**
- * The per-project review switches. `disabled` is the runtime close (--no-verify
- * at boot, or the operator's disable endpoint): no review run can start at all,
- * so no verdict will ever arrive. `paused` is the temporary pause — it refuses
- * runs for now and can be resumed. They are independent of the project pause
- * (D137).
- */
-export interface VerifierStatus {
-  /** False when reviews are closed: kept for older consoles, mirror `disabled`. */
-  enabled: boolean
-  paused: boolean
-  /** True = reviews are closed at runtime; resuming is refused (409). */
-  disabled: boolean
 }
 
 export interface ReportCheck {
@@ -1794,25 +1737,47 @@ export interface ReportMeta {
 }
 
 /**
- * One row of a report's `findings.json`. `severity` is copied from the fact's
- * current label when the report was written (the report may not grade higher
- * than the ledger); absent means the fact was ungraded. The console only reads
- * it to show the operator what the deliverable actually carries — it never
- * re-grades, re-ranks or fills a missing value.
+ * The review record a report snapshot copied into one finding: the review of the
+ * assertion the row describes, not the fact's state. Distinct from
+ * {@link FactReview} (the ledger row): no id/fact_id, the actor is `by`, and the
+ * time key is `at`.
+ */
+export interface ReviewRecord {
+  /** pass | needs_evidence | reject — the review's own conclusion. */
+  verdict: 'pass' | 'reject' | 'needs_evidence'
+  notes?: string
+  /** The assertion version this record proved; the row must be that version. */
+  claim_version: number
+  /** When the review record was written. */
+  at: string
+  /** Who recorded it (operator id, or "verifier" for a verifier run). */
+  by?: string
+  verifier_run?: string
+}
+
+/**
+ * One row of a report's `findings.json` after 4.1b: a report carries only the
+ * conclusion's description, how to reproduce it, the evidence files it cites
+ * and the review record for that assertion. There is no fixed outline, no
+ * report-side grade and no confirmed/candidate state — the console renders these
+ * four things and never re-grades or fills a missing value.
+ *
+ * Rows written before 4.1b may still carry `verdict`/`severity`/`location`/
+ * `preconditions`/`impact`/`trace`; they are ignored (the fields do not exist on
+ * this type) and the four fields below are rendered with fallbacks.
  */
 export interface ReportFinding {
   fact: string
   /** The assertion version the row described; absent on reports written before
    *  citations carried a version (unknown, never assumed current). */
   fact_claim_version?: number
-  verdict: string
   title: string
-  severity?: string
-  location?: string
-  preconditions?: string
-  impact?: string
-  trace?: string
-  evidence?: string[]
+  description: string
+  reproduction: string
+  /** Evidence file paths inside the report directory (`evidence/<id>-<name>`). */
+  evidence: string[]
+  /** The current assertion's review record, when one exists. */
+  review?: ReviewRecord
 }
 
 /** Something the review queue accepted: how many were queued, how many were
@@ -1829,7 +1794,7 @@ export interface ReportCitationRef {
   claim_version?: number
 }
 
-/** One verified conclusion no delivered report cites at its current claim
+/** One live conclusion no delivered report cites at its current claim
  *  version (`unreported.items`). `previous` keeps the reports that cite an older
  *  (or unknown) version, so "v2 not covered" is not shown as "never mentioned". */
 export interface ReportUnreportedFact {
@@ -1846,7 +1811,7 @@ export interface ReportUnreportedFact {
  * citation. Both therefore stay visible instead of being folded into a count.
  */
 export interface ReportUnreported {
-  /** Verified, reportable facts no report cites. */
+  /** Live (reportable, not withdrawn) facts no delivered report cites. */
   total: number
   /** How many rows the server will return at most. */
   limit: number
@@ -1879,42 +1844,23 @@ export interface ReportEvidencePrecheck {
 
 /** GET /p/<p>/api/reports/precheck, read before a report run starts.
  *
- * `reportable` is what would land in findings; `unverified` counts conclusions
- * that can only appear as candidates (writing them confirmed fails validation);
- * `rejected` are excluded; `running` means a report is already being written.
- * `unreported` is optional because a server older than that field simply does
- * not answer it — absent means "not provided", never "0 facts". */
+ * `reportable` is the number of live conclusions a report would carry;
+ * `withdrawn` counts conclusions kept only for audit. `running` means a report
+ * is already being written. `unreported` is optional because a server older
+ * than that field simply does not answer it — absent means "not provided",
+ * never "0 facts". `cited` is the matching count of live conclusions a delivered
+ * report already cites at their current claim version (the server may omit it).
+ * There is no verified/unverified/rejected count: a fact has no verdict state. */
 export interface ReportPrecheck {
-  reviews_disabled?: boolean
   reportable: number
-  unverified: number
-  rejected: number
   /** Withdrawn conclusions: kept in the ledger for audit, never in a report. */
   withdrawn?: number
+  /** Live conclusions a delivered report already cites at their current claim. */
+  cited?: number
   running: boolean
   unreported?: ReportUnreported
   /** Present only on the generation-time request (`?evidence=1`). */
   evidence?: ReportEvidencePrecheck
-}
-
-/**
- * How hard a direction's hard premises (from_fact_ids) must be before the
- * control plane will create/dispatch it. There is exactly one mode:
- * every necessary premise must be a reviewable kind and be verified at its
- * current claim version, with a receipt bound to that version and intact
- * original evidence. Legacy standard/strict manifests are migrated on load.
- */
-export type PremisePolicy = 'verified_only'
-
-/** GET /api/premise-policy. Read-only: there is one mode, so the two fields
- *  always agree and nothing here is selectable. Kept as a separate read because
- *  the graph panel decides whether host/service facts need reviewed proof. */
-export interface PremisePolicyResponse {
-  premise_policy: PremisePolicy
-  /** What admission actually does: the policy while review runs, or
-   *  review_disabled once the project's review switch is off. */
-  effective: PremisePolicy | 'review_disabled'
-  review_disabled: boolean
 }
 
 export interface ProjectInfo {
@@ -1934,19 +1880,6 @@ export interface ProjectInfo {
   /** This project's own commander round wall clock ("15m"); empty = inherit the
    *  instance --round-timeout, "0" = no cap (D91). */
   round_timeout?: string
-  /** The one hard-premise admission mode, reported for display. It is not a
-   *  setting: legacy manifests are normalized to verified_only on load and the
-   *  server rejects writes to it. */
-  premise_policy?: PremisePolicy
-  /** The review switch actually in force: the project's own override when it has
-   *  one, else the instance default. A running project reports the switch it
-   *  runs with, not the config value a later attach would pick up. */
-  reviews_disabled?: boolean
-  /** This project's own stored override. `null`/absent = no override, so the
-   *  project follows the instance default (and keeps following it when that
-   *  default changes); `true`/`false` pins it. The effective value alone cannot
-   *  tell "follows the instance (currently closed)" from "overridden closed". */
-  reviews_disabled_override?: boolean | null
 }
 
 /** Options accepted by project creation, applied before the first dispatch so the
@@ -1957,10 +1890,6 @@ export interface CreateProjectOptions {
    *  commander for its first round; `false` creates it paused as not_started, so
    *  nothing runs until the operator starts it. */
   start?: boolean
-  /** `true` starts the project with no review runs at all (live reviews cannot
-   *  exist yet, so nothing is canceled); `false` opens them even when the
-   *  instance booted with reviews off. */
-  reviews_disabled?: boolean
   /** This project's own executor concurrency; 0 = unlimited, absent = inherit. */
   max_runs?: number
   /** Commander round wall clock ("15m", "0"); absent = inherit --round-timeout. */
@@ -2180,16 +2109,11 @@ export interface EgressProbe {
   target: string
 }
 
-/** Instance-level knobs that live beside the model profile: the auxiliary gate
- *  reviews and report runs share, and the instance default for the review switch. */
+/** Instance-level knob that lives beside the model profile: the auxiliary gate
+ *  review and report runs share. */
 export interface RuntimeSettings {
   auxiliary_concurrency: number
   max_auxiliary_concurrency: number
-  /** The instance default for reviews: `true` = a project with no override runs
-   *  with reviews closed. The launch flag and a saved value are one level, so this
-   *  is simply the value in effect. Read when a project attaches (boot, creation,
-   *  reopen), not on every dispatch. */
-  reviews_disabled?: boolean
 }
 
 export interface AssetHost {
@@ -2199,6 +2123,7 @@ export interface AssetHost {
 
 export interface ImportResult {
   imported?: number
+  updated?: number
   skipped?: number
   ids?: string[]
   errors?: string[]
@@ -2259,17 +2184,15 @@ export interface FleetProject {
   intents: {
     total: number
     pending: number
-    claimed: number
+    /** Pending directions that carry stop fields (omitempty). */
+    stopped?: number
     running: number
     /** Directions whose turn yielded for an external result or a human action. */
     waiting?: number
-    reviewing?: number
     done: number
-    failed: number
-    review_failed?: number
     parked: number
   }
-  facts: { total: number; with_evidence: number; verified: number }
+  facts: { total: number; with_evidence: number; withdrawn?: number }
   evidence: number
   goals: { total: number; met: number }
   runs: { total: number; running: number; done: number; failed: number; canceled: number }
@@ -2397,7 +2320,10 @@ export interface WorkerView {
   run_status?: string
   model?: string
   running: boolean
-  hold?: boolean
+  /** Who stopped this direction, and why (empty when only the last run
+   *  failed). Shown so a stopped row is not read as queued work. */
+  stopped_by?: string
+  stopped_reason?: string
   /** Why the direction was parked. Shown on the roster so a parked row is not
    *  read as queued work; empty for every non-parked row. */
   park_reason?: string

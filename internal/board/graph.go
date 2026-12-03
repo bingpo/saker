@@ -112,12 +112,10 @@ type GraphIntent struct {
 	DoneFactIDs    []string `json:"done_fact_ids,omitempty"`
 	DoneRunIDs     []string `json:"done_run_ids,omitempty"`
 	DoneAt         string   `json:"done_at,omitempty"`
-	// DoneFactClaims/DoneFactStatuses are the receipt's stamped versions and
-	// review statuses; DoneReceiptStale names a later change without rewriting
-	// the receipt. The node panel shows the stale marker beside 完成.
+	// DoneFactClaims freezes the receipt's stamped claim versions;
+	// DoneReceiptStale names a later change without rewriting the receipt. The
+	// node panel shows the stale marker beside 完成.
 	DoneFactClaims     map[string]uint64 `json:"done_fact_claims,omitempty"`
-	DoneFactStatuses   map[string]string `json:"done_fact_statuses,omitempty"`
-	DoneUnverified     bool              `json:"done_unverified,omitempty"`
 	DoneReceiptStale   bool              `json:"done_receipt_stale,omitempty"`
 	DoneReceiptChanged []string          `json:"done_receipt_changed,omitempty"`
 }
@@ -132,16 +130,17 @@ type GraphFact struct {
 	Title string `json:"title"`
 	// Label is a read-time label for the row, never stored: currently only
 	// 假设（推断）, for an assertion its writer declared as inference. It sits
-	// beside Status on purpose — a verified row still says how it was obtained.
-	Label      string    `json:"label,omitempty"`
-	Summary    string    `json:"summary,omitempty"`
-	Status     string    `json:"status,omitempty"`
-	Confidence string    `json:"confidence,omitempty"`
-	Origin     string    `json:"origin,omitempty"`
-	Intent     string    `json:"intent,omitempty"`
-	Tags       []string  `json:"tags,omitempty"`
-	Evidence   []string  `json:"evidence,omitempty"`
-	At         time.Time `json:"at"`
+	// beside DeclaredConfidence on purpose — a row still says how it was
+	// obtained after an independent review was recorded.
+	Label              string    `json:"label,omitempty"`
+	Summary            string    `json:"summary,omitempty"`
+	Withdrawn          bool      `json:"withdrawn,omitempty"`
+	DeclaredConfidence string    `json:"declared_confidence,omitempty"`
+	Origin             string    `json:"origin,omitempty"`
+	Intent             string    `json:"intent,omitempty"`
+	Tags               []string  `json:"tags,omitempty"`
+	Evidence           []string  `json:"evidence,omitempty"`
+	At                 time.Time `json:"at"`
 }
 
 // GraphNote is a note fact in full enough to be reused: dead ends, questions
@@ -241,17 +240,10 @@ func buildGraph(db store.DB, scope string, now time.Time, factsBudget, notesBudg
 	for i := len(db.Intents) - 1; i >= 0; i-- {
 		in := db.Intents[i]
 		switch in.Status {
-		case model.StatusPending, model.StatusClaimed, model.StatusFailed, model.StatusReviewFailed:
+		case model.StatusPending:
 			g.Totals.Open++
 			if len(g.Intents.Open) < graphOpenCap {
 				g.Intents.Open = append(g.Intents.Open, graphIntentOf(in, runs))
-			}
-		case model.StatusReviewing:
-			// The review phase is live work on the step: show it where a running
-			// direction is shown, not as a queued direction.
-			g.Totals.Running++
-			if len(g.Intents.Running) < graphRunningCap {
-				g.Intents.Running = append(g.Intents.Running, graphIntentOf(in, runs))
 			}
 		case model.StatusRunning:
 			g.Totals.Running++
@@ -402,8 +394,6 @@ func graphIntentOf(in model.Intent, runs map[string]model.Run) GraphIntent {
 	g.DoneFactIDs = append([]string(nil), in.DoneFactIDs...)
 	g.DoneRunIDs = append([]string(nil), in.DoneRunIDs...)
 	g.DoneFactClaims = in.DoneFactClaims
-	g.DoneFactStatuses = in.DoneFactStatuses
-	g.DoneUnverified = in.DoneUnverified
 	g.DoneReceiptStale = in.DoneReceiptStale
 	g.DoneReceiptChanged = append([]string(nil), in.DoneReceiptChanged...)
 	if in.DoneAt != nil {
@@ -432,8 +422,8 @@ func graphFactOf(f model.Fact, byEvidence map[string]string) GraphFact {
 		Kind:       f.Kind,
 		Title:      graphClip(f.Title, graphTitleRunes),
 		Summary:    graphClip(f.Summary, graphSummaryRunes),
-		Status:     f.Status,
-		Confidence: f.Confidence,
+		Withdrawn:          f.Withdrawn(),
+		DeclaredConfidence: f.DeclaredConfidence,
 		Origin:     f.Origin,
 		Intent:     f.IntentID,
 		Tags:       append([]string(nil), f.Tags...),

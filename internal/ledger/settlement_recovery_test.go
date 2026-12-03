@@ -87,7 +87,7 @@ func TestSettlementRetriesPartialBatchAfterEvidenceOrKnowledgeWriteFailure(t *te
 	}
 }
 
-func TestSettlementReplayPreservesEvidenceIdentityAndVerifiedClaim(t *testing.T) {
+func TestSettlementReplayPreservesEvidenceIdentityAndReviewRecords(t *testing.T) {
 	root := t.TempDir()
 	st, err := store.Open(filepath.Join(root, "ledger.sqlite"))
 	if err != nil {
@@ -109,7 +109,13 @@ func TestSettlementReplayPreservesEvidenceIdentityAndVerifiedClaim(t *testing.T)
 	}
 	ing.OnFinish("retry", "in_x", caseRoot, work, time.Now().Add(time.Hour))
 	got, _ := st.FactByID(f.ID)
-	if got.Status != "verified" || got.ClaimVersion != f.ClaimVersion || len(st.Evidence()) != 1 || got.EvidenceIDs[0] != f.EvidenceIDs[0] {
-		t.Fatalf("replay changed the proof: %+v", got)
+	// Replay is the same declaration, so it must not open a new assertion, and
+	// the review record already bound to that assertion must survive (records are
+	// append-only; the replayed settlement appends no second proof).
+	if got.ClaimVersion != f.ClaimVersion || got.Withdrawn() || len(st.Evidence()) != 1 || got.EvidenceIDs[0] != f.EvidenceIDs[0] {
+		t.Fatalf("replay changed the claim or evidence: %+v", got)
+	}
+	if reviews := st.Reviews(f.ID); len(reviews) != 1 || reviews[0].VerifierRun != "fixture-review" || reviews[0].ClaimVersion != got.ClaimVersion {
+		t.Fatalf("replay changed the review records: %+v", reviews)
 	}
 }

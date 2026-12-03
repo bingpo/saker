@@ -23,10 +23,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kksty/saker/internal/aopexec"
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
-	"github.com/kksty/saker/internal/store"
 )
 
 type identityCtxKey struct{}
@@ -91,9 +89,9 @@ func IsReviewerSurface(ctx context.Context) bool {
 // credential on the project mux, where the gate mounts that identity only on the
 // note, goal-definition and operator-inbox writes. Every other commander route
 // is deliberately unscoped, so the gate marks the surface here as well.
-// Report/verification ("support") runs, their output and the review queue are
-// operator-side post-processing and must stay absent from either session's API
-// view (docs/01-architecture.md §8).
+// Report/verification ("support") runs and their output are operator-side
+// post-processing and must stay absent from either session's API view
+// (docs/01-architecture.md §8).
 func harnessSession(r *http.Request) bool {
 	if _, ok := identityOf(r); ok {
 		return true
@@ -213,13 +211,13 @@ const (
 // and the reverse. The project board is only on the project surface.
 func (s *Server) registerAgent(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/intents/{id}/context", s.updateTaskContext)
-	// Proposals are the participant-side request for a next direction: an
-	// executor may file, list, read and withdraw its own; the decision routes
-	// stay on the project face (proposal.go).
-	mux.HandleFunc("POST /api/proposals", s.createProposal)
-	mux.HandleFunc("GET /api/proposals", s.listProposals)
-	mux.HandleFunc("GET /api/proposals/{id}", s.getProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/withdraw", s.withdrawProposal)
+	// An executor registers its next step the same way the commander does: a
+	// pending intent through the same handler, with the participant identity the
+	// hub resolved as its author. The row is plan and trace, not a dispatch, so
+	// registering never starts a run; dispatching, rewriting, merging and parking
+	// stay on the project face.
+	mux.HandleFunc("POST /api/intents", s.createIntent)
+	mux.HandleFunc("POST /api/declarations", s.declareStructured)
 	mux.HandleFunc("GET /api/traffic/flows", s.listHTTPFlows)
 	mux.HandleFunc("GET /api/traffic/flow", s.httpFlow)
 	mux.HandleFunc("GET /api/kb", s.worldKB)
@@ -227,7 +225,6 @@ func (s *Server) registerAgent(mux *http.ServeMux) {
 	s.registerActions(mux)
 	s.registerResourceRoutes(mux)
 	s.registerFocusRoutes(mux)
-	s.registerCommunicationRoutes(mux)
 	// Read-only isolation boundary: executors must see that process/network
 	// sandboxing is unsupported, the same answer the operator gets (P0-6).
 	s.registerPlatformBoundary(mux)
@@ -251,10 +248,7 @@ func (s *Server) registerAgent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/runs/{id}/events/tail", s.agentRunEventsTail)
 	// Ownership gates controls for recorded workers.
 	mux.HandleFunc("GET /api/workers", s.agentWorkers)
-	mux.HandleFunc("GET /api/messages", s.agentMessages)
 	mux.HandleFunc("POST /api/messages", s.agentSendMessage)
-	mux.HandleFunc("POST /api/messages/{id}/ack", s.agentAckMessage)
-	mux.HandleFunc("POST /api/messages/{id}/retract", s.retractMessage)
 	mux.HandleFunc("GET /api/intents/{id}", s.agentIntent)
 	mux.HandleFunc("GET /api/intents/{id}/readiness", s.getIntentReadiness)
 	mux.HandleFunc("GET /api/facts", s.agentFacts)
@@ -269,22 +263,15 @@ func (s *Server) registerAgent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/facts/{id}/history", s.factHistory)
 	mux.HandleFunc("GET /api/runs/{id}/output", s.runOutput)
 	mux.HandleFunc("GET /api/facts/{id}", s.getFact)
-	// A direction may retract its own still-unverified assertion; the commander
-	// is refused, and the operator keeps the verified override. The handler
-	// enforces both the authorship and the state.
+	// A direction may retract its own assertion; the commander is refused, and
+	// the operator may retract any fact. The handler enforces the authorship.
 	mux.HandleFunc("POST /api/facts/{id}/withdraw", s.withdrawFact)
 	// Participants can inspect recorded children and wait for their own external actions.
 	mux.HandleFunc("POST /api/intents/{id}/wait", s.waitIntent)
 	mux.HandleFunc("POST /api/intents/{id}/handoff", s.handoffIntent)
 	mux.HandleFunc("GET /api/intents/{id}/usage", s.intentUsage)
-	// A participant can cancel its own historical children.
 }
 
-// agentCancelChild is the one lifecycle action a worker owns. It is deliberately
-// narrower than the operator's cancel: the target must be a child of the caller's
-// own intent, so a worker cannot stop a peer, its parent, or anything it did not
-// create. The hold records the caller's participant id (pt_<intent>) so the
-// console can say which executor stopped it.
 // participantView is one addressable participant. contactable means "a message
 // sent now will either reach a live run or be queued for its next run"; a
 // finished direction is listed with contactable=false and must be reopened
@@ -486,12 +473,11 @@ func (s *Server) participantOf(in model.Intent, run model.Run) participantView {
 		}
 	}
 	switch in.Status {
-	case model.StatusPending, model.StatusClaimed, model.StatusRunning:
+	case model.StatusPending, model.StatusRunning:
+		// A pending direction whose last run failed still has a worker to
+		// message: it is queued work, not a closed row.
 		v.Contactable = true
-	case model.StatusReviewing:
-		v.Contactable = false
-		v.Note = "复核进行中；复核结束前没有可投递的执行轮次"
-	case model.StatusDone, model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+	case model.StatusDone, model.StatusParked:
 		v.Contactable = false
 		v.Note = "意图已结束；重开归指挥官或操作员，消息不会静默复活它——要它收到，先 handoff 给指挥官"
 	}
@@ -568,10 +554,12 @@ func (s *Server) agentSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.InReplyTo != "" {
-		quoted, ok := s.Store.MessageByID(req.InReplyTo)
+	quotedAppID := strings.TrimSpace(req.InReplyTo)
+	quotedID := ""
+	if quotedAppID != "" {
+		quoted, ok := s.resolveQuoted(quotedAppID)
 		if !ok {
-			writeErr(w, http.StatusBadRequest, "回复的消息不存在："+req.InReplyTo)
+			writeErr(w, http.StatusBadRequest, "回复的消息不存在："+quotedAppID)
 			return
 		}
 		// A reply is a correlation claim, not a free-form annotation: it must
@@ -580,15 +568,16 @@ func (s *Server) agentSendMessage(w http.ResponseWriter, r *http.Request) {
 		// thread reads request -> acceptance -> result), so requiring the other
 		// party's message only would break the closed loop. Letting it name an
 		// arbitrary third-party message would make the request/acceptance/result
-		// view attributable to a conversation that never happened (tests surface
-		// unverifiable quotes as quote_valid=false, but the write path should not
-		// create them at all).
-		betweenParties := (quoted.FromParticipantID == id.ParticipantID && quoted.ToParticipantID == req.To) ||
-			(quoted.FromParticipantID == req.To && quoted.ToParticipantID == id.ParticipantID)
+		// view attributable to a conversation that never happened.
+		betweenParties := (quoted.From == id.ParticipantID && quoted.To == req.To) ||
+			(quoted.From == req.To && quoted.To == id.ParticipantID)
 		if !betweenParties {
 			writeErr(w, http.StatusBadRequest, "回复引用不成立：只能引用你们两人之间的一条消息")
 			return
 		}
+		// The IOA edge needs the transport id; the application id the prompt
+		// showed rides in content so a compacted reader can still name it.
+		quotedID = quoted.ID
 	}
 	// The commander is a participant like an intent is (98 §6.2): a message
 	// addressed to it is stored the same way and delivered by the same service,
@@ -608,15 +597,15 @@ func (s *Server) agentSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "操作员不使用 generation")
 			return
 		}
-		msg, created, err := s.Store.AddMessage(model.Message{ProjectID: id.ProjectID, FromParticipantID: id.ParticipantID, FromRunID: id.RunID, FromGeneration: id.Generation, ToParticipantID: collab.OperatorID, Kind: req.Kind, Text: req.Text, FactRefs: req.FactRefs, InReplyTo: req.InReplyTo, IdempotencyKey: req.IdempotencyKey, Durable: true, Status: model.MessageAccepted})
+		msg, created, err := s.postPeerMessage(r.Context(), id, req, collab.OperatorID, quotedID, quotedAppID)
 		if err != nil {
-			s.writeDirectiveMessageError(w, collab.OperatorID, err)
+			s.writeOutboundError(w, err)
 			return
 		}
 		if created {
 			s.appendCollabEvent(id.RunID, msg, "out", msg.Status)
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"message": msg, "created": created, "delivery": msg.Status, "note": "已登记到操作员通信页，未表示已读"})
+		writeJSON(w, sentStatus(created), map[string]any{"message": msg, "created": created, "delivery": msg.Status})
 		return
 	}
 	if req.To == collab.CommanderID {
@@ -624,41 +613,16 @@ func (s *Server) agentSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "指挥官不使用 generation：不要带 to_generation")
 			return
 		}
-		created, isNew, err := s.Store.AddMessage(model.Message{
-			Durable:           req.Durable,
-			ProjectID:         id.ProjectID,
-			FromParticipantID: id.ParticipantID, FromRunID: id.RunID, FromGeneration: id.Generation,
-			ToParticipantID: collab.CommanderID,
-			Kind:            req.Kind, Text: req.Text, FactRefs: req.FactRefs,
-			InReplyTo: req.InReplyTo, IdempotencyKey: req.IdempotencyKey,
-			Status: model.MessageQueued,
-		})
+		msg, created, err := s.postPeerMessage(r.Context(), id, req, collab.CommanderID, quotedID, quotedAppID)
 		if err != nil {
-			if errors.Is(err, store.ErrIdempotencyConflict) {
-				writeErr(w, http.StatusConflict, err.Error())
-				return
-			}
-			if errors.Is(err, store.ErrMessageBackpressure) {
-				s.writeBackpressure(w, collab.CommanderID, err)
-				return
-			}
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			s.writeOutboundError(w, err)
 			return
 		}
-		if !isNew {
-			// A retry of an accepted message must not deliver twice. An unknown
-			// row comes back queued (the store requeued it), and saying so is
-			// what tells the sender the retry actually did something.
-			writeJSON(w, http.StatusOK, map[string]any{"message": created, "created": false, "delivery": created.Status,
-				"requeued": created.Status == model.MessageQueued && created.Redeliveries > 0})
-			return
-		}
-		delivery := s.deliverToCommander(r.Context(), created)
 		// The sender's own event stream records the outgoing message too, so a
 		// peek at that run can tell what it said, to whom, and when.
-		s.appendCollabEvent(id.RunID, delivery, "out", delivery.Status)
-		writeJSON(w, http.StatusAccepted, map[string]any{
-			"message": delivery, "created": true, "delivery": delivery.Status,
+		s.appendCollabEvent(id.RunID, msg, "out", msg.Status)
+		writeJSON(w, sentStatus(created), map[string]any{
+			"message": msg, "created": created, "delivery": msg.Status,
 		})
 		return
 	}
@@ -688,276 +652,94 @@ func (s *Server) agentSendMessage(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("目标已换代（请求 %d，当前 %d）：旧 run 不能给新 holder 投递", req.ToGeneration, target.Attempts))
 		return
 	}
-	// Refuse a finished direction instead of storing a message its holder will
+	// Refuse a finished direction instead of writing a message its holder will
 	// never see; reopening is an explicit retry/reopen.
 	switch target.Status {
-	case model.StatusDone, model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+	case model.StatusDone, model.StatusParked:
 		writeErr(w, http.StatusConflict, "目标意图已结束（"+target.Status+"）：消息不能复活它。重开归指挥官或操作员——把请求 handoff 给指挥官，由它决定 continue 还是 retry")
 		return
 	}
 
-	msg := model.Message{
-		Durable:           req.Durable,
-		ProjectID:         id.ProjectID,
-		FromParticipantID: id.ParticipantID, FromRunID: id.RunID, FromGeneration: id.Generation,
-		ToParticipantID: req.To, ToGeneration: target.Attempts,
-		Kind: req.Kind, Text: req.Text, FactRefs: req.FactRefs,
-		InReplyTo: req.InReplyTo, IdempotencyKey: req.IdempotencyKey,
-		Status: model.MessageQueued,
-	}
-	created, isNew, err := s.Store.AddMessage(msg)
+	msg, created, err := s.postPeerMessage(r.Context(), id, req, req.To, quotedID, quotedAppID)
 	if err != nil {
-		if errors.Is(err, store.ErrIdempotencyConflict) {
-			writeErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		if errors.Is(err, store.ErrMessageBackpressure) {
-			s.writeBackpressure(w, req.To, err)
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		s.writeOutboundError(w, err)
 		return
 	}
-	if !isNew {
-		// A retry of an accepted message must not deliver twice; an unknown row
-		// was requeued by the store, and `requeued` says the retry had an effect.
-		writeJSON(w, http.StatusOK, map[string]any{"message": created, "created": false, "delivery": created.Status,
-			"requeued": created.Status == model.MessageQueued && created.Redeliveries > 0})
-		return
-	}
-
-	delivery := s.deliverMessage(r.Context(), target, created)
-	s.appendCollabEvent(id.RunID, delivery, "out", delivery.Status)
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"message": delivery, "created": true, "delivery": delivery.Status,
+	s.appendCollabEvent(id.RunID, msg, "out", msg.Status)
+	writeJSON(w, sentStatus(created), map[string]any{
+		"message": msg, "created": created, "delivery": msg.Status,
 	})
 }
 
-func (s *Server) deliverMessage(ctx context.Context, target model.Intent, msg model.Message) model.Message {
-	workDir := filepath.Join(s.CaseRoot, target.ID)
-	sess, hasSession := aopexec.ReadSession(workDir)
-	run, hasRun := s.Store.GetRun(target.RunID)
-	live := target.Status == model.StatusRunning && hasRun && run.Status == model.RunRunning && hasSession
-	if !live || (s.Say == nil && s.SayEvent == nil) {
-		// Between turns or waiting to start: keep it queued. The next run can
-		// read it, and nothing silently starts an untracked harness turn.
-		return msg
+// postPeerMessage writes one participant-to-participant message into IOA. The
+// retry key is folded into the application id so a retried request reuses the
+// same event; the projection then answers whether it was already written.
+func (s *Server) postPeerMessage(ctx context.Context, id collab.Identity, req sendMessageReq, to, replyTo, quotedAppID string) (model.Message, bool, error) {
+	eventID := messageEventID("peer\x00" + id.ProjectID + "\x00" + id.ParticipantID + "\x00" + to + "\x00" + req.IdempotencyKey)
+	out := outgoingMessage{
+		To: to, From: id.ParticipantID, Kind: req.Kind, Text: req.Text,
+		EventID: eventID, InReplyTo: quotedAppID, ReplyTo: replyTo,
+		FactRefs: req.FactRefs,
 	}
-	claimed, acquired, claimErr := s.Store.BeginMessageDelivery(msg.ID, run.ID)
-	if claimErr != nil {
-		log.Printf("消息 %s 投递准入失败：%v", msg.ID, claimErr)
-		return msg
-	}
-	if !acquired {
-		return claimed
-	}
-	var deliveryID string
-	var sayErr error
-	if claimed.Kind == model.MessageResult && len(claimed.Chain) > 0 && s.SayResult != nil {
-		deliveryID, sayErr = s.SayResult(ctx, target, sess, formatPeerMessage(claimed), claimed.EventID, claimed.Chain)
-	} else {
-		deliveryID, sayErr = s.sayText(ctx, target, sess, formatPeerMessage(claimed), claimed.Interrupt, claimed.EventID)
-	}
-	errText := ""
-	if sayErr != nil {
-		errText = sayErr.Error()
-	}
-	final, uerr := s.Store.FinishMessageDelivery(msg.ID, deliveryID, target.RunID, "ioa", errText)
-	if uerr != nil {
-		log.Printf("消息 %s 投递结果写盘失败：%v", msg.ID, uerr)
-		return claimed
-	}
-	// Audit the delivery in the recipient run's own event stream. The full body
-	// stays in the message ledger; the journal gets the ids, direction and a
-	// clipped excerpt, so peeking a run shows "it was interrupted by whom"
-	// without turning the event log into a second mailbox (docs/17 §3.3).
-	s.appendCollabEvent(target.RunID, final, "in", final.Status)
-	return final
-}
-
-// sayText prefers the event-id carrying transport, falling back to the plain
-// Say hook for tests and for hosts that predate the stable id.
-func (s *Server) sayText(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string) (string, error) {
-	if s.SayEvent != nil {
-		return s.SayEvent(ctx, in, sess, text, interrupt, eventID)
-	}
-	if s.Say == nil {
-		return "", ErrSayUnavailable
-	}
-	return s.Say(ctx, in, sess, text, interrupt)
-}
-
-// formatPeerMessage is the text the receiving model sees. It carries the
-// addressing/reply/fact metadata in a readable prefix; IOA itself only carries a
-// session target, so without this the model would see an anonymous sentence.
-func formatPeerMessage(m model.Message) string {
-	if m.NoticeFactID != "" {
-		// A live mechanical notice is a one-line pointer, not a chat turn. The
-		// receiving model must read the fact itself; the notice carries no body
-		// and no authorization.
-		var b strings.Builder
-		b.WriteString("[共享发现]")
-		b.WriteString(" from=" + m.FromParticipantID)
-		b.WriteString(" fact=" + m.NoticeFactID)
-		if m.NoticeVersion > 0 {
-			fmt.Fprintf(&b, " v=%d", m.NoticeVersion)
+	if req.IdempotencyKey != "" {
+		if old, ok, err := s.replayOutgoing(out); err != nil {
+			return model.Message{}, false, err
+		} else if ok {
+			return old, false, nil
 		}
-		if m.Coalesced > 0 {
-			fmt.Fprintf(&b, " 合并=%d", m.Coalesced)
-		}
-		b.WriteString(" message_id=" + m.ID)
-		b.WriteString("\n")
-		b.WriteString(m.Text)
-		return b.String()
 	}
-	var b strings.Builder
-	b.WriteString("[collab]")
-	b.WriteString(" from=" + m.FromParticipantID)
-	b.WriteString(" to=" + m.ToParticipantID)
-	if m.Kind != "" {
-		b.WriteString(" kind=" + m.Kind)
-	}
-	b.WriteString(" message_id=" + m.ID)
-	if m.InReplyTo != "" {
-		b.WriteString(" in_reply_to=" + m.InReplyTo)
-	}
-	if len(m.FactRefs) > 0 {
-		b.WriteString(" facts=" + strings.Join(m.FactRefs, ","))
-	}
-	b.WriteString("\n")
-	b.WriteString(m.Text)
-	return b.String()
-}
-
-// listMessages is the operator's view of the project conversation. It is not
-// participant-authenticated: the console token already gates /p/<id>/api.
-//
-// A harness executor can reach this same route with its per-run credential:
-// cmd/saker admits project reads for sessions and attaches the executor identity so
-// direction-scoped handlers can narrow (see auth.go). Without narrowing here the
-// route would hand one direction every other direction's conversation, while the
-// participant surface (/agent/.../api/messages) returns only the caller's own
-// box. When an identity is attached, use that same box read so the two entries
-// cannot disagree. The commander carries no intent identity on this base (it
-// coordinates every direction), and the operator has none at all, so both keep
-// the project-wide view.
-func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	box, boxOK := messageBox(r)
-	if !boxOK {
-		writeErr(w, http.StatusBadRequest, `box 只支持 "sent" 或 "inbox"`)
-		return
-	}
-	if id, ok := identityOf(r); ok {
-		after, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("after")), 10, 64)
-		msgs := s.Store.MessagesForBox(id.ParticipantID, after, limit, box)
-		writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
-		return
-	}
-	// The filter is applied while counting and paging, not to the newest rows
-	// afterwards: filtering a tail loses matching rows just below the cut and
-	// reports a total the returned rows can never reach.
-	msgs, total := s.Store.MessagesPageWhere(limit, messageFilterFunc(r))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"messages": msgs,
-		// total is the conversation the filter admits; truncated says the page
-		// is a tail of it. Without both, a 3,000-message project looks complete.
-		"total":     total,
-		"truncated": len(msgs) < total,
-	})
-}
-
-func (s *Server) agentMessages(w http.ResponseWriter, r *http.Request) {
-	id, ok := identityOf(r)
-	if !ok {
-		writeErr(w, http.StatusUnauthorized, "缺少协作身份")
-		return
-	}
-	box, boxOK := messageBox(r)
-	if !boxOK {
-		writeErr(w, http.StatusBadRequest, `box 只支持 "sent" 或 "inbox"`)
-		return
-	}
-	after, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("after")), 10, 64)
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	msgs := s.Store.MessagesForBox(id.ParticipantID, after, limit, box)
-	var next uint64 = after
-	if len(msgs) > 0 {
-		next = msgs[len(msgs)-1].Seq
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "next": next})
-}
-
-// messageBox validates the ?box= filter. An unrecognised value used to match
-// neither branch in the store and therefore returned both boxes, so a caller
-// that asked for one box silently received the other one too.
-func messageBox(r *http.Request) (string, bool) {
-	switch box := strings.TrimSpace(r.URL.Query().Get("box")); box {
-	case "", "sent", "inbox":
-		return box, true
-	}
-	return "", false
-}
-
-func (s *Server) agentAckMessage(w http.ResponseWriter, r *http.Request) {
-	id, ok := identityOf(r)
-	if !ok {
-		writeErr(w, http.StatusUnauthorized, "缺少协作身份")
-		return
-	}
-	msgID := r.PathValue("id")
-	msg, found := s.Store.MessageByID(msgID)
-	if !found {
-		writeErr(w, http.StatusNotFound, "消息不存在")
-		return
-	}
-	if msg.ToParticipantID != id.ParticipantID {
-		writeErr(w, http.StatusForbidden, "只能确认发给自己的消息")
-		return
-	}
-	updated, err := s.Store.AckMessageDelivery(msgID, r.URL.Query().Get("delivery_id"), id.RunID)
+	msg, err := s.sendOutgoing(ctx, out)
 	if err != nil {
-		if errors.Is(err, store.ErrMessageNotDelivered) {
-			// 409, not 200: the row is still queued and the sender must not read
-			// a receipt for a message the model has not been given.
-			writeErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		if errors.Is(err, store.ErrMessageDeliveryMismatch) {
-			// A late receipt from the previous session must not confirm the
-			// redelivery the current session has not necessarily read.
-			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "message_delivery_mismatch"})
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return model.Message{}, false, err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"message": updated})
+	return msg, true, nil
 }
 
 // factView is the participant's summary shape: enough to decide whether to read
-// the full fact. Doc and evidence bodies are the depth path, not the list.
+// the full fact. Doc and evidence bodies are the depth path, not the list. The
+// row has no verification status; withdrawn is derived from the retraction
+// fields and is the only state it carries.
 type factView struct {
-	EntityRef      string      `json:"entity_ref,omitempty"`
-	SourceRunID    string      `json:"source_run_id,omitempty"`
-	DeclarationRef string      `json:"declaration_ref,omitempty"`
-	DeclarationID  string      `json:"declaration_id,omitempty"`
-	ClaimVersion   uint64      `json:"claim_version"`
-	ObservedAt     *time.Time  `json:"observed_at,omitempty"`
-	ContextRef     string      `json:"execution_context_ref,omitempty"`
-	ID             string      `json:"id"`
-	IntentID       string      `json:"intent_id"`
-	Kind           string      `json:"kind"`
-	Title          string      `json:"title"`
-	Summary        string      `json:"summary,omitempty"`
-	Confidence     string      `json:"confidence,omitempty"`
-	Origin         string      `json:"origin,omitempty"`
-	Proof          string      `json:"proof,omitempty"`
-	Status         string      `json:"status"`
-	EvidenceIDs    []string    `json:"evidence_ids,omitempty"`
-	Tags           []string    `json:"tags,omitempty"`
-	Refs           []model.Ref `json:"refs,omitempty"`
-	CreatedAt      time.Time   `json:"created_at"`
+	EntityRef          string      `json:"entity_ref,omitempty"`
+	SourceRunID        string      `json:"source_run_id,omitempty"`
+	DeclarationRef     string      `json:"declaration_ref,omitempty"`
+	DeclarationID      string      `json:"declaration_id,omitempty"`
+	ClaimVersion       uint64      `json:"claim_version"`
+	ObservedAt         *time.Time  `json:"observed_at,omitempty"`
+	ContextRef         string      `json:"execution_context_ref,omitempty"`
+	ID                 string      `json:"id"`
+	IntentID           string      `json:"intent_id"`
+	Kind               string      `json:"kind"`
+	Title              string      `json:"title"`
+	Summary            string      `json:"summary,omitempty"`
+	DeclaredConfidence string      `json:"declared_confidence,omitempty"`
+	Origin             string      `json:"origin,omitempty"`
+	Proof              string      `json:"proof,omitempty"`
+	Withdrawn          bool        `json:"withdrawn"`
+	EvidenceIDs        []string    `json:"evidence_ids,omitempty"`
+	Tags               []string    `json:"tags,omitempty"`
+	Refs               []model.Ref `json:"refs,omitempty"`
+	CreatedAt          time.Time   `json:"created_at"`
+}
+
+// factJSON is one ledger row as the HTTP read views show it: the stored fact
+// plus the withdrawal bit derived from its retraction fields. A fact has no
+// verification status to serialize, so this derived bit is the whole state.
+type factJSON struct {
+	model.Fact
+	Withdrawn bool `json:"withdrawn"`
+}
+
+func factJSONOf(f model.Fact) factJSON {
+	return factJSON{Fact: f, Withdrawn: f.Withdrawn()}
+}
+
+func factJSONList(facts []model.Fact) []factJSON {
+	out := make([]factJSON, 0, len(facts))
+	for _, f := range facts {
+		out = append(out, factJSONOf(f))
+	}
+	return out
 }
 
 func (s *Server) agentFacts(w http.ResponseWriter, r *http.Request) {
@@ -978,8 +760,8 @@ func toFactView(f model.Fact) factView {
 		EntityRef: f.EntityRef,
 		ID:        f.ID, IntentID: f.IntentID, Kind: f.Kind, Title: f.Title, SourceRunID: f.SourceRunID, DeclarationRef: f.DeclarationRef,
 		DeclarationID: f.DeclarationID, ClaimVersion: f.ClaimVersion, ObservedAt: f.ObservedAt, ContextRef: f.ExecutionContextRef,
-		Summary: f.Summary, Confidence: f.Confidence, Origin: f.Origin,
-		Proof: f.Proof, Status: f.Status, EvidenceIDs: f.EvidenceIDs,
+		Summary: f.Summary, DeclaredConfidence: f.DeclaredConfidence, Origin: f.Origin,
+		Proof: f.Proof, Withdrawn: f.Withdrawn(), EvidenceIDs: f.EvidenceIDs,
 		Tags: f.Tags, Refs: f.Refs, CreatedAt: f.CreatedAt,
 	}
 }

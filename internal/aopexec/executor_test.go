@@ -19,6 +19,7 @@ import (
 
 	"github.com/kksty/saker/internal/aop"
 	pb "github.com/kksty/saker/internal/aop/pb"
+	types "github.com/kksty/saker/internal/aop/types"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/ws"
 )
@@ -61,6 +62,92 @@ type fakeHost struct {
 	// replay makes a continued turn arrive after the previous turn's history,
 	// the way an un-cursored WatchEvents subscription does.
 	replay bool
+	// child publishes one subagent session under this turn. It is nil for the
+	// parent-only fixtures; when set, the turn goroutine also sends the
+	// spawning tool call and the child lifecycle.
+	child *fakeChild
+	// noParentUsage omits the parent's usage event and terminal usage, so the
+	// parent coverage stays unknown while a child reports real tokens.
+	noParentUsage bool
+	// rootParent makes the host publish its own SessionStarted with this parent
+	// id, the shape the harness uses for `<base>` on `<base>-session-runtime:…`.
+	// It is runtime lineage, not a delegation, and must not reach executor.Event
+	// as ParentSessionID.
+	rootParent string
+}
+
+// fakeChild makes the fake host publish a subagent session: its own
+// SessionStarted (with the structured parent link and delegation mode), a usage
+// event, one assistant message and a terminal. late moves the terminal after
+// the parent's turn_ended, which is what an async subagent looks like on the
+// parent subscription.
+type fakeChild struct {
+	sessionID   string
+	turnID      string
+	parentCall  string
+	parent      string // override for the "belongs to another parent" case
+	runMode     string
+	contextMode string
+	tokens      int
+	requests    int
+	missing     int
+	// toolCall overrides the parent tool call id the fake publishes. Leaving it
+	// empty publishes the call the child names, so the child binds; setting a
+	// different value is the "call was never seen" case.
+	toolCall string
+	// terminalOnly omits the per-call usage event so a test can prove that
+	// usage carried only by a late terminal is not invented from nothing.
+	terminalOnly bool
+	late         bool
+}
+
+func (c *fakeChild) session() string {
+	if c == nil || c.sessionID == "" {
+		return "child-1"
+	}
+	return c.sessionID
+}
+func (c *fakeChild) turn() string {
+	if c == nil || c.turnID == "" {
+		return "child-turn"
+	}
+	return c.turnID
+}
+func (c *fakeChild) call() string {
+	if c == nil || c.parentCall == "" {
+		return "call-child"
+	}
+	return c.parentCall
+}
+func (c *fakeChild) runModeValue() string {
+	if c == nil || c.runMode == "" {
+		return "background"
+	}
+	return c.runMode
+}
+func (c *fakeChild) contextModeValue() string {
+	if c == nil || c.contextMode == "" {
+		return "fresh"
+	}
+	return c.contextMode
+}
+func (c *fakeChild) usage() *pb.TokenUsage {
+	u := &pb.TokenUsage{TotalTokens: uint64(c.tokens)}
+	if c.requests > 0 || c.missing > 0 {
+		u.Detail = map[string]uint64{"requests": uint64(c.requests), "usage_missing": uint64(c.missing)}
+	}
+	return u
+}
+
+// delegationExtension builds the cyber.agent.DelegationDetail Any the harness
+// attaches to a child SessionStarted, from the vendored generated type.
+func delegationExtension(t *testing.T, runMode, contextMode string) *anypb.Any {
+	t.Helper()
+	extension, err := anypb.New(&types.DelegationDetail{ContextMode: contextMode, RunMode: runMode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return extension
 }
 
 // runGoalFixture is one decoded saker.RunGoal extension as the fake host read
@@ -234,7 +321,29 @@ func (h *fakeHost) handler(t *testing.T) http.HandlerFunc {
 							StopReason: "canceled", Error: &pb.ProtocolError{Code: "canceled", Message: "context canceled"},
 						}}})
 					}
+					if h.rootParent != "" {
+						event(sub, &pb.Event{SessionId: sid, Payload: &pb.Event_SessionStarted{SessionStarted: &pb.SessionStarted{
+							Model: "root-model", ParentSessionId: h.rootParent,
+						}}})
+					}
 					event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_TurnStarted{TurnStarted: &pb.TurnStarted{}}})
+					if h.rootParent != "" {
+						// After the runtime session's lifecycle events, the harness
+						// emits the turn's content under the stable root id. These
+						// are the run's own work and must not be filtered out.
+						event(sub, &pb.Event{SessionId: h.rootParent, TurnId: tid, Payload: &pb.Event_ToolCall{ToolCall: &pb.ToolCall{
+							Id: "call-root", Name: "bash", Kind: "bash",
+						}}})
+						event(sub, &pb.Event{SessionId: h.rootParent, TurnId: tid, Payload: &pb.Event_ToolResult{ToolResult: &pb.ToolResult{
+							CallId: "call-root", Name: "bash", IsError: false,
+							Output: []*pb.Content{{Value: &pb.Content_Text{Text: &pb.TextContent{Text: "root-ok"}}}},
+						}}})
+						// A later turn's event under the same root id is not this
+						// turn's work; the alias must not widen the turn boundary.
+						event(sub, &pb.Event{SessionId: h.rootParent, TurnId: "turn-stale", Payload: &pb.Event_ToolCall{ToolCall: &pb.ToolCall{
+							Id: "call-stale", Name: "bash", Kind: "bash",
+						}}})
+					}
 					if h.hold {
 						select {
 						case <-canceled:
@@ -254,11 +363,55 @@ func (h *fakeHost) handler(t *testing.T) http.HandlerFunc {
 						Name: "bash", IsError: false,
 						Output: []*pb.Content{{Value: &pb.Content_Text{Text: &pb.TextContent{Text: "ok"}}}},
 					}}})
-					event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_Usage{Usage: &pb.TokenUsage{TotalTokens: 12}}})
-					event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_TurnEnded{TurnEnded: &pb.TurnEnded{
-						StopReason: "completed",
-						Usage:      &pb.TokenUsage{TotalTokens: 5715},
-					}}})
+					if child := h.child; child != nil {
+						parent := child.parent
+						if parent == "" {
+							parent = sid
+						}
+						// The parent tool call is what the child start binds to;
+						// an id the executor never saw must leave the child out.
+						call := child.call()
+						if child.toolCall != "" {
+							call = child.toolCall
+						}
+						event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_ToolCall{ToolCall: &pb.ToolCall{
+							Id: call, Name: "subagent", Kind: "subagent",
+						}}})
+						event(sub, &pb.Event{
+							SessionId:  child.session(),
+							Extensions: []*anypb.Any{delegationExtension(t, child.runModeValue(), child.contextModeValue())},
+							Payload: &pb.Event_SessionStarted{SessionStarted: &pb.SessionStarted{
+								Model: "child-model", ParentSessionId: parent, ParentToolCallId: child.call(),
+							}},
+						})
+						if !child.terminalOnly {
+							event(sub, &pb.Event{SessionId: child.session(), TurnId: child.turn(), Payload: &pb.Event_Usage{Usage: child.usage()}})
+						}
+						event(sub, &pb.Event{SessionId: child.session(), TurnId: child.turn(), Payload: &pb.Event_Message{Message: &pb.Message{
+							Role: "assistant", Content: []*pb.Content{{Value: &pb.Content_Text{Text: &pb.TextContent{Text: "child result"}}}},
+						}}})
+						if !child.late {
+							event(sub, &pb.Event{SessionId: child.session(), TurnId: child.turn(), Payload: &pb.Event_TurnEnded{TurnEnded: &pb.TurnEnded{
+								StopReason: "completed", Usage: child.usage(),
+							}}})
+							event(sub, &pb.Event{SessionId: child.session(), Payload: &pb.Event_SessionEnded{SessionEnded: &pb.SessionEnded{Reason: "completed"}}})
+						}
+					}
+					if !h.noParentUsage {
+						event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_Usage{Usage: &pb.TokenUsage{TotalTokens: 12}}})
+					}
+					ended := &pb.TurnEnded{StopReason: "completed"}
+					if !h.noParentUsage {
+						ended.Usage = &pb.TokenUsage{TotalTokens: 5715}
+					}
+					event(sub, &pb.Event{SessionId: sid, TurnId: tid, Payload: &pb.Event_TurnEnded{TurnEnded: ended}})
+					if child := h.child; child != nil && child.late {
+						time.Sleep(30 * time.Millisecond)
+						event(sub, &pb.Event{SessionId: child.session(), TurnId: child.turn(), Payload: &pb.Event_TurnEnded{TurnEnded: &pb.TurnEnded{
+							StopReason: "completed", Usage: child.usage(),
+						}}})
+						event(sub, &pb.Event{SessionId: child.session(), Payload: &pb.Event_SessionEnded{SessionEnded: &pb.SessionEnded{Reason: "completed"}}})
+					}
 				}(watchID, req.GetSessionId(), req.GetTurnId())
 			case *pb.ProtocolMessage_CancelTurnRequest:
 				h.mu.Lock()
@@ -461,6 +614,27 @@ func TestRunReferencesSkillFileAndKeepsItsBaseDirectory(t *testing.T) {
 	}
 	if !strings.Contains(h.prompts[0], skill) || strings.Contains(h.prompts[0], "HANDOFF-RULE-42") {
 		t.Fatalf("AOP prompt must reference the skill file without inlining its body: %q", h.prompts[0])
+	}
+}
+
+// A staged skill is referenced relative to the case, so the executor's file
+// tools can open it inside the session workspace. Before this, only an absolute
+// control-plane path was emitted and the file tools rejected it.
+func TestRelativeSkillReferenceResolvesInsideTheCase(t *testing.T) {
+	work := t.TempDir()
+	dir := filepath.Join(work, ".saker", "skills", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := skillPrompt([]string{".saker/skills/demo/SKILL.md"}, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, ".saker/skills/demo/SKILL.md") || strings.Contains(got, work) {
+		t.Fatalf("relative skill reference = %q", got)
 	}
 }
 

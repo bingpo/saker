@@ -3,6 +3,7 @@ package retrieval
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
@@ -27,7 +28,8 @@ func TestExperienceRequiresDirectedProvenanceAndExplicitEntityBinding(t *testing
 	db.Intents[0].FromFactIDs = nil
 	check("missing")
 	db.Intents[0].FromFactIDs = []string{"a"}
-	db.Facts[1].Status = "rejected"
+	withdrawnAt := time.Now()
+	db.Facts[1].RetractedAt = &withdrawnAt
 	check("missing")
 }
 

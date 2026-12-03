@@ -1,12 +1,15 @@
 package settings
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/kksty/saker/internal/ws"
 )
 
 func TestRuntimeConfigUsesOnlySingleConnectionAndPreservesLegacySource(t *testing.T) {
@@ -181,6 +184,34 @@ func TestRuntimeConfigWritesBoundedTrafficDefaults(t *testing.T) {
 	}
 	if got := runtimeInt(t, traffic, "body_retention_bytes"); got != 2147483648 {
 		t.Fatalf("body_retention_bytes = %d, want 2147483648", got)
+	}
+}
+
+// The AOP client can only assemble an event that fits ws.MaxMessage, and one
+// aop.traffic.Flow event may carry both a request and a response body. The
+// configured per-body cap must therefore leave room for two bodies plus the
+// envelope; the default 8 MiB has to fit.
+func TestTrafficBodyCapFitsTheAOPFrame(t *testing.T) {
+	if got := 2*defaultTrafficBodyMaxBytes + trafficEventEnvelopeReserve; got > ws.MaxMessage {
+		t.Fatalf("two default bodies + envelope = %d bytes, over the %d-byte AOP frame cap", got, ws.MaxMessage)
+	}
+	if got := maxTrafficBodyBytes(); got < defaultTrafficBodyMaxBytes {
+		t.Fatalf("per-body max %d is below the default %d", got, defaultTrafficBodyMaxBytes)
+	}
+}
+
+// A body cap that would make one flow event exceed the AOP frame is rejected at
+// save time, not at scan start. 2026-11-29: an 8 MiB heapdump body produced an
+// 8,389,810-byte event and the old 8 MiB cap killed the connection.
+func TestRuntimeConfigRejectsBodyTooLargeForAOPFrame(t *testing.T) {
+	dir := t.TempDir()
+	source := writeOperatorConfig(t, dir, fmt.Sprintf("llm:\n  base_url: http://gateway.test/v1\n  model: route\n  api_key: key\ntraffic:\n  body_max_bytes: %d\n", maxTrafficBodyBytes()+1))
+	s, err := LoadAt(filepath.Join(dir, "settings.json"), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RuntimeConfig(filepath.Join(dir, "runtime")); err == nil || !strings.Contains(err.Error(), "AOP 单帧") {
+		t.Fatalf("body over the AOP frame cap was accepted: %v", err)
 	}
 }
 

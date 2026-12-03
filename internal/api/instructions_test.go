@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 
 func TestPersistentInstructionAPIKeepsPausedGuidanceOutsideFacts(t *testing.T) {
 	s, _ := newBindingServer(t)
+	posts := installPostRecorder(s)
 	s.paused.Store(true)
 	rec := call(t, s, "POST", "/api/instructions", map[string]any{"text": "不访问内网", "idempotency_key": "scope"})
 	if rec.Code != 201 {
@@ -29,8 +29,11 @@ func TestPersistentInstructionAPIKeepsPausedGuidanceOutsideFacts(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Store.Snapshot().Facts) != 0 || len(s.Store.PendingFor(collab.CommanderID)) != 1 {
-		t.Fatal("guidance lost or became fact")
+	if len(s.Store.Snapshot().Facts) != 0 || len(s.Store.Snapshot().Messages) != 0 {
+		t.Fatal("guidance lost or became fact/message")
+	}
+	if post := posts.last(); post.ToParticipantID != collab.CommanderID || post.Kind != "instruction" {
+		t.Fatalf("instruction notice = %+v", post)
 	}
 	if rec := call(t, s, "PUT", "/api/instructions/"+out.Instruction.ID, map[string]any{"version": 1, "text": "新的边界", "state": "active"}); rec.Code != 200 {
 		t.Fatal(rec.Body.String())
@@ -64,26 +67,6 @@ func TestCommanderEveryTurnReceivesCurrentInstructionsIncludingRevocation(t *tes
 	}
 }
 
-func TestInboxDrainsOldestMessagesBeforeNewTraffic(t *testing.T) {
-	s, _ := newBindingServer(t)
-	ids := []string{}
-	for i := 0; i < 25; i++ {
-		m, _, err := s.Store.AddMessage(model.Message{FromParticipantID: "a", ToParticipantID: "b", Text: fmt.Sprintf("message-%02d", i)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, m.ID)
-	}
-	first := s.inboxSection("b", "fixture", "run", "", 0)
-	if !strings.Contains(first, ids[0]) || strings.Contains(first, ids[10]) {
-		t.Fatal("old messages starved")
-	}
-	_, _, _ = s.Store.AddMessage(model.Message{FromParticipantID: "a", ToParticipantID: "b", Text: "newest"})
-	second := s.inboxSection("b", "fixture2", "run", "", 0)
-	if !strings.Contains(second, ids[10]) || strings.Contains(second, "newest") {
-		t.Fatal("new traffic displaced queued work")
-	}
-}
 
 func TestParticipantCannotReadCommanderSavedMessages(t *testing.T) {
 	f := newAgentFixture(t)

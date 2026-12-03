@@ -32,7 +32,8 @@ func (e *hookExec) Run(ctx context.Context, req executor.Request, emit func(exec
 }
 
 // reportRunFixture is the smallest ledger a complete report can be written from:
-// one verified conclusion with one real evidence file inside the case.
+// one live conclusion with one real evidence file inside the case, plus a review
+// record. The review is only a record — it changes no fact state.
 func reportRunFixture(t *testing.T) (st *store.Store, caseRoot string, fact model.Fact, ev model.Evidence) {
 	t.Helper()
 	root := t.TempDir()
@@ -52,7 +53,7 @@ func reportRunFixture(t *testing.T) (st *store.Store, caseRoot string, fact mode
 		t.Fatal(err)
 	}
 	fact, err = st.AddFact(model.Fact{
-		IntentID: "in_1", Kind: "vuln", Title: "/admin 越权", Status: "unverified",
+		IntentID: "in_1", Kind: "vuln", Title: "/admin 越权",
 		EvidenceIDs: []string{ev.ID}, Origin: model.OriginDeclared,
 	})
 	if err != nil {
@@ -65,8 +66,9 @@ func reportRunFixture(t *testing.T) (st *store.Store, caseRoot string, fact mode
 	return st, caseRoot, fact, ev
 }
 
-// writeCompleteReport writes the three artifacts Validate expects, referencing
-// the evidence copy the generator has already made.
+// writeCompleteReport writes the two artifacts Validate expects, referencing the
+// evidence copy the generator has already made. The body is deliberately
+// free-form: only findings.json and the evidence it cites are structural.
 func writeCompleteReport(t *testing.T, workDir, factID, evidenceRel string) {
 	t.Helper()
 	writeFile := func(rel, body string) {
@@ -80,30 +82,17 @@ func writeCompleteReport(t *testing.T, workDir, factID, evidenceRel string) {
 		}
 	}
 	findings, err := json.Marshal([]Finding{{
-		Fact: factID, FactClaimVersion: 1, Verdict: VerdictConfirmed, Title: "/admin 越权",
-		Location: "http://target/admin", Preconditions: "普通用户会话",
-		Impact: "读取全部订单", Trace: "GET /admin → 200",
-		Evidence: []string{evidenceRel},
+		Fact: factID, FactClaimVersion: 1, Title: "/admin 越权",
+		Description:  "普通用户可直接读取 /admin 的全部订单",
+		Reproduction: "用普通用户会话 GET /admin，返回 200 与全部订单",
+		Evidence:     []string{evidenceRel},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(IndexFile, "# 报告\n\n- 结论：/admin 越权\n")
+	writeFile(IndexFile, "# 报告\n\n### "+factID+" /admin 越权\n\n- 描述：普通用户可直接读取 /admin 的全部订单\n"+
+		"- 复现方式：用普通用户会话 GET /admin\n- 证据文件：["+filepath.Base(evidenceRel)+"]("+evidenceRel+")\n")
 	writeFile(Findings, string(findings))
-	writeFile(FindingsDir+"/"+factID+".md", "# /admin 越权\n\n证据："+evidenceRel+"\n")
-}
-
-func readSnapshotFile(t *testing.T, dir string) snapshot {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, Snapshot))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var s snapshot
-	if err := json.Unmarshal(raw, &s); err != nil {
-		t.Fatalf("snapshot is not json: %v", err)
-	}
-	return s
 }
 
 // The report's snapshot facts, source digest, instruction versions and validation
@@ -166,6 +155,9 @@ func TestReportSnapshotDigestAndValidationShareOneFrozenMoment(t *testing.T) {
 	if len(s.Instructions) != 0 {
 		t.Fatalf("commander messages leaked into report snapshot: %+v", s.Instructions)
 	}
+	if s.Facts[0].Review == nil || s.Facts[0].Review.VerifierRun != "run-report-test" {
+		t.Fatalf("snapshot review = %+v, want the current assertion's record", s.Facts[0].Review)
+	}
 
 	// The run row froze the same instruction version.
 	run, ok := st.GetRun(meta.RunID)
@@ -188,6 +180,9 @@ func TestReportSnapshotDigestAndValidationShareOneFrozenMoment(t *testing.T) {
 	// required to have a findings row, and every rule still passes.
 	if meta.Status != StatusReady {
 		t.Fatalf("report status = %q, want ready; checks = %+v", meta.Status, meta.Checks)
+	}
+	if len(meta.Checks) != 4 {
+		t.Fatalf("checks = %+v, want the four evidence-integrity rules", meta.Checks)
 	}
 	for _, c := range meta.Checks {
 		if !c.OK {
@@ -340,6 +335,30 @@ func TestGenerateRefusesTamperedPreservedEvidence(t *testing.T) {
 	}
 }
 
+// The writer used to receive a control-plane SKILL.md path, which the file
+// tools refuse (absolute, outside the session workspace) and which does not
+// exist on another node. The report body is role-only: its embedded body is
+// injected into this turn, not installed in the shared skill discovery
+// directory.
+func TestReportRunInjectsTheReportSkillBody(t *testing.T) {
+	st, caseRoot, _, _ := reportRunFixture(t)
+	var got executor.Request
+	ex := &hookExec{run: func(_ context.Context, req executor.Request, _ func(executor.Event)) (executor.Result, error) {
+		got = req
+		return executor.Result{ExitCode: 1, Output: "stop"}, nil
+	}}
+	_, _ = (&Generator{Store: st, Exec: ex, CaseRoot: caseRoot}).Generate(context.Background())
+	if !strings.Contains(got.Prompt, "## 一、产物") {
+		t.Fatalf("report prompt does not carry the outline: %q", got.Prompt)
+	}
+	if strings.Contains(got.Prompt, "/skill:saker-report") {
+		t.Fatalf("report prompt still depends on skill discovery: %q", got.Prompt)
+	}
+	if len(got.Skills) != 0 {
+		t.Fatalf("report run still carries skill paths: %v", got.Skills)
+	}
+}
+
 // A failed or canceled writing pass is not a report: no directory, no report.json,
 // no stale meta for List() to advertise.
 func TestFailedOrCanceledReportLeavesNoAdvertisedDraft(t *testing.T) {
@@ -394,66 +413,4 @@ func TestFailedOrCanceledReportLeavesNoAdvertisedDraft(t *testing.T) {
 			}
 		}
 	})
-}
-
-// The writer can deliver reviewed findings, unreviewed candidates, and a mixture.
-func TestReportDeliveryByReviewState(t *testing.T) {
-	for _, mode := range []string{"verified", "unverified", "mixed"} {
-		t.Run(mode, func(t *testing.T) {
-			st, root, reviewed, ev := reportRunFixture(t)
-			var candidate model.Fact
-			if mode == "unverified" {
-				var err error
-				candidate, err = st.UpdateFact(reviewed.ID, func(f *model.Fact) { f.Summary = "Synthetic new observation" })
-				if err != nil {
-					t.Fatal(err)
-				}
-				if candidate.Status != "unverified" {
-					t.Fatalf("fixture status = %s", candidate.Status)
-				}
-			}
-			if mode == "mixed" {
-				var err error
-				candidate, err = st.AddFact(model.Fact{IntentID: reviewed.IntentID, Kind: "vuln", Title: "Synthetic observation", Origin: model.OriginDeclared, Status: "unverified"})
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			g := Generator{Store: st, CaseRoot: root, ReviewsDisabled: func() bool { return mode == "unverified" }, Exec: &hookExec{run: func(ctx context.Context, req executor.Request, emit func(executor.Event)) (executor.Result, error) {
-				rows := []Finding{}
-				if mode != "unverified" {
-					evidenceRel := EvidenceDir + "/" + ev.ID + "-proof.txt"
-					writeCompleteReport(t, req.WorkDir, reviewed.ID, evidenceRel)
-					var err error
-					rows, err = ReadFindings(req.WorkDir)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-				if mode != "verified" {
-					rows = append(rows, Finding{Fact: candidate.ID, FactClaimVersion: candidate.ClaimVersion, Verdict: VerdictCandidate, Title: "Synthetic observation"})
-				}
-				if mode == "unverified" {
-					if err := os.WriteFile(filepath.Join(req.WorkDir, IndexFile), []byte("# Synthetic report"), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				raw, err := json.Marshal(rows)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(req.WorkDir, Findings), raw, 0600); err != nil {
-					t.Fatal(err)
-				}
-				return executor.Result{StopReason: "completed"}, nil
-			}}}
-			if err := g.Preflight(); err != nil {
-				t.Fatal(err)
-			}
-			meta, err := g.Generate(context.Background())
-			if err != nil || meta.Status != StatusReady {
-				t.Fatalf("delivery %s: meta=%+v err=%v", mode, meta, err)
-			}
-		})
-	}
 }

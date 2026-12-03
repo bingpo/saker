@@ -38,11 +38,38 @@ func TestParseEnvelope(t *testing.T) {
 	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "message", "id": nil}); err == nil {
 		t.Fatal("null protocol field accepted")
 	}
+	// Harness v1 semantics: message carries no lifecycle/feedback fields, route
+	// and delegate need a target, return needs a source session, and only route
+	// must not carry a delegation call id.
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "message", "agent": map[string]any{"name": "x"}}); err == nil {
+		t.Fatal("message with lifecycle fields accepted")
+	}
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "inbox.route", "id": "x"}); err == nil {
+		t.Fatal("inbox.route without target accepted")
+	}
 	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "subagent.delegate", "id": "x"}); err == nil {
-		t.Fatal("delegation without call_id/agent accepted")
+		t.Fatal("delegation without target accepted")
+	}
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "subagent.return", "id": "x"}); err == nil {
+		t.Fatal("subagent.return without source session accepted")
+	}
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "inbox.route", "id": "x", "target": map[string]any{"task_id": "t"}, "call_id": "call"}); err == nil {
+		t.Fatal("inbox.route with call_id accepted")
+	}
+	// A host-owned delegate may have no call_id/agent as long as it has a target;
+	// the old hand-copied rule wrongly rejected it.
+	env, err = ParseEnvelope(map[string]any{"version": 1, "event": "subagent.delegate", "id": "x", "target": map[string]any{"session_id": "s1"}})
+	if err != nil || env == nil || env.Event != EventSubagentDelegate {
+		t.Fatalf("host-owned delegation rejected: %+v/%v", env, err)
+	}
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "task.result", "id": "x", "call_id": "call"}); err == nil {
+		t.Fatal("task.result with delegation fields accepted")
 	}
 	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "task.result", "id": "x", "interrupt": true}); err == nil {
 		t.Fatal("task.result interrupt accepted")
+	}
+	if _, err := ParseEnvelope(map[string]any{"version": 1, "event": "task.result"}); err == nil {
+		t.Fatal("task.result without a stable id accepted")
 	}
 }
 
@@ -66,6 +93,7 @@ func (f *fakeIOA) server(t *testing.T) *httptest.Server {
 			}
 			out := []map[string]any{
 				{"id": "m1", "sender": "web-id", "content": map[string]any{"text": "first"},
+					"refs": map[string]any{"messages": []string{"orig-1"}, "nodes": []string{"node-x"}},
 					"meta": map[string]any{"version": 1, "event": "message", "id": "e1", "target": map[string]any{"session_id": "s1"}}},
 				// Same stable envelope id through a different transport id: dedupe.
 				{"id": "m2", "sender": "web-id", "content": map[string]any{"text": "retry"},
@@ -110,6 +138,12 @@ func TestObserverDedupesAndPersistsCursor(t *testing.T) {
 	}
 	if records[0].Envelope == nil || records[0].Envelope.ID != "e1" {
 		t.Fatalf("first record = %+v", records[0])
+	}
+	// The reply edge is transport data, not application metadata: the observer
+	// has to persist it or the console cannot show which message a reply answers.
+	if records[0].Refs == nil || len(records[0].Refs.Messages) != 1 || records[0].Refs.Messages[0] != "orig-1" ||
+		len(records[0].Refs.Nodes) != 1 || records[0].Refs.Nodes[0] != "node-x" {
+		t.Fatalf("refs = %+v, want messages=[orig-1] nodes=[node-x]", records[0].Refs)
 	}
 	if records[1].Error == "" || records[1].Envelope != nil {
 		t.Fatalf("rejected record = %+v", records[1])

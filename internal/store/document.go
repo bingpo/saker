@@ -250,7 +250,7 @@ func (s *Store) saveGoalDocumentLocked(expected uint64, goalID, statement, start
 			// these.
 			g.Met, g.EvidenceID, g.Note = false, "", ""
 			g.From, g.FromClaimVersions, g.CompletedAt = nil, nil, nil
-			g.CompletionPolicy, g.ReceiptStale, g.ReceiptChanged = "", false, nil
+			g.ReceiptStale, g.ReceiptChanged = false, nil
 		}
 		updated = detachGoal(*g)
 		done = true

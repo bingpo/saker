@@ -19,7 +19,10 @@ import (
 // WorkDirExtensionURL for why it is not renamed with the product.
 const ToolEnvExtensionURL = "type.googleapis.com/saker.ToolEnv"
 
-// DisableNativeIOASendEnv controls the harness command without disabling its IOA connection.
+// DisableNativeIOASendEnv is the harness-side switch that hides the native ioa
+// send command without disabling the session's IOA connection. It is a wire
+// contract, not a Saker policy: Saker leaves it unset so project sessions may
+// send collaboration messages through IOA directly.
 const DisableNativeIOASendEnv = "CYBER_IOA_SEND_DISABLED"
 
 type toolEnvPayload struct {

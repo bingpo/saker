@@ -34,7 +34,6 @@ before(async () => {
   api.children = async () => []
   api.intentUsage = async () => null
   api.intentReadiness = async () => null
-  api.premisePolicy = async () => ({ mode: 'recorded' })
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: { location: { pathname: '/p/fixture/', search: '', hash: '' }, setInterval, clearInterval },
@@ -79,7 +78,7 @@ const panelProps = {
 }
 
 function factRecord(id: string, over: Record<string, unknown> = {}) {
-  return { id, title: `事实 ${id}`, kind: 'note', status: 'unverified', confidence: 'observed', created_at: '', ...over }
+  return { id, title: `事实 ${id}`, kind: 'note', declared_confidence: 'observed', created_at: '', ...over }
 }
 
 /** A fact node as the graph builds it: the record, not the detail read. */

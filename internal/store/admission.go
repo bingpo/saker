@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/kksty/saker/internal/model"
@@ -26,70 +25,8 @@ func (s *Store) StartIntentRun(id, node, owner string, run model.Run) (model.Int
 	return brief, created, nil
 }
 
-// StartProposalRun commits the proposal version check, the intent claim, the
-// run row and the dispatch receipt in one ledger transaction. Dispatch calls it
-// before launching anything: a crash or failed write can therefore leave either
-// "approved, no run, no receipt" or "dispatched, run, receipt", never a run
-// whose proposal still reads approved.
-//
-// If the proposal row already says dispatched, the recorded receipt is returned
-// with created=false. The caller must not start another executor: a transport
-// retry after a lost response is answered from the ledger, not by repeating the
-// work.
-func (s *Store) StartProposalRun(proposalID string, expectedVersion uint64, node, owner string, run model.Run) (model.Proposal, model.Intent, model.Run, bool, error) {
-	proposalID = strings.TrimSpace(proposalID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.db.Proposals {
-		p := &s.db.Proposals[i]
-		if p.ID != proposalID {
-			continue
-		}
-		if p.Status == model.ProposalDispatched {
-			if p.RunID == "" || p.IntentID == "" {
-				return model.Proposal{}, model.Intent{}, model.Run{}, false,
-					fmt.Errorf("%w：提议 %s 已派发但缺少运行回执", ErrProposalConflict, p.ID)
-			}
-			recorded, ok := s.runLocked(p.RunID)
-			if !ok || recorded.IntentID != p.IntentID {
-				return model.Proposal{}, model.Intent{}, model.Run{}, false,
-					fmt.Errorf("%w：提议 %s 的回执运行 %s 不在账本中", ErrProposalConflict, p.ID, p.RunID)
-			}
-			in, ok := s.intentLocked(p.IntentID)
-			if !ok {
-				return model.Proposal{}, model.Intent{}, model.Run{}, false,
-					fmt.Errorf("%w：提议 %s 的意图 %s 不存在", ErrProposalConflict, p.ID, p.IntentID)
-			}
-			return detachProposal(*p), detachIntent(*in), detachRun(recorded), false, nil
-		}
-		if p.Status != model.ProposalApproved || p.Version != expectedVersion {
-			return model.Proposal{}, model.Intent{}, model.Run{}, false,
-				fmt.Errorf("%w：提议当前为 %s v%d（请求 v%d）", ErrProposalConflict, p.Status, p.Version, expectedVersion)
-		}
-		if p.IntentID == "" {
-			return model.Proposal{}, model.Intent{}, model.Run{}, false,
-				fmt.Errorf("%w：已批准的提议没有对应意图，状态不一致，请重新审批", ErrProposalConflict)
-		}
-		brief, created, err := s.startIntentRunLocked(p.IntentID, node, owner, run)
-		if err != nil {
-			return model.Proposal{}, model.Intent{}, model.Run{}, false, err
-		}
-		now := time.Now()
-		p.Status = model.ProposalDispatched
-		p.RunID = created.ID
-		p.Version++
-		p.UpdatedAt = now
-		if err := s.flush("proposal", "intent", "run"); err != nil {
-			return model.Proposal{}, model.Intent{}, model.Run{}, false, err
-		}
-		return detachProposal(*p), brief, detachRun(created), true, nil
-	}
-	return model.Proposal{}, model.Intent{}, model.Run{}, false, fmt.Errorf("%w：%s", ErrProposalNotFound, proposalID)
-}
-
-// startIntentRunLocked is the one claim implementation shared by a normal start
-// and a proposal dispatch. Caller holds the write lock and owns the flush, so
-// the proposal receipt can join the same transaction.
+// startIntentRunLocked is the one claim implementation. Caller holds the write
+// lock and owns the flush.
 func (s *Store) startIntentRunLocked(id, node, owner string, run model.Run) (model.Intent, model.Run, error) {
 	in, ok := s.intentLocked(id)
 	if !ok {
@@ -98,11 +35,11 @@ func (s *Store) startIntentRunLocked(id, node, owner string, run model.Run) (mod
 	if !handoffOwnerMatches(in, owner) {
 		return model.Intent{}, model.Run{}, ErrHandoffConflict
 	}
-	if in.Status != model.StatusPending && in.Status != model.StatusFailed && in.Status != model.StatusReviewFailed {
+	if in.Status != model.StatusPending && in.Status != model.StatusParked {
 		return model.Intent{}, model.Run{}, fmt.Errorf("intent %s 无法认领（状态为 %s）", id, in.Status)
 	}
 	if previous := run.AutoRedispatchedFrom; previous != "" {
-		if in.RunID != previous || in.Status != model.StatusPending || in.Hold || in.Aborted || in.Wait != nil {
+		if in.RunID != previous || in.Status != model.StatusPending || in.StoppedBy != "" || in.StoppedReason != "" || in.Wait != nil {
 			return model.Intent{}, model.Run{}, fmt.Errorf("%w：运行 %s 的意图状态或归属已改变", ErrAutoRedispatchSkipped, previous)
 		}
 		for _, action := range s.db.Actions {
@@ -145,8 +82,13 @@ func (s *Store) startIntentRunLocked(id, node, owner string, run model.Run) (mod
 	}
 	previousWait := detachWait(in.Wait)
 	in.Status, in.ClaimedBy, in.Node = model.StatusRunning, node, node
-	in.Hold, in.Aborted, in.HandoffOperation = false, false, ""
-	in.HeldBy, in.HoldReason = "", ""
+	in.StoppedBy, in.StoppedReason, in.HandoffOperation = "", "", ""
+	// A claim from parked is a decision to run the direction again, so the
+	// recorded park is history now; a claim also clears the stop fields, which
+	// is what makes an explicit run/retry the only way past a stop.
+	in.ParkReason, in.ParkedPremiseFactIDs = "", nil
+	in.ParkedPremiseClaims, in.ParkedAt = nil, nil
+	in.ClearDoneDeclared()
 	in.Attempts++
 	in.UpdatedAt = now
 	run.ID, run.IntentID, run.Status = s.uniqueIDLocked("r"), id, model.RunRunning

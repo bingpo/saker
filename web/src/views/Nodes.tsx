@@ -29,6 +29,7 @@ export function Nodes() {
   const [error,setError]=useState('')
   const [join,setJoin]=useState<{args:string[];note:string;workspace:string}|null>(null)
   async function bind(id:string, enable:boolean, makeDefault=false){
+    if (!enable && nodes.length === 1) return
     setSaving(true);setError('')
     const selected=nodes.filter(n=>n.bound).map(n=>n.id)
     const next=enable?Array.from(new Set([...selected,id])):selected.filter(n=>n!==id)
@@ -42,7 +43,7 @@ export function Nodes() {
   return (
     <Page
       title="节点"
-      subtitle="原生 Hub + 多个 scan 节点；启用项目节点并选择默认执行位置"
+      subtitle={nodes.length === 1 ? '查看执行节点状态和终端' : '管理项目可用的执行节点和默认执行位置'}
       scroll={false}
       className="@container"
       actions={
@@ -51,7 +52,7 @@ export function Nodes() {
         </Button>
       }
     >
-      <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain @4xl:flex-row @4xl:overflow-hidden">
+      <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-6 @4xl:flex-row @4xl:overflow-hidden">
         <div className="min-w-0 flex-none space-y-4 py-1 pr-1 @4xl:flex-1 @4xl:overflow-y-auto">
           {error&&<Callout tone="destructive">{error}</Callout>}
           {list.data?.discovery_error&&<Callout tone="warning">节点发现暂不可用，已保留上次列表：{list.data.discovery_error}</Callout>}
@@ -143,7 +144,11 @@ export function Nodes() {
                             />
                           </div>
                           <div className="mt-2 flex flex-wrap gap-2">
-                            <Button size="xs" variant={n.bound?'soft':'outline'} disabled={saving} onClick={()=>void bind(n.id,!n.bound)}>{n.bound?'移出项目':'启用到项目'}</Button>
+                            {n.bound && nodes.length === 1 ? (
+                              <span className="text-xs text-ink-3">唯一执行节点</span>
+                            ) : (
+                              <Button size="xs" variant={n.bound?'soft':'outline'} disabled={saving} onClick={()=>void bind(n.id,!n.bound)}>{n.bound?'移出项目':'启用到项目'}</Button>
+                            )}
                             {n.bound&&!n.project_default&&<Button size="xs" variant="ghost" disabled={saving} onClick={()=>void bind(n.id,true,true)}>设为默认</Button>}
                             {n.model&&<span className="text-xs text-ink-3">{n.model}</span>}
                           </div>

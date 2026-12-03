@@ -195,6 +195,7 @@ func (s *Server) saveDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	if doc.Revision != req.Revision {
 		s.recordAction("document_save", kind, doc.Text)
+		s.wakeAfterOperatorWrite(r, "document")
 	}
 	// A save whose text did not change writes nothing; the revision it reports is
 	// the one that is really stored, and changed=false says why it did not move.

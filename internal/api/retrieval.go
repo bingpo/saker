@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,10 +12,40 @@ import (
 	"github.com/kksty/saker/internal/retrieval"
 )
 
-func factQuery(r *http.Request) retrieval.FactQuery {
+// factQuery is the read query a fact list/search carries. A fact has no
+// verification state any more, so the only status filter left is the derived
+// withdrawal bit: active or withdrawn (the selectors and their rule live in the
+// retrieval contract). A console still asking for verified/unverified/rejected
+// learns the value is gone instead of silently getting the unfiltered ledger.
+func factQuery(r *http.Request) (retrieval.FactQuery, error) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	return retrieval.FactQuery{Session: harnessSession(r), Mode: q.Get("mode"), Q: q.Get("q"), Kind: q.Get("kind"), Intent: q.Get("intent"), Status: q.Get("status"), Tag: q.Get("tag"), Cursor: q.Get("cursor"), Limit: limit, Ascending: q.Get("order") == "oldest", Sort: q.Get("sort")}
+	status := strings.TrimSpace(q.Get("status"))
+	switch status {
+	case "", retrieval.FactStatusActive, retrieval.FactStatusWithdrawn:
+	default:
+		return retrieval.FactQuery{}, fmt.Errorf("status 只能是 active 或 withdrawn：事实已没有核验状态")
+	}
+	return retrieval.FactQuery{Session: harnessSession(r), Mode: q.Get("mode"), Q: q.Get("q"), Kind: q.Get("kind"), Intent: q.Get("intent"), Status: status, Tag: q.Get("tag"), Cursor: q.Get("cursor"), Limit: limit, Ascending: q.Get("order") == "oldest", Sort: q.Get("sort")}, nil
+}
+
+// factPageJSON is retrieval.FactPage with each row carrying the derived
+// withdrawn bit. The ledger row has no state field, so the view adds the one bit
+// a reader needs.
+type factPageJSON struct {
+	Search  *retrieval.SearchStatus          `json:"search,omitempty"`
+	Matches map[string]retrieval.SearchMatch `json:"matches,omitempty"`
+	Facts   []factJSON                       `json:"facts"`
+	retrieval.PageInfo
+}
+
+func factPageView(page retrieval.FactPage) factPageJSON {
+	return factPageJSON{
+		Search:   page.Search,
+		Matches:  page.Matches,
+		PageInfo: page.PageInfo,
+		Facts:    factJSONList(page.Facts),
+	}
 }
 func retrievalError(w http.ResponseWriter, e error) {
 	var incomplete *retrieval.IndexIncomplete
@@ -160,7 +191,7 @@ func (s *Server) graphExport(w http.ResponseWriter, r *http.Request) {
 	}
 	db, v := s.Store.ReadView()
 	w.Header().Set("Content-Disposition", "attachment; filename=graph.json")
-	writeJSON(w, 200, map[string]any{"snapshot_version": v, "facts": db.Facts, "intents": db.Intents, "goals": db.Goals, "evidence": db.Evidence, "reviews": db.Reviews})
+	writeJSON(w, 200, map[string]any{"snapshot_version": v, "facts": factJSONList(db.Facts), "intents": db.Intents, "goals": db.Goals, "evidence": db.Evidence, "reviews": db.Reviews})
 }
 
 func (s *Server) experienceCandidates(w http.ResponseWriter, r *http.Request) {

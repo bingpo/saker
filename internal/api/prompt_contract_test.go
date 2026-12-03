@@ -33,9 +33,11 @@ func readSkillAsset(t *testing.T, name string) string {
 	return string(b)
 }
 
-// F12.2: verified_only must not teach "move the required fact into
-// context_fact_ids to get past admission". A real premise waits for review; an
-// unverified lead can spawn an independent verification direction instead.
+// The commander skill separates mounted facts from reading references:
+// moving a fact into context_fact_ids does not change that this step builds
+// on it, and a withdrawn or rejected mounted fact is fixed via redeclaration
+// or dropped explicitly; a lead can spawn an independent verification
+// direction instead.
 func TestVerifiedOnlyGuidanceSeparatesPremisesFromLeads(t *testing.T) {
 	skill := readSkillAsset(t, "commander")
 
@@ -48,14 +50,14 @@ func TestVerifiedOnlyGuidanceSeparatesPremisesFromLeads(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"真正必要的条件不能靠改标签/换字段放行",
-		"把它变成阅读参考",
-		"未验证线索与必要前提不同",
-		"单独立一条「验证该线索」的意图",
-		// The admission rule is written once, in the round brief. The skill keeps
-		// only the premise-vs-lead judgement and points at the brief; repeating
-		// the bypass sentence here is how the two copies drifted apart.
-		"以本轮任务书的「新意图必须写清准入依据」那段为准",
+		"挪进 `context_fact_ids` 只是把它变成阅读参考",
+		// A lead is judgement input, not a second class of premise: whether to
+		// register an independent verification intent is the model's call.
+		"线索可以作为判断是否登记验证意图的参考",
+		// The mounted-fact rule is written once, in the round brief. The skill
+		// keeps only the premise-vs-lead judgement and points at the brief;
+		// repeating the rule here is how the two copies drifted apart.
+		"以本轮任务书里关于挂载事实的那段为准",
 	} {
 		if !strings.Contains(skill, want) {
 			t.Errorf("verified_only guidance missing the premise/lead distinction %q:\n%s", want, skill)
@@ -68,7 +70,7 @@ func TestVerifiedOnlyGuidanceSeparatesPremisesFromLeads(t *testing.T) {
 // competing example.
 func TestHandoffContractIsTheSingleDeclarationSchema(t *testing.T) {
 	var b strings.Builder
-	writeHandoff(&b)
+	writeHandoff(&b, "")
 	handoff := b.String()
 
 	for _, want := range []string{
@@ -84,10 +86,20 @@ func TestHandoffContractIsTheSingleDeclarationSchema(t *testing.T) {
 		"事实不写 `from_fact_ids`",
 		"`vuln` 必须交代等级",
 		"等级判不出",
+		// The brief must agree with the 422 the ledger actually returns: every
+		// declaration needs an identity (declaration_id or source_ref). The old
+		// "leave it empty when there is no stable identity" wording sent real runs
+		// into a reject-and-retry loop against the validator.
+		"`declaration_id` 或 `source_ref` 至少",
 	} {
 		if !strings.Contains(handoff, want) {
 			t.Errorf("mandatory handoff schema missing %q:\n%s", want, handoff)
 		}
+	}
+	// The brief must not keep telling the writer to omit the identity the
+	// validator requires: that sentence is the reject-and-retry loop itself.
+	if strings.Contains(handoff, "没有稳定身份就留空") {
+		t.Errorf("handoff still says to leave the declaration identity empty:\n%s", handoff)
 	}
 	// The fact schema must not offer a field the ledger drops: a citation the
 	// writer believes was recorded is worse than none.
@@ -96,7 +108,7 @@ func TestHandoffContractIsTheSingleDeclarationSchema(t *testing.T) {
 	}
 
 	collaborate := readSkillAsset(t, "collaborate")
-	for _, want := range []string{"本轮任务书的「交接（必做）」", "不重复定义"} {
+	for _, want := range []string{"本轮任务书的「事实写入」", "不重复定义"} {
 		if !strings.Contains(collaborate, want) {
 			t.Errorf("collaborate skill does not defer to the handoff contract (%q):\n%s", want, collaborate)
 		}
@@ -130,6 +142,39 @@ func TestWorkerNoteBodyIsExcludedFromPrompt(t *testing.T) {
 	}
 }
 
+// A run with eval is judged after the executor stops: the evaluator may grant
+// another round and reopen a target the executor just closed, while both sides
+// read "本轮结束" as settled — the real run had the commander dispatching the
+// successor against a target the evaluator then reopened. The handoff contract
+// must carry the warning exactly when the run has an evaluator; an unevaluated
+// run really does end at the stop.
+func TestEvaluatedBriefSaysTheStopMessageIsNotTheEnd(t *testing.T) {
+	var withEval, withoutEval strings.Builder
+	writeHandoff(&withEval, "拿到 /admin 的 200 响应原文")
+	writeHandoff(&withoutEval, "")
+
+	const line = "你停手后本轮还要过验收评估"
+	if !strings.Contains(withEval.String(), line) {
+		t.Fatalf("evaluated brief missing the continuation warning:\n%s", withEval.String())
+	}
+	if strings.Contains(withoutEval.String(), line) {
+		t.Fatalf("unevaluated brief still claims an evaluator round:\n%s", withoutEval.String())
+	}
+
+	// The builder wiring must pass the intent's own eval through: a brief built
+	// for an eval intent carries the line, one built without eval does not.
+	evalled := testDB().Intents[0]
+	evalled.Eval = "拿到 /admin 的 200 响应原文"
+	full := BuildPrompt(testDB(), evalled, "", "", "", 0, false)
+	if !strings.Contains(full, line) {
+		t.Fatal("dispatch brief for an eval intent does not warn that settling waits for the evaluator")
+	}
+	plain := BuildPrompt(testDB(), testDB().Intents[0], "", "", "", 0, false)
+	if strings.Contains(plain, line) {
+		t.Fatal("dispatch brief without eval claims an evaluator round")
+	}
+}
+
 // Continuation builders run before snapshot publication and cannot use old files.
 func TestContinuationPromptsDoNotPromiseUnwrittenIndexes(t *testing.T) {
 	s, _ := newBindingServer(t)
@@ -150,6 +195,30 @@ func TestContinuationPromptsDoNotPromiseUnwrittenIndexes(t *testing.T) {
 		if !strings.Contains(prompt, "账本") {
 			t.Errorf("%s prompt lacks a ledger fallback:\n%s", name, prompt)
 		}
+	}
+}
+
+// The playbook declaration is optional experience, not part of the fact-writing
+// section: when it sat inside that section one real run recorded 63 playbooks
+// from 66 evaluated runs, most of them one-run recipes. The section keeps the
+// declaration shape but stands alone, and the schema's kind enum still lists
+// `playbook` so the same declare command stays the one to use.
+func TestPlaybookDeclarationIsOptionalAndOutsideTheHandoff(t *testing.T) {
+	var b strings.Builder
+	writeHandoff(&b, "")
+	handoff := b.String()
+	if strings.Contains(handoff, "## 打法") || strings.Contains(handoff, "`playbook` 是可复用打法") {
+		t.Fatalf("fact-writing section still carries the playbook declaration:\n%s", handoff)
+	}
+	var pb strings.Builder
+	writePlaybookSection(&pb)
+	for _, want := range []string{"## 打法（可选）", "是否记录由你判断", "`kind` 填 `playbook`", "不要引用 note"} {
+		if !strings.Contains(pb.String(), want) {
+			t.Fatalf("optional playbook section missing %q:\n%s", want, pb.String())
+		}
+	}
+	if !strings.Contains(handoff, `"kind":"vuln|host|service|cred|loot|artifact|note|playbook"`) {
+		t.Fatal("handoff schema dropped playbook from the kind enum")
 	}
 }
 
@@ -264,7 +333,7 @@ func TestSlimBriefKeepsHardConstraints(t *testing.T) {
 	in.Eval = "验收标准标记"
 	in.FromFactIDs = []string{"f_1"}
 	full := BuildPromptWithFocus(db, in, "10.0.0.0/24", "", "", 0, true, true, "笔记标记")
-	slim := buildPromptWithoutOptionalSummaries(db, in, "10.0.0.0/24", "", "", 0, true, true, "", false)
+	slim := buildPromptWithoutOptionalSummaries(db, in, "10.0.0.0/24", "", "", 0, true, true, "")
 
 	// Hard material survives the degradation, whole.
 	for _, want := range []string{
@@ -276,7 +345,7 @@ func TestSlimBriefKeepsHardConstraints(t *testing.T) {
 		"## 纪律",
 		"先分清是这条打法不行还是这个意图不可达",
 		"## 证据（原始材料）",
-		"## 交接（必做）",
+		"## 事实写入",
 		"声明字段（唯一来源",
 	} {
 		if !strings.Contains(slim, want) {

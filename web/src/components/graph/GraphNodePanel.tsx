@@ -5,7 +5,6 @@
 
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import {
-  Activity,
   Download,
   Eye,
   GitBranch,
@@ -36,19 +35,39 @@ import { RetryIntentDialog } from '@/components/RetryIntentDialog'
 import { RunEvidenceView } from '@/components/RunEvidenceView'
 import { CancelReasonCallout } from './CancelReasonCallout'
 import { RunSummaryLine } from './RunSummaryLine'
-import { api, ApiError } from '@/lib/api'
+import { api, ApiError, formatIntentActionError } from '@/lib/api'
 import { evidencePreviewFile, type PreviewFile } from '@/lib/evidence-preview'
 import { factDocLong, factDocText } from '@/lib/fact-doc'
-import { fmtBytes, fmtInt, fmtTime, kindVariant, runStatusLabel, severityLabel, severityVariant, shortID, statusKind, statusLabel } from '@/lib/format'
-import { readinessApplies, readinessNotice } from '@/lib/intent-detail'
-import { reviewFailureHint, reviewFailureLabel } from '@/lib/review-failure'
+import {
+  fmtBytes,
+  fmtInt,
+  fmtTime,
+  integrityLabel,
+  intentStopDetail,
+  intentStopLabel,
+  isIntentStopped,
+  kindVariant,
+  runStatusLabel,
+  severityLabel,
+  severityVariant,
+  shortID,
+  statusKind,
+  statusLabel,
+} from '@/lib/format'
+import { focusStatusLabel } from '@/lib/focus'
+import { parkedPremisesReady } from '@/lib/intent-detail'
 import { closeAndFocusCanvas, isEscapeToClose } from './focus'
-import { useReviewFailure } from '@/lib/use-review-failure'
 import { useLoad, usePoll } from '@/lib/hooks'
 import { latestExecutorRun } from '@/lib/run-evidence'
 import { intentStatusDot, intentStatusTint, intentStopped, INTENT_STOPPED_LABEL } from '@/graph/status'
-import { intentOrigin, nodeTypeLabel, originLabel, type GraphNode } from '@/graph/model'
-import type { Fact, Run } from '@/lib/types'
+import {
+  intentOrigin,
+  nodeTypeLabel,
+  originLabel,
+  REVIEWABLE_FACT_KINDS,
+  type GraphNode,
+} from '@/graph/model'
+import type { Fact, Intent, Run } from '@/lib/types'
 import { DockResizeHandle, type DockSize } from './DockResize'
 
 /** A titled block: one hairline between sections, 13px ink-1 title row. */
@@ -66,26 +85,27 @@ function Section({ title, extra, children }: { title: ReactNode; extra?: ReactNo
 
 /** A direction's status chip. Intent statuses take their colour from the graph
  *  status vocabulary (themed tokens, so light mode stays readable); fact and
- *  other statuses keep the shared chip palette. An explicit stop (`hold`) is
- *  its own chip: "已停止" must never read as "失败". */
-function IntentStatusChip({ status, hold }: { status?: string; hold?: boolean }) {
+ *  other statuses keep the shared chip palette. A pending direction carrying
+ *  stop fields shows its stopper or last-run failure instead of plain 待办. */
+function IntentStatusChip({ status, intent }: { status?: string; intent?: Intent }) {
   if (!status) return null
-  const stopped = intentStopped(hold)
-  const tint = intentStatusTint(status, hold)
+  const stopped = intentStopped(intent)
+  const tint = intentStatusTint(status, stopped)
   if (!tint) {
     return <StatusIndicator compact status={statusKind(status)} label={statusLabel(status)} className="shrink-0" />
   }
-  const pulsing = !stopped && (status === 'running' || status === 'reviewing')
+  const pulsing = !stopped && status === 'running'
+  const label = stopped ? intentStopLabel(intent) || INTENT_STOPPED_LABEL : statusLabel(status)
   return (
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-0 text-[11px] font-medium leading-4 ${tint}`}
-      title={stopped ? '显式叫停：不会自动重派，需重试' : undefined}
+      title={stopped ? intentStopDetail(intent) || '不会自动派发，需显式派发、重试或续跑' : undefined}
     >
       <span
-        className={`h-1.5 w-1.5 shrink-0 rounded-full ${intentStatusDot(status, hold) ?? ''} ${pulsing ? 'motion-safe:animate-pulse' : ''}`}
+        className={`h-1.5 w-1.5 shrink-0 rounded-full ${intentStatusDot(status, stopped) ?? ''} ${pulsing ? 'motion-safe:animate-pulse' : ''}`}
         aria-hidden="true"
       />
-      {stopped ? INTENT_STOPPED_LABEL : statusLabel(status)}
+      {label}
     </span>
   )
 }
@@ -126,18 +146,53 @@ function EmptyLine({ children }: { children: ReactNode }) {
   )
 }
 
-const REVIEW_STATE_LABELS: Record<string, string> = {
-  queued: '复核排队中',
-  running: '复核进行中',
-  cooling: '复核冷却中',
-  paused: '复核已暂停',
-  failed: '复核未通过，需补证据/修正',
-  disabled: '复核未启用',
-  ineligible: '不可独立复核',
-}
+function IntentExecutor({ intentID, run, onOpenRun, onOpenConversation }: {
+  intentID: string
+  run?: Run
+  onOpenRun?: (runID: string) => void
+  onOpenConversation?: (participantID: string) => void
+}) {
+  const roster = usePoll(api.participants, 8000)
+  const executor = roster.data?.find(person => person.kind === 'intent' && person.intent_id === intentID)
+  const rosterRunID = executor?.run_id
 
-function reviewStateLabel(state: string): string {
-  return REVIEW_STATE_LABELS[state] ?? state
+  return (
+    <section aria-label="执行者" className="space-y-2 rounded-lg border border-hairline bg-surface-1/60 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-[12px] font-semibold text-ink">执行者</h3>
+        {executor && onOpenConversation && (
+          <Button size="xs" variant="ghost" onClick={() => onOpenConversation(executor.id)}>查看通信 →</Button>
+        )}
+      </div>
+      <div className="saker-break">
+        <Prop label="意图 ID" value={intentID} />
+        {executor && (
+          <>
+            <Prop label="参与者 ID" value={executor.id} />
+            <Prop label="联系状态" mono={false} value={executor.contactable ? '可联系' : '当前不可联系'} />
+          </>
+        )}
+        {roster.error ? (
+          <div role="status" className="text-[11px] text-warning">参与者名单读取失败 <Button size="xs" variant="ghost" onClick={roster.reload}>重试</Button></div>
+        ) : !executor && (
+          <p className="text-[11px] text-ink-3">{roster.loading ? '正在读取参与者名单…' : '参与者名单中暂无此意图'}</p>
+        )}
+      </div>
+      {(run || rosterRunID) && <div className="saker-break border-t border-hairline pt-2">
+        {run ? (
+          <>
+            <RunSummaryLine run={run} onOpenRun={onOpenRun} />
+            {run.session_id && <Prop label="会话 ID" value={run.session_id} />}
+          </>
+        ) : rosterRunID && (
+          <Prop label="最近运行" value={onOpenRun
+            ? <Button size="xs" variant="ghost" onClick={() => onOpenRun(rosterRunID)}>{rosterRunID} →</Button>
+            : rosterRunID
+          } />
+        )}
+      </div>}
+    </section>
+  )
 }
 
 /** Native-subagent aggregate duration; a missing/zero value is honestly unknown. */
@@ -162,6 +217,7 @@ function NodeWorkspace({
   onChanged,
   /** Cross-page link: open one run in the run ledger. */
   onOpenRun,
+  onOpenParticipantConversation,
   treeActive = false,
   onOnlyTree,
   onShowAll,
@@ -179,6 +235,7 @@ function NodeWorkspace({
   onChanged: () => void
   /** Cross-page link: open one run in the run ledger (`?view=runs&run=…`). */
   onOpenRun?: (runID: string) => void
+  onOpenParticipantConversation?: (participantID: string) => void
   /** 「只看这棵树」是否开着（画布上只剩这棵树）。 */
   treeActive?: boolean
   onOnlyTree?: () => void
@@ -192,17 +249,10 @@ function NodeWorkspace({
     () => (intent ? api.intentUsage(intent.id) : Promise.resolve(null)),
     [intent?.id],
   )
-  const premisePolicy = useLoad(api.premisePolicy, [])
-  // A review failure is "nothing decided it" or "a verdict said no"; the ledger
-  // separates them by whether a review row exists, so read that instead of the note.
-  const reviewFailure = useReviewFailure(
-    intent?.status === 'review_failed' ? intent.review_failed_facts : undefined,
-  )
-  // verifyBytes: this surface tells the operator why a direction cannot be
-  // dispatched, so it runs the byte check the dispatch gate runs. A held or
-  // finished direction will not be dispatched at all: no poll, no file reads —
-  // the panel shows the state sentence instead (readinessNotice).
-  const showReadiness = readinessApplies(intent?.status, intent?.hold)
+  // verifyBytes: this surface shows each mounted fact's current state, so it
+  // runs the byte check on the registered originals instead of showing a
+  // not_checked placeholder.
+  const showReadiness = (intent?.from_fact_ids?.length ?? 0) > 0
   const readiness = usePoll(
     () => (showReadiness && intent ? api.intentReadiness(intent.id, { verifyBytes: true }) : Promise.resolve(null)),
     showReadiness ? 10000 : 0,
@@ -237,8 +287,6 @@ function NodeWorkspace({
   // The body renders expanded; a long one can be shrunk back to a preview.
   const [docCollapsed, setDocCollapsed] = useState(false)
 
-  const reviewNotes = intent?.notes?.filter((n) => n.kind === 'review') ?? []
-  const latestReviewNote = reviewNotes.length > 0 ? reviewNotes[reviewNotes.length - 1] : undefined
   const goal = node.meta?.goal
   const fact = node.meta?.fact
   // What this direction's latest executor run actually read, frozen at dispatch.
@@ -304,7 +352,7 @@ function NodeWorkspace({
       setNote(done)
       onChanged()
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e))
+      setNote(formatIntentActionError(e))
     } finally {
       setBusy(false)
     }
@@ -359,7 +407,7 @@ function NodeWorkspace({
       setIntervening(false)
       onChanged()
     } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e))
+      setNote(formatIntentActionError(e))
     } finally {
       setBusy(false)
     }
@@ -404,7 +452,7 @@ function NodeWorkspace({
         }
         return
       }
-      setNote(e instanceof Error ? e.message : String(e))
+      setNote(formatIntentActionError(e))
     } finally {
       setBusy(false)
     }
@@ -445,7 +493,10 @@ function NodeWorkspace({
           </Badge>
         )}
         {node.status && isnStatus(node.status) && (
-          <IntentStatusChip status={node.status} hold={node.meta?.intent?.hold} />
+          <IntentStatusChip status={node.status} intent={intent} />
+        )}
+        {isFact && fact?.withdrawn && (
+          <Badge size="sm" variant="warning">已撤回</Badge>
         )}
         <DoneDeclaredBadge intent={intent} />
         <div className="ml-auto flex items-center gap-1">
@@ -484,80 +535,71 @@ function NodeWorkspace({
           </div>
           {/* The plan text is fixed once dispatched; before that it can be
               corrected here without opening a separate dialog. */}
+          {node.subagent && (
+            <div className="space-y-3">
+              <div className="space-y-1 rounded-lg border border-hairline bg-surface-1/60 p-3">
+                <Prop label="状态" value={node.subagent.statusLabel} />
+                <Prop label="模式" value={node.subagent.mode ?? '未记录'} />
+                <Prop label="Tokens" value={node.subagent.usage.usage_known ? fmtInt(node.subagent.usage.tokens ?? 0) : '未上报'} />
+                {(node.subagent.usage.usage_missing ?? 0) > 0 && (
+                  <Prop label="未上报用量的请求" value={fmtInt(node.subagent.usage.usage_missing!)} />
+                )}
+              </div>
+              {node.subagent.gap && <Callout tone="info">{node.subagent.gap}</Callout>}
+              <Prop label="会话 ID" value={node.subagent.session_id} />
+              {onOpenRun && (
+                <Button size="xs" variant="outline" onClick={() => onOpenRun(node.subagent!.runID)}>
+                  查看父运行
+                </Button>
+              )}
+            </div>
+          )}
+          {intent && (
+            <IntentExecutor
+              intentID={intent.id}
+              run={latestRun}
+              onOpenRun={onOpenRun}
+              onOpenConversation={onOpenParticipantConversation}
+            />
+          )}
           {intent && <IntentPlanEditor intent={intent} onSaved={onChanged} />}
-          {/* Why the direction is stopped, in the same words the run page uses.
-              Only a cancelled executor run has this text, and only a held
-              direction shows it: a continuation cancel (steer/retry/pause) is
-              not a stop. */}
+          {/* Why a pending direction carries stop fields (an actor stopped it,
+              or its last run failed). */}
           {intent && node.stopped && (
             <CancelReasonCallout
               run={latestRun?.status === 'canceled' ? latestRun : undefined}
-              heldBy={intent.held_by}
-              holdReason={intent.hold_reason}
+              stoppedBy={intent.stopped_by}
+              stoppedReason={intent.stopped_reason}
             />
           )}
-          {intent && latestRun && <RunSummaryLine run={latestRun} onOpenRun={onOpenRun} />}
-          {!showReadiness && intent && readinessNotice(intent.status, intent.hold) && (
-            <p className="text-[11px] text-ink-3">{readinessNotice(intent.status, intent.hold)}</p>
-          )}
-          {showReadiness && readiness.data && (
-            <Callout tone={readiness.data.ready ? 'info' : 'warning'} className="leading-relaxed">
-              <div className="text-[12px] font-semibold">{readiness.error ? '暂时无法获取最新前提' : readiness.data.ready ? readiness.data.policy === 'verified_only' ? '前提初检通过，执行前还会校验原件' : '当前政策允许派发，线索与证明仍分别记录' : '暂不可执行：前提需要处理'}</div>
-              <div className="mt-1 text-[11px] text-ink-3">按当前账本核对；图的历史快照与当前断言分别保留。</div>
+          {showReadiness && (readiness.data || readiness.error) && (
+            <Callout tone="info" className="leading-relaxed">
+              <div className="text-[12px] font-semibold">{readiness.error ? '暂时无法读取挂载事实的现状' : '挂载的事实'}</div>
+              <div className="mt-1 text-[11px] text-ink-3">按当前账本显示每条事实的现状。</div>
               <div className="mt-1 space-y-1">
                 {readinessPremises ? (
                   <>
-                    {readinessPremises.length === 0 && <div className="text-[12px]">授权首轮探测，没有声明事实前提。</div>}
+                    {readinessPremises.length === 0 && <div className="text-[12px]">授权首轮探测，没有挂载事实。</div>}
                     {readinessPremises.map((p) => (
                       <div key={p.id} className="text-[12px]">
                         <button className="text-left underline underline-offset-2" onClick={() => onSelectFact(p.id)}>{p.title || p.id}</button>
-                        <span> · 断言 v{p.claim_version ?? '?'} · {p.usable ? '准入通过' : p.reason}</span>
-                        {p.review?.state && <span className="text-ink-3"> · {reviewStateLabel(p.review.state)}</span>}
+                        <span> · {focusStatusLabel(p.status)} · 断言 v{p.claim_version ?? '?'} · 原件{integrityLabel(p.integrity)}</span>
+                        {p.reason && <div className="text-warning">{p.reason}</div>}
+                        {p.notice && <div className="text-ink-3">{p.notice}</div>}
                         {p.review_id && <div className="text-ink-3">独立核验收据已绑定本版断言；原件完整性另行检查。</div>}
                       </div>
                     ))}
                   </>
                 ) : (
-                  <div className="text-[12px] text-warning">前提清单没读全：服务端没有返回条目，这里不能说「没有前提」。</div>
+                  <div className="text-[12px] text-warning">挂载事实清单没读全：服务端没有返回条目，这里不能说「没有挂载事实」。</div>
                 )}
               </div>
-              {readiness.data.review_hint && <div className="mt-2 text-[11px] text-ink-2">{readiness.data.review_hint}</div>}
-              {readiness.data.self_reference_hint && (
-                <div className="mt-2 text-[11px] text-warning">{readiness.data.self_reference_hint}</div>
-              )}
-            </Callout>
-          )}
-          {showReadiness && readiness.error && <Callout tone="warning" className="leading-relaxed">暂时无法核对前提，请刷新后再决定是否执行。</Callout>}
-          {intent?.status === 'review_failed' && (
-            <Callout tone="warning" className="leading-relaxed">
-              <div className="text-[12px] font-semibold">{reviewFailureLabel(reviewFailure.data)}</div>
-              <div className="mt-0.5 text-[11px] leading-relaxed">{reviewFailureHint(reviewFailure.data)}</div>
-              {latestReviewNote && (
-                <div className="saker-break mt-1 text-[11px] leading-relaxed">{latestReviewNote.text}</div>
-              )}
-              {(intent.review_failed_facts?.length ?? 0) > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                  <span className="text-[11px] text-ink-3">待复核事实</span>
-                  {intent.review_failed_facts!.map((id) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => onSelectFact(id)}
-                      title={`在图上打开事实 ${id}`}
-                      className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-2 transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                    >
-                      {shortID(id)}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <div className="mt-1 text-[11px] text-ink-3">以事实当前断言版本的最新复核 verdict 为准；旧备注只作历史。可在这条意图上重试/续跑。</div>
             </Callout>
           )}
 
           {fact && (
             <Section title="事实">
-              <Prop label="置信" value={fact.confidence || '—'} />
+              <Prop label="置信" value={fact.declared_confidence || '—'} />
               {/* The grade lives on the fact (like the title): show it here so
                   clicking a vulnerability node answers "how severe" without
                   leaving the graph. Absent means ungraded, not low. */}
@@ -765,10 +807,10 @@ function NodeWorkspace({
           )}
           {intent?.status === 'parked' &&
             (intent.parked_premise_fact_ids?.length ?? 0) > 0 &&
-            readiness.data?.ready && (
+            parkedPremisesReady(intent.parked_premise_fact_ids, readinessPremises) && (
               <Callout tone="info" className="leading-relaxed">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span>停放时未就绪的前提现在已经通过复核；可重开继续，或确认已并入其他意图。</span>
+                  <span>停放时失效的挂载事实已被更正；可重开继续，或确认已并入其他意图。</span>
                   <Button
                     size="xs"
                     variant="soft"
@@ -867,8 +909,8 @@ function NodeWorkspace({
               {intent.notes.map((n, i) => (
                 <div key={`${n.at}:${i}`} className="rounded-lg border border-hairline px-2.5 py-2">
                   <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
-                    <Badge size="sm" variant={n.kind === 'retry' || n.kind === 'restart' || n.kind === 'review' || n.kind === 'bootstrap' ? 'warning' : 'info'}>
-                      {n.kind === 'retry' ? '重派' : n.kind === 'restart' ? '重启' : n.kind === 'steer' ? '续话' : n.kind === 'review' ? '复核' : n.kind === 'bootstrap' ? '首触确认' : n.kind}
+                    <Badge size="sm" variant={n.kind === 'retry' || n.kind === 'restart' || n.kind === 'review' ? 'warning' : 'info'}>
+                      {n.kind === 'retry' ? '重派' : n.kind === 'restart' ? '重启' : n.kind === 'steer' ? '续话' : n.kind === 'review' ? '复核' : n.kind}
                     </Badge>
                     <span className="saker-nums font-mono">{fmtTime(n.at)}</span>
                     {n.ref_fact && <span className="ml-auto truncate font-mono">依据 {n.ref_fact}</span>}
@@ -1001,20 +1043,14 @@ function NodeWorkspace({
 
           {/* actions: one soft main action per state, the rest outline/ghost.
               Disabled buttons keep their label, so the state is readable. */}
-          <div className="space-y-2 border-t border-hairline pt-3">
+          {!node.subagent && <div className="space-y-2 border-t border-hairline pt-3">
             <div className="saker-eyebrow">操作</div>
             <div className="flex flex-wrap gap-2">
             {/* A done direction cannot be claimed for a fresh run; "续跑" below
-                continues its session instead. Showing 派发 on done only produced
-                "无法认领（状态为 done）". */}
+                continues its session instead. */}
             {intent && intent.status === 'pending' && (
               <Button size="xs" variant="soft" disabled={busy} onClick={() => run(() => api.runIntent(intent.id), '已派发')}>
                 <Play className="h-3.5 w-3.5" /> 派发
-              </Button>
-            )}
-            {intent && intent.status === 'running' && intent.run_id && (
-              <Button size="xs" variant="ghost" disabled={busy} onClick={() => run(() => api.cancelRun(intent.run_id!), '已取消')}>
-                <Activity className="h-3.5 w-3.5" /> 取消
               </Button>
             )}
             {intent && intent.status === 'running' && (
@@ -1027,7 +1063,7 @@ function NodeWorkspace({
                 <RotateCcw className="h-3.5 w-3.5" /> 重开
               </Button>
             )}
-            {intent && (intent.status === 'failed' || intent.status === 'review_failed' || intent.status === 'pending') && (
+            {intent && (intent.status === 'pending' || intent.status === 'parked') && (
               <Button
                 size="xs"
                 variant="outline"
@@ -1038,7 +1074,7 @@ function NodeWorkspace({
                 <RefreshCw className="h-3.5 w-3.5" /> 重试
               </Button>
             )}
-            {intent && (intent.status === 'done' || intent.status === 'review_failed' || intent.status === 'parked') && (
+            {intent && (intent.status === 'done' || intent.status === 'parked' || isIntentStopped(intent)) && (
               <Button
                 size="xs"
                 variant="outline"
@@ -1054,55 +1090,44 @@ function NodeWorkspace({
                 <RefreshCw className="h-3.5 w-3.5" /> 续跑
               </Button>
             )}
-            {intent && intent.status !== 'parked' && (
+            {intent && intent.status !== 'parked' && intent.status !== 'done' && (
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={intent.status === 'running' || intent.status === 'claimed'}
+                disabled={busy}
                 title={
-                  intent.status === 'running' || intent.status === 'claimed'
-                    ? '先停止，等回到 pending 再停放'
-                    : '停放：写清理由，记住为什么搁置'
+                  intent.status === 'running'
+                    ? '停放：先取消当前运行，结算后落为停放（理由必填）'
+                    : '停放：写清理由，搁置并移出工作视图'
                 }
                 onClick={() => setParking((v) => !v)}
               >
                 停放
               </Button>
             )}
-            {fact && (fact.kind === 'vuln' || fact.kind === 'cred' || (premisePolicy.data?.effective === 'verified_only' && ['host','service','loot','artifact'].includes(fact.kind))) && fact.status === 'unverified' && (
-              <Button size="xs" variant="soft" disabled={busy} onClick={() => run(() => api.verifyFact(fact.id), '已排入复核')}>
-                <ShieldCheck className="h-3.5 w-3.5" /> 复核
+            {/* A review is an append-only record of an independent run; a human
+                may add a reject or a needs_evidence record for a reviewable kind
+                that still stands. Neither button changes the fact row. */}
+            {fact && REVIEWABLE_FACT_KINDS.has(fact.kind) && !fact.withdrawn && (
+              <Button size="xs" variant="soft" disabled={busy} onClick={() => run(() => api.verifyFact(fact.id), '已排入核验')}>
+                <ShieldCheck className="h-3.5 w-3.5" /> 核验
               </Button>
             )}
-            {/* A human may only take a conclusion down or put it back up: 证实
-                is a verifier rerun, never a button (D41). */}
-            {fact && (fact.kind === 'vuln' || fact.kind === 'cred' || (premisePolicy.data?.effective === 'verified_only' && ['host','service','loot','artifact'].includes(fact.kind))) && fact.status !== 'rejected' && fact.status !== 'withdrawn' && (
+            {fact && REVIEWABLE_FACT_KINDS.has(fact.kind) && !fact.withdrawn && (
               <Button size="xs" variant="ghost" disabled={busy} onClick={() => setRejecting((v) => !v)}>
                 <ShieldX className="h-3.5 w-3.5" /> 判定不成立
-              </Button>
-            )}
-            {fact && fact.status === 'rejected' && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={busy}
-                onClick={() =>
-                  void submitReview('needs_evidence', '人工撤销驳回：回到未验证', '已撤销驳回')
-                }
-              >
-                <RotateCcw className="h-3.5 w-3.5" /> 撤销驳回
               </Button>
             )}
             {/* Withdrawal is for records that should not stand at all (a write
                 probe, a duplicated observation): the ledger keeps the row and
                 its history, but it leaves the work surfaces. */}
-            {fact && fact.status !== 'withdrawn' && (
+            {fact && !fact.withdrawn && (
               <Button size="xs" variant="ghost" disabled={busy} onClick={() => setWithdrawing((v) => !v)}>
                 <ShieldX className="h-3.5 w-3.5" /> 撤回记录
               </Button>
             )}
             </div>
-          </div>
+          </div>}
 
           {intervening && intent && intent.status === 'running' && (
             <div className="space-y-2 rounded-lg border border-primary/25 bg-primary/[0.05] p-2.5">
@@ -1215,7 +1240,7 @@ function NodeWorkspace({
             </div>
           )}
 
-          {parking && intent && (
+          {parking && intent && intent.status !== 'parked' && intent.status !== 'done' && (
             <div className="space-y-1">
               <Input
                 value={reason}
@@ -1225,13 +1250,19 @@ function NodeWorkspace({
               />
               <Button
                 size="xs"
-                disabled={busy || !reason.trim() || intent.status === 'running' || intent.status === 'claimed'}
-                title={
-                  intent.status === 'running' || intent.status === 'claimed'
-                    ? '先停止，等回到 pending 再停放'
-                    : undefined
+                disabled={busy || !reason.trim()}
+                onClick={() =>
+                  run(
+                    async () => {
+                      await api.parkIntent(intent.id, reason.trim())
+                      setParking(false)
+                      setReason('')
+                    },
+                    intent.status === 'running'
+                      ? '已提交停放：正在取消当前运行，结算后落为停放'
+                      : '已停放',
+                  )
                 }
-                onClick={() => run(() => api.parkIntent(intent.id, reason.trim()), '已停放')}
               >
                 确认停放
               </Button>
@@ -1263,7 +1294,7 @@ function NodeWorkspace({
 }
 
 function isnStatus(s: string): boolean {
-  return ['pending', 'claimed', 'running', 'waiting', 'reviewing', 'done', 'failed', 'review_failed', 'parked', 'unverified', 'verified', 'rejected'].includes(s)
+  return ['pending', 'running', 'waiting', 'done', 'parked'].includes(s)
 }
 
 export default GraphNodePanel

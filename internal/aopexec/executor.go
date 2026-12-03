@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -109,18 +110,17 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	//
 	// Explicit skill files keep their own assets and relative references. Pass
 	// file references, not a second implementation of harness skill expansion.
-	// A resumed turn already carries the initial selection in its context.
-	skills := ""
-	if !req.Resume {
-		var skillErr error
-		skills, skillErr = skillPrompt(req.Skills)
-		if skillErr != nil {
-			closeUnstartedSession("技能读不到")
-			return executor.Result{ExitCode: -1}, skillErr
-		}
+	// A resumed turn normally carries the initial selection in its context, but
+	// compaction is lossy; restating the same relative reference is cheap and
+	// keeps a staged contract reachable.
+	skills, skillErr := skillPrompt(req.Skills, req.WorkDir)
+	if skillErr != nil {
+		closeUnstartedSession("技能读不到")
+		return executor.Result{ExitCode: -1}, skillErr
 	}
-	host, gotHost := e.agentWorkdir(ctx, client, sess.GetNodeId())
-	fullPrompt, promptErr := promptFor(req.Prompt+skills, req.WorkDir, host)
+	host := e.sessionAgent(ctx, client, sess.GetNodeId())
+	gotHost := strings.TrimSpace(host.WorkingDir) != ""
+	fullPrompt, promptErr := promptFor(req.Prompt+skills, req.WorkDir, host.WorkingDir)
 	if promptErr != nil {
 		closeUnstartedSession("工作目录不在宿主里")
 		return executor.Result{ExitCode: -1}, promptErr
@@ -142,7 +142,6 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	// The prompt event records the exact turn input in the run journal. The
 	// dispatch's kind="input" event is the task brief; this one is what the AOP
 	// turn actually received, which can differ for a resumed/continued turn.
-	emit(executor.Event{Kind: "prompt", SessionID: sess.GetId(), Role: "user", At: time.Now(), Text: fullPrompt})
 	cursor := ""
 	if req.Resume {
 		if m, ok := readMarker(req.WorkDir); ok {
@@ -159,6 +158,12 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	defer func() { _ = conn.CancelWatch("saker: 回合结束") }()
 
 	turnID := fmt.Sprintf("turn-%d", time.Now().UnixNano())
+	// rootAlias is the stable session id the harness reports as the runtime
+	// session's parent. After the runtime session's lifecycle events, the turn's
+	// content events (message/tool/usage) are emitted under that parent id, not
+	// the runtime id: without this alias they fail the session filter in accept
+	// and the turn looks silent while the host keeps working.
+	rootAlias := ""
 	// The wire field is a uint32: a negative int would arrive as 2^32-1 turns.
 	// The API rejects such input; this is the last boundary before the cast.
 	maxTurns := req.MaxTurns
@@ -168,7 +173,30 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	if maxTurns > executor.MaxTurnsCap {
 		maxTurns = executor.MaxTurnsCap
 	}
-	receipt, err := conn.RunTurnOpts(ctx, sess.GetId(), turnID, fullPrompt, aop.TurnOptions{
+	// The Hub's node connection owns the open sessions on that scan. A session
+	// predating the connection needs a snapshot; rotating a live session would
+	// discard the IOA inputs already queued in its mailbox.
+	restoreHistory := false
+	if continued && !host.ConnectedAt.IsZero() {
+		createdAt, err := client.SessionCreatedAt(ctx, sess.GetId())
+		if err != nil && !aop.IsConnectNotFound(err) {
+			return executor.Result{ExitCode: -1}, err
+		}
+		restoreHistory = err == nil && createdAt.Before(host.ConnectedAt)
+	}
+	if restoreHistory {
+		rotated, rebuildErr := e.rebuildFromHistory(ctx, conn, req, sess.GetId())
+		if rebuildErr != nil {
+			return executor.Result{ExitCode: -1}, fmt.Errorf("历史恢复失败：%w", rebuildErr)
+		}
+		sess = &pb.Session{Id: rotated, NodeId: sess.GetNodeId(), State: "open"}
+		if watchErr := conn.Watch(ctx, rotated, ""); watchErr != nil {
+			return executor.Result{ExitCode: -1}, fmt.Errorf("历史恢复后订阅失败：%w", watchErr)
+		}
+		_ = writeMarker(req.WorkDir, marker{Node: req.Node, URL: e.BaseURL, Agent: sess.GetNodeId(), Session: rotated})
+	}
+	emit(executor.Event{Kind: "prompt", SessionID: sess.GetId(), Role: "user", At: time.Now(), Text: fullPrompt})
+	turnOpts := aop.TurnOptions{
 		Continue:   continued,
 		MaxTurns:   uint32(maxTurns),
 		Eval:       req.Eval,
@@ -178,7 +206,8 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 		// The case directory travels on every turn: a resumed turn does not
 		// re-open the session, so the host can only learn the workspace here.
 		WorkDir: req.WorkDir,
-	})
+	}
+	receipt, err := conn.RunTurnOpts(ctx, sess.GetId(), turnID, fullPrompt, turnOpts)
 	if err != nil {
 		if continued && strings.Contains(err.Error(), "NOT_FOUND") {
 			// The host does not know this session any more (restarted, or its
@@ -207,6 +236,23 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 		if ev.SessionID == "" {
 			ev.SessionID = sess.GetId()
 		}
+		// The harness associates the turn's content events with the root
+		// session's stable parent id. Keep one session identity for the run:
+		// the journal, pulse, open-tool state and cancel path all key on it.
+		if rootAlias != "" && ev.SessionID == rootAlias {
+			ev.SessionID = sess.GetId()
+		}
+		// The harness names a runtime session `<base>-session-runtime:…` and
+		// reports `<base>` as the root SessionStarted's parent. That lineage is
+		// runtime bookkeeping, not the parent tool call that spawned a subagent.
+		// executor.Event means "this event belongs to a delegated child" when
+		// ParentSessionID is set (the control plane routes those events to the
+		// subagent projection), so the run's own session must not carry the link;
+		// registered children (a different session id) keep theirs.
+		if ev.SessionID == sess.GetId() {
+			ev.ParentSessionID = ""
+			ev.ParentToolCallID = ""
+		}
 		publish(ev)
 	}
 	// Media carried by a message or tool_result is written beside the case
@@ -214,13 +260,28 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	// instead of base64. A rejected medium is reported as its own event and
 	// never aborts the turn: the model's work continues and the evidence gap
 	// is explicit rather than silent.
-	preserveMedia := func(ev *pb.Event) {
-		media, err := mediaEvents(req.WorkDir, ev, turnID)
+	preserveMedia := func(ev *pb.Event, child *childSession) {
+		turn := turnID
+		if id := ev.GetTurnId(); id != "" {
+			turn = id
+		}
+		media, err := mediaEvents(req.WorkDir, ev, turn)
 		for _, item := range media {
+			if child != nil {
+				item.ParentSessionID = sess.GetId()
+				item.ParentToolCallID = child.ParentToolCallID
+				item.RunMode, item.ContextMode = child.RunMode, child.ContextMode
+			}
 			emit(item)
 		}
 		if err != nil {
-			emit(executor.Event{Kind: executor.KindError, TurnID: turnID, At: time.Now(), Text: truncate("媒体保全："+err.Error(), 400)})
+			failure := executor.Event{Kind: executor.KindError, TurnID: turn, At: time.Now(), Text: truncate("媒体保全："+err.Error(), 400)}
+			if child != nil {
+				failure.ParentSessionID = sess.GetId()
+				failure.ParentToolCallID = child.ParentToolCallID
+				failure.RunMode, failure.ContextMode = child.RunMode, child.ContextMode
+			}
+			emit(failure)
 		}
 	}
 	// A resume pointer is written for an intent run and for the commander
@@ -242,6 +303,12 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 	}
 	var deltas strings.Builder
 	var lastMessage string
+	// children are the subagent sessions spawned by a tool call in this turn.
+	// turnCalls is the set of parent tool calls seen so far; a child start only
+	// binds to this run when its ParentToolCallID is one of them, so a late
+	// event from an earlier turn of a long session is never rebound here.
+	children := make(map[string]*childSession)
+	turnCalls := make(map[string]bool)
 
 	finishTurn := func(ev *pb.Event) {
 		// A final assistant message normally arrives as its own event; when the
@@ -254,20 +321,93 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 			emit(msg)
 		}
 		end := event(ev)
+		// The parent terminal carries the final observed child state, so the
+		// journal and run row say active/ended without re-reading child events.
+		end.SessionActivity = childrenActivity(children)
 		res.Events++
 		absorb(&res, end)
 		emit(end)
 	}
 
-	// ours reports whether an event belongs to *this* turn.
-	//
-	// WatchEvents without a cursor replays the whole session, so a continued
-	// turn first receives the previous turn's history — including its
-	// turn_ended. Without this filter a steered run "finishes" one second into
-	// its own turn, with the old turn's stop reason (measured: the second run
-	// ended `canceled` while the agent had not even started).
-	ours := func(ev *pb.Event) bool {
-		return belongsToTurn(ev, sess.GetId(), turnID)
+	isChild := func(ev *pb.Event) bool {
+		sid := ev.GetSessionId()
+		return sid != "" && sid != sess.GetId() && children[sid] != nil
+	}
+
+	// childEvent builds the journal event for a child, attaching the parent
+	// link that later child events do not carry on the wire.
+	childEvent := func(ev *pb.Event) (executor.Event, *childSession, bool) {
+		child := children[ev.GetSessionId()]
+		if child == nil {
+			return executor.Event{}, nil, false
+		}
+		out := event(ev)
+		out.ParentSessionID = sess.GetId()
+		out.ParentToolCallID = child.ParentToolCallID
+		out.RunMode, out.ContextMode = child.RunMode, child.ContextMode
+		return out, child, true
+	}
+
+	// accept registers a child start before the turn filter and then reports
+	// whether the event belongs to this run. A child only becomes visible when
+	// its SessionStarted names a parent tool call from this turn.
+	accept := func(ev *pb.Event) bool {
+		if started := ev.GetSessionStarted(); started != nil {
+			switch {
+			case started.GetParentSessionId() == sess.GetId() &&
+				ev.GetSessionId() != "" && ev.GetSessionId() != sess.GetId():
+				if call := started.GetParentToolCallId(); call != "" && turnCalls[call] {
+					if _, exists := children[ev.GetSessionId()]; !exists {
+						runMode, contextMode := delegationModes(ev)
+						children[ev.GetSessionId()] = &childSession{
+							SessionID: ev.GetSessionId(), ParentToolCallID: call,
+							RunMode: runMode, ContextMode: contextMode,
+						}
+					}
+				}
+			case ev.GetSessionId() == sess.GetId() && started.GetParentSessionId() != "":
+				// This run's own runtime session: the parent is the stable
+				// root id the harness uses for the turn's content events.
+				rootAlias = started.GetParentSessionId()
+			}
+		}
+		sid := ev.GetSessionId()
+		if sid == "" {
+			return belongsToTurn(ev, sess.GetId(), turnID)
+		}
+		if sid == rootAlias {
+			// Content events under the root parent belong to this turn only
+			// when they carry its turn id; a session-level record there is not
+			// this turn's work.
+			return ev.GetTurnId() == turnID && belongsToTurn(ev, sid, turnID)
+		}
+		if sid == sess.GetId() {
+			return belongsToTurn(ev, sess.GetId(), turnID)
+		}
+		_, ok := children[sid]
+		return ok
+	}
+
+	// noteObservation records where the parent timeline stopped when this turn
+	// settled. The durable projection resumes after this cursor; without it the
+	// late child events could only be deduped by identity, and a host that reuses
+	// cursors would make the two answers disagree.
+	noteObservation := func() {
+		res.ObservationCursor = conn.Cursor()
+		calls := make([]string, 0, len(turnCalls))
+		for id := range turnCalls {
+			calls = append(calls, id)
+		}
+		sort.Strings(calls)
+		res.ParentToolCalls = calls
+	}
+
+	// finish folds the child observation into the result and closes the turn.
+	finish := func() (executor.Result, error) {
+		noteObservation()
+		foldChildren(&res, children)
+		res.Output = droppedNote(conn, res.Output)
+		return res, nil
 	}
 
 	for {
@@ -278,14 +418,31 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = conn.CancelTurn(stopCtx, sess.GetId(), turnID, "saker: 取消")
 			cancel()
-			drain(conn, ours, 2*time.Second, func(ev *pb.Event) {
+			drain(conn, accept, func(ev *pb.Event) bool {
+				return ev.GetTurnEnded() != nil && ev.GetSessionId() == sess.GetId()
+			}, 2*time.Second, func(ev *pb.Event) {
 				res.Events++
+				if isChild(ev) {
+					ce, child, _ := childEvent(ev)
+					child.observe(ce)
+					ce.TurnGeneration = child.generationFor(ce.TurnID)
+					if activityEvent(ce.Kind) {
+						ce.SessionActivity = childrenActivity(children)
+					}
+					if ce.Kind == executor.KindJudgeUsage {
+						absorb(&res, ce)
+					}
+					emit(ce)
+					return
+				}
 				absorb(&res, event(ev))
 				emit(event(ev))
 			})
 			if res.StopReason == "" {
 				res.StopReason = "canceled"
 			}
+			noteObservation()
+			foldChildren(&res, children)
 			res.Output = droppedNote(conn, res.Output)
 			return res, ctx.Err()
 
@@ -298,9 +455,33 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 				// recorded on the result so the control plane reads the death,
 				// not the prose.
 				res.FailureClass = aop.DisconnectClass(conn.ReadError())
+				noteObservation()
+				foldChildren(&res, children)
 				return res, errors.New(aop.DisconnectReason(conn.ReadError()))
 			}
-			if !ours(ev) {
+			if !accept(ev) {
+				continue
+			}
+			if isChild(ev) {
+				ce, child, _ := childEvent(ev)
+				switch ev.GetPayload().(type) {
+				case *pb.Event_MessageDelta:
+					// The final child message is journaled; individual deltas are not.
+					continue
+				}
+				preserveMedia(ev, child)
+				res.Events++
+				child.observe(ce)
+				ce.TurnGeneration = child.generationFor(ce.TurnID)
+				if activityEvent(ce.Kind) {
+					ce.SessionActivity = childrenActivity(children)
+				}
+				// A judge's own spend is still observed once; it is not the child's
+				// model usage and childSession.observe ignores it.
+				if ce.Kind == executor.KindJudgeUsage {
+					absorb(&res, ce)
+				}
+				emit(ce)
 				continue
 			}
 			switch p := ev.GetPayload().(type) {
@@ -313,12 +494,19 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 						lastMessage = t
 					}
 				}
+			case *pb.Event_ToolCall:
+				if p.ToolCall.GetId() != "" {
+					turnCalls[p.ToolCall.GetId()] = true
+				}
 			case *pb.Event_TurnEnded:
 				finishTurn(ev)
-				res.Output = droppedNote(conn, res.Output)
-				return res, nil
+				// The parent turn is the run's business result. A child that is
+				// still running is observed for a later projection; waiting here
+				// would delay settlement and let a long async child turn a
+				// completed parent run into a timeout/cancel.
+				return finish()
 			}
-			preserveMedia(ev)
+			preserveMedia(ev, nil)
 			if ev.GetError() != nil {
 				// An error event is part of the turn, not the end of the
 				// stream: the turn still terminates with turn_ended, and the
@@ -333,6 +521,17 @@ func (e *Executor) Run(ctx context.Context, req executor.Request, emit func(exec
 			emit(event(ev))
 		}
 	}
+}
+
+// activityEvent reports whether a child event changes the observed session
+// state. Usage and message traffic does not, so those lines stay free of a
+// repeated state field.
+func activityEvent(kind string) bool {
+	switch kind {
+	case executor.KindSession, executor.KindTurnStart, executor.KindTurnEnd, executor.KindSessionEnd:
+		return true
+	}
+	return false
 }
 
 func belongsToTurn(ev *pb.Event, sessionID, turnID string) bool {
@@ -414,27 +613,25 @@ func (e *Executor) session(ctx context.Context, conn *aop.Conn, req executor.Req
 	return sess, false, nil
 }
 
-// agentWorkdir asks the host where the session's agent resolves paths.
+// sessionAgent asks the Hub where the session's agent resolves paths and when
+// the current connection was established.
 //
 // It is one extra HTTP call per run on purpose: a cached value goes stale the
 // moment the operator restarts the host from another directory, and a wrong
 // answer here means evidence written where the ledger never looks.
-func (e *Executor) agentWorkdir(ctx context.Context, c *aop.Client, nodeID string) (string, bool) {
+func (e *Executor) sessionAgent(ctx context.Context, c *aop.Client, nodeID string) aop.Agent {
 	if nodeID == "" {
 		nodeID = e.Agent
 	}
 	if nodeID == "" {
-		return "", false
+		return aop.Agent{}
 	}
 	agents, err := c.Agents(ctx)
 	if err != nil {
-		return "", false
+		return aop.Agent{}
 	}
-	a, ok := aop.Find(agents, nodeID)
-	if !ok || strings.TrimSpace(a.WorkingDir) == "" {
-		return "", false
-	}
-	return a.WorkingDir, true
+	a, _ := aop.Find(agents, nodeID)
+	return a
 }
 
 // ErrNoSession means the case has no AOP session to continue.
@@ -444,7 +641,7 @@ var ErrNoSession = errors.New("要续话，但这个 case 没有 AOP 会话（.s
 // field; discoverable skills use the harness's /skill:name input instead.
 // Do not inline their bodies: that loses the skill's base directory and
 // duplicates the harness's formatting/asset handling.
-func skillPrompt(paths []string) (string, error) {
+func skillPrompt(paths []string, workDir string) (string, error) {
 	if len(paths) == 0 {
 		return "", nil
 	}
@@ -454,7 +651,11 @@ func skillPrompt(paths []string) (string, error) {
 		if p == "" {
 			continue
 		}
-		info, err := os.Stat(p)
+		target := p
+		if !filepath.IsAbs(target) && workDir != "" {
+			target = filepath.Join(workDir, target)
+		}
+		info, err := os.Stat(target)
 		if err != nil {
 			return "", fmt.Errorf("AOP 节点读不到技能 %s：%w", p, err)
 		}
@@ -507,7 +708,7 @@ func promptFor(prompt, workDir, hostDir string) (string, error) {
 }
 
 // drain reads what the host still sends after a cancel, bounded in time.
-func drain(conn *aop.Conn, ours func(*pb.Event) bool, d time.Duration, emit func(*pb.Event)) {
+func drain(conn *aop.Conn, ours func(*pb.Event) bool, stop func(*pb.Event) bool, d time.Duration, emit func(*pb.Event)) {
 	deadline := time.After(d)
 	for {
 		select {
@@ -519,7 +720,7 @@ func drain(conn *aop.Conn, ours func(*pb.Event) bool, d time.Duration, emit func
 				continue
 			}
 			emit(ev)
-			if ev.GetTurnEnded() != nil {
+			if stop != nil && stop(ev) {
 				return
 			}
 		case <-deadline:
@@ -554,6 +755,9 @@ func absorb(res *executor.Result, ev executor.Event) {
 		absorbJudgeUsage(res, judge, ev)
 		return
 	}
+	if ev.EvalModelHash != 0 {
+		res.EvalModelHash = ev.EvalModelHash
+	}
 	if ev.ContextWindow > 0 {
 		res.ContextWindow = ev.ContextWindow
 	}
@@ -569,10 +773,11 @@ func absorb(res *executor.Result, ev executor.Event) {
 		res.IsError = ev.NotOK()
 		// A final total replaces the per-call sum; an absent usage payload
 		// must not erase calls already observed before cancellation.
-		if ev.UsageRequests > 0 || ev.Tokens > 0 || ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CachedInputTokens > 0 || ev.CacheWriteTokens > 0 {
+		if usageReported(ev) {
 			res.Tokens = ev.Tokens
 			res.InputTokens, res.OutputTokens = ev.InputTokens, ev.OutputTokens
 			res.CachedInputTokens, res.CacheWriteTokens = ev.CachedInputTokens, ev.CacheWriteTokens
+			res.UsageSource = executor.UsageFromTurnFinal
 		}
 		if ev.UsageRequests > 0 {
 			// turn_ended is authoritative when it carries the request counters.
@@ -580,7 +785,7 @@ func absorb(res *executor.Result, ev executor.Event) {
 			// Usage is known only if at least one model call actually reported
 			// it; an all-missing turn must stay unknown, not cost 0.
 			res.UsageKnown = ev.UsageMissing < ev.UsageRequests
-		} else if ev.Tokens > 0 || ev.InputTokens > 0 || ev.OutputTokens > 0 {
+		} else if usageReported(ev) {
 			// Some harness builds report only the token totals on turn_ended;
 			// their detail has cache_* but no request counters. The totals are
 			// real provider usage, so the run is not "usage missing"; the call
@@ -590,7 +795,11 @@ func absorb(res *executor.Result, ev executor.Event) {
 	case executor.KindUsage:
 		// Usage events arrive per model call; turn_ended carries the
 		// authoritative turn total and overwrites these. Until then, keep the
-		// running breakdown and count the calls we actually saw.
+		// running breakdown and count the calls we actually saw. The source only
+		// records how the number was obtained, never a second amount.
+		if usageReported(ev) && res.UsageSource == "" {
+			res.UsageSource = executor.UsageFromObservedCalls
+		}
 		res.Tokens += ev.Tokens
 		res.InputTokens += ev.InputTokens
 		res.OutputTokens += ev.OutputTokens
@@ -598,17 +807,38 @@ func absorb(res *executor.Result, ev executor.Event) {
 		res.CacheWriteTokens += ev.CacheWriteTokens
 		res.UsageRequests += ev.UsageRequests
 		res.UsageMissing += ev.UsageMissing
-		res.UsageKnown = res.UsageKnown || ev.UsageMissing < ev.UsageRequests || ev.Tokens > 0 || ev.InputTokens > 0 || ev.OutputTokens > 0
+		res.UsageKnown = res.UsageKnown || ev.UsageMissing < ev.UsageRequests || ev.Tokens > 0 || ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CachedInputTokens > 0 || ev.CacheWriteTokens > 0
 	case executor.KindError:
 		res.IsError = true
 		if res.StopReason == "" {
 			res.StopReason = "error"
 		}
 	case executor.KindStatus:
+		if ev.EvalRound > res.EvalRounds {
+			res.EvalRounds = ev.EvalRound
+		}
+		if ev.EvalMaxRounds > res.EvalMaxRounds {
+			res.EvalMaxRounds = ev.EvalMaxRounds
+		}
+		// The last eval_end wins: only that event carries a verdict
+		// (eval_start/eval_error have none), so it names the round that actually
+		// decided to continue or stop. A later eval_start without eval_end must
+		// not erase it.
+		if ev.EvalPass != nil {
+			res.EvalPass = ev.EvalPass
+			res.EvalReason = ev.EvalReason
+		}
 		if ev.State != "" {
 			res.LastState = ev.State
-			if executor.IsCompactionState(ev.State) {
+		}
+		if ev.Compact != nil {
+			if ev.Compact.Error != "" {
+				res.CompactError = ev.Compact.Error
+			} else {
 				res.Compacted = true
+				res.CompactBefore = ev.Compact.TokensBefore
+				res.CompactAfter = ev.Compact.TokensAfter
+				res.CompactKept = ev.Compact.KeptMessages
 				// The pre-compaction size is no longer the session's size; a
 				// later usage event, if any, reports the compacted one.
 				res.FinalContextTokens = 0
@@ -707,6 +937,9 @@ func event(ev *pb.Event) executor.Event {
 	case *pb.Event_SessionStarted:
 		out.Kind = executor.KindSession
 		out.Text = truncate(p.SessionStarted.GetModel(), 400)
+		out.ParentSessionID = p.SessionStarted.GetParentSessionId()
+		out.ParentToolCallID = p.SessionStarted.GetParentToolCallId()
+		out.RunMode, out.ContextMode = delegationModes(ev)
 	case *pb.Event_SessionEnded:
 		out.Kind = executor.KindSessionEnd
 		out.Text = truncate(p.SessionEnded.GetReason(), 400)
@@ -782,13 +1015,27 @@ func event(ev *pb.Event) executor.Event {
 		// The evaluator's verdict rides the status event as a typed extension,
 		// not as status text. Fold it into the text so the existing run page
 		// shows it without a front-end change, and keep the structured fields
-		// for future consumers.
+		// for future consumers. decodeEvalDetail derives the verdict presence
+		// from the state (an eval_end is a judged round even though proto3 omits
+		// a false pass field).
 		if detail, ok := findEvalDetail(ev); ok {
 			out.EvalRound, out.EvalMaxRounds = detail.Round, detail.MaxRounds
 			out.EvalPass = detail.Pass
 			out.EvalReason = truncate(detail.Reason, 400)
 			out.EvalError = truncate(detail.Error, 400)
 			out.Text = truncate(evalStatusText(out.State, detail), 400)
+		}
+		// The compaction detail is typed too: the phase stays in State, but the
+		// boundary and the harness's before/after measurements come from the
+		// extension, never from matching "compact" in the state text.
+		if detail, ok := findCompactDetail(ev); ok {
+			out.Compact = &executor.CompactInfo{
+				Error:        detail.Error,
+				KeptMessages: int(detail.KeptMessages),
+				TokensBefore: int(detail.TokensBefore),
+				TokensAfter:  int(detail.TokensAfter),
+			}
+			out.Text = truncate(compactStatusText(out.State, detail), 400)
 		}
 	}
 	return out
@@ -808,6 +1055,10 @@ func fillUsage(out *executor.Event, u *pb.TokenUsage) {
 	out.CacheWriteTokens = int(u.GetDetail()["cache_write"])
 	out.UsageRequests = int(u.GetDetail()["requests"])
 	out.UsageMissing = int(u.GetDetail()["usage_missing"])
+	// The harness merges the evaluator's tokens into this same turn total and
+	// records which model answered it. The hash is attribution only; the
+	// numbers above are already complete and must not be added to again.
+	out.EvalModelHash = u.GetDetail()["eval_model_hash"]
 }
 
 // rawJSON records the event as protojson with proto field names — the same
@@ -873,3 +1124,9 @@ func truncate(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
+
+// EventOf translates one AOP event into the ledger's event shape. The durable
+// projection reads backfilled events from Hub history instead of the live
+// stream; it uses this same translation so a late child event is journaled in
+// exactly the shape its in-turn sibling would have had.
+func EventOf(ev *pb.Event) executor.Event { return event(ev) }

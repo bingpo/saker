@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/kksty/saker/internal/access"
-	"github.com/kksty/saker/internal/aop/command"
 	pb "github.com/kksty/saker/internal/aop/pb"
+	"github.com/kksty/saker/internal/aop/types"
 	"github.com/kksty/saker/internal/testutil"
 	"github.com/kksty/saker/internal/ws"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -48,11 +48,11 @@ func TestOccupancyRemainsReadableAndCannotBeReturnedDuringNativeOperation(t *tes
 			if proto.Unmarshal(raw, &env) != nil {
 				return
 			}
-			var cmd command.CommandProtocolMessage
+			var cmd types.CommandProtocolMessage
 			if env.Payload.UnmarshalTo(&cmd) == nil && cmd.GetRequest() != nil {
 				close(started)
 				<-finish
-				send(env.Id, &command.CommandProtocolMessage{Message: &command.CommandProtocolMessage_Receipt{Receipt: &command.CommandReceipt{SessionId: "control", State: "running"}}})
+				send(env.Id, &types.CommandProtocolMessage{Message: &types.CommandProtocolMessage_Receipt{Receipt: &types.CommandReceipt{SessionId: "control", State: "running"}}})
 				detail := protowire.AppendTag(nil, 1, protowire.BytesType)
 				detail = protowire.AppendString(detail, cmd.GetRequest().Line)
 				event := &pb.Event{SessionId: "control", Extensions: []*anypb.Any{{TypeUrl: "type.googleapis.com/cyber.agent.CommandDetail", Value: detail}}, Payload: &pb.Event_Message{Message: &pb.Message{Role: "assistant", Content: []*pb.Content{{Value: &pb.Content_Text{Text: &pb.TextContent{Text: "https://example.test/current"}}}}}}}

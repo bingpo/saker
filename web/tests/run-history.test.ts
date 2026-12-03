@@ -40,6 +40,23 @@ test('unattributed runs remain individually accessible', () => {
   ]).length, 2)
 })
 
+test('running groups move above newer finished groups without changing their histories or selection', () => {
+  // Recent completions used to bury live executors. A support role may also
+  // have a live run alongside a newer completed attempt.
+  const previous = [run('executor', 10), run('other', 30, { intent_id: 'intent-b' })]
+  const selected = groupRunHistory(previous)[0].key
+  const groups = groupRunHistory([
+    ...previous,
+    run('executor-live', 15, { status: 'running' }),
+    run('report-live', 5, { purpose: 'report', status: 'running' }),
+    run('report-finished', 20, { purpose: 'report' }),
+    run('old-finished', 1, { intent_id: 'intent-c' }),
+  ])
+  assert.deepEqual(groups.map(group => group.key), ['purpose:report', 'intent:intent-a', 'intent:intent-b', 'intent:intent-c'])
+  assert.deepEqual(groups[0].runs.map(attempt => attempt.id), ['report-finished', 'report-live'])
+  assert.equal(selectRunHistory(groups, null, selected).run?.id, 'other')
+})
+
 test('group selection follows the latest on refresh while explicit historical links stay pinned', () => {
   const initial = groupRunHistory([run('old', 0)])
   const refreshed = groupRunHistory([run('old', 0), run('new', 10)])

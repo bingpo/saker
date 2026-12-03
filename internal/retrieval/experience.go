@@ -127,9 +127,16 @@ func ExperienceCandidates(db store.DB, q ExperienceQuery) []Experience {
 		}
 		sort.Strings(v.SupportingFacts)
 		for _, id := range p.FromFactIDs {
+			// Sources speak the same recorded vocabulary as the graph boundary:
+			// missing means the id names no row, withdrawn means the source was
+			// withdrawn, and a present row is active. Records are not filtered
+			// against here — the read side derives the confirmation label.
 			state := "missing"
 			if f, ok := facts[id]; ok {
-				state = f.Status
+				state = "active"
+				if f.Withdrawn() {
+					state = "withdrawn"
+				}
 			}
 			v.SourceFacts = append(v.SourceFacts, Boundary{id, state})
 		}

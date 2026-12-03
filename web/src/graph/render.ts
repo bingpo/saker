@@ -242,13 +242,14 @@ export function nodeColor(n: GraphNode, palette = DEFAULT_GRAPH_PALETTE): string
     if (n.stopped) return palette.intents.stopped
     return palette.intents[n.status ?? ''] ?? palette.colors.ink3
   }
+  if (n.type === 'subagent') return palette.colors.ai
   if (n.type === 'goal') return n.status === 'met' ? palette.goals.met : palette.goals.open
   // A boundary leaf is not a fact: its colour says why it is not on the map.
-  // not_loaded is expandable; missing is gone from the ledger; rejected exists
-  // but was explicitly negated. The same grey for all three hid the difference.
+  // not_loaded is expandable; missing is gone from the ledger; withdrawn exists
+  // but its author/operator retracted it. The same grey for all three hid the
+  // difference.
   if (n.type === 'boundary') {
     if (n.boundaryState === 'missing') return palette.boundaries.missing
-    if (n.boundaryState === 'rejected') return palette.boundaries.rejected
     if (n.boundaryState === 'withdrawn') return palette.boundaries.withdrawn
     return palette.boundaries.not_loaded
   }
@@ -262,6 +263,8 @@ function edgeColor(e: GraphEdge, palette: GraphPalette): string {
     return palette.intents[e.status ?? ''] ?? palette.colors.ink3
   }
   switch (kind) {
+    case 'delegation':
+      return palette.colors.ai
     case 'brief':
       return palette.edges.brief
     case 'host':
@@ -269,7 +272,7 @@ function edgeColor(e: GraphEdge, palette: GraphPalette): string {
     case 'goal':
       return palette.edges.goal
     // Solid blue = a hard prerequisite; a reference must never borrow that
-    // colour. A blocked gate (unreviewable/unverified/missing source) is dotted
+    // colour. A blocked gate (unreviewable/withdrawn/missing source) is dotted
     // red — never the live-execution red.
     case 'premise':
       return e.blocked ? palette.edges.premiseBlocked : palette.edges.premise
@@ -301,10 +304,8 @@ export interface EdgeStyle {
  * both describe. The rules that matter:
  *   - solid blue is reserved for a necessary premise (the only hard-gate style);
  *   - a blocked premise is dotted red (admission would refuse it);
- *   - an intent that has not started (pending/claimed/waiting/parked) or is
- *     waiting for review draws a dashed produced edge;
- *   - a reviewing direction's produced-fact edge is dashed and teal, never the
- *     premise blue, so a colour never has to be decoded from the shape;
+ *   - an intent that has not started (pending/waiting/parked) draws a
+ *     dashed produced edge;
  *   - references and goal support are dashed families of their own.
  */
 export function edgeStyle(e: GraphEdge, palette = DEFAULT_GRAPH_PALETTE): EdgeStyle {
@@ -312,13 +313,12 @@ export function edgeStyle(e: GraphEdge, palette = DEFAULT_GRAPH_PALETTE): EdgeSt
   const dashed =
     (intentEdge &&
       (e.status === 'pending' ||
-        e.status === 'claimed' ||
         e.status === 'waiting' ||
-        e.status === 'parked' ||
-        e.status === 'reviewing')) ||
+        e.status === 'parked')) ||
     (e.kind === 'premise' && Boolean(e.blocked)) ||
     e.kind === 'reference' ||
-    e.kind === 'supports'
+    e.kind === 'supports' ||
+    e.kind === 'delegation'
   return { color: edgeColor(e, palette), dashed }
 }
 
@@ -846,7 +846,7 @@ function screenPad(camK: number, pixels: number): number {
   return pixels / Math.max(camK, 0.35)
 }
 
-/** A rejected/withdrawn fact keeps its kind colour but gets a true × cut-out.
+/** A withdrawn fact keeps its kind colour but gets a true × cut-out.
  *  It must be both diagonals: the older single slash read as a rendering
  *  artifact and did not match the legend's ×. */
 function drawStatusCross(
@@ -1109,7 +1109,7 @@ export function paint(o: PaintOptions) {
   // zoom and the picture is unreadable.
   const boxes = new BoxGrid()
   for (const n of visible) {
-    if (n.type === 'project' || n.type === 'goal' || (o.layered && n.type === 'step')) {
+    if (n.type === 'subagent' || n.type === 'project' || n.type === 'goal' || (o.layered && n.type === 'step')) {
       boxes.insert({ x1: n.x - n.w - 6, y1: n.y - n.h - 6, x2: n.x + n.w + 6, y2: n.y + n.h + 6 })
     } else if (n.type === 'fact') {
       const r = radiusOf(n)
@@ -1243,7 +1243,7 @@ export function paint(o: PaintOptions) {
       ctx.stroke()
       ctx.restore()
     }
-    ctx.globalAlpha = alpha * (fan && !emphasized ? 0.85 : 1)
+    ctx.globalAlpha = alpha * (!emphasized && kind === 'delegation' ? 0.58 : fan && !emphasized ? 0.85 : 1)
     ctx.strokeStyle = style.color
     ctx.lineWidth =
       (intentEdge
@@ -1281,9 +1281,6 @@ export function paint(o: PaintOptions) {
       ctx.restore()
     }
     const running = intentEdge && e.status === 'running'
-    // A reviewing direction is being checked, not executed: its dashes drift
-    // slowly rather than marching, and no comet rides the edge.
-    const reviewingEdge = intentEdge && e.status === 'reviewing' && o.motion
     const dashed = style.dashed
     ctx.setLineDash(
       kind === 'reference'
@@ -1304,9 +1301,7 @@ export function paint(o: PaintOptions) {
     )
     ctx.lineDashOffset = running
       ? -((o.time / 45) % 12) / Math.max(cam.k, 0.5)
-      : reviewingEdge
-        ? -((o.time / 260) % 18) / Math.max(cam.k, 0.5)
-        : 0
+      : 0
     traceCurve(ctx, curve)
     ctx.stroke()
 
@@ -1549,9 +1544,9 @@ export function paint(o: PaintOptions) {
         }
       }
       if (n.type === 'fact' && (isSel || isHover || isMatch)) drawFactLabel(n, alpha, 'always')
-      // Status stays legible even at dot zoom: a rejected/withdrawn fact keeps
-      // its fact colour but is crossed out.
-      if (n.type === 'fact' && (n.status === 'rejected' || n.status === 'withdrawn')) {
+      // Status stays legible even at dot zoom: a withdrawn fact keeps its fact
+      // colour but is crossed out.
+      if (n.type === 'fact' && n.withdrawn) {
         drawStatusCross(ctx, n, r, cam.k, colors.background)
       }
       ctx.globalAlpha = alpha
@@ -1587,7 +1582,32 @@ export function paint(o: PaintOptions) {
       ctx.globalAlpha = alpha * fadeIn(n.id)
     }
 
-    if (n.type === 'intent' || n.type === 'goal' || n.type === 'project' || (o.layered && n.type === 'step')) {
+    if (n.subagent) {
+      const x = n.x - n.w
+      const y = n.y - n.h
+      ctx.beginPath()
+      roundRect(ctx, x, y, n.w * 2, n.h * 2, 8)
+      ctx.fillStyle = colors.surface
+      ctx.fill()
+      ctx.strokeStyle = color
+      ctx.lineWidth = (isSel ? 2.4 : 1.2) / cam.k
+      ctx.stroke()
+
+      ctx.beginPath()
+      ctx.arc(x + 14, n.y, 3.25, 0, TAU)
+      ctx.fillStyle = n.status === 'active' ? palette.intents.running : color
+      if (n.status === 'unknown') ctx.stroke()
+      else ctx.fill()
+
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.font = '600 12px Inter, "Microsoft YaHei", sans-serif'
+      ctx.fillStyle = color
+      ctx.fillText(n.label, x + 25, n.y - 7)
+      ctx.font = '11px "Microsoft YaHei", sans-serif'
+      ctx.fillStyle = colors.ink2
+      ctx.fillText(fitText(ctx, n.subagent.caption, n.w * 2 - 34), x + 25, n.y + 9)
+    } else if (n.type === 'intent' || n.type === 'goal' || n.type === 'project' || (o.layered && n.type === 'step')) {
       const w = n.w * 2
       const h = n.h * 2
       const x = n.x - n.w
@@ -1630,29 +1650,6 @@ export function paint(o: PaintOptions) {
         ctx.globalAlpha = alpha * 0.35 * pulse
         ctx.lineWidth = 2 / cam.k
         ctx.stroke()
-        ctx.globalAlpha = alpha
-      }
-
-      if ((n.type === 'intent' || n.type === 'step') && n.status === 'reviewing') {
-        // A calm, slow verification frame, not the fast execution pulse. The
-        // dashed outer ring keeps reviewing recognisable by shape when the
-        // operator has reduced motion on (no breathing, but still a frame).
-        const phase = o.motion ? 0.5 + 0.5 * Math.sin(o.time / 950) : 0.5
-        ctx.beginPath()
-        roundRect(ctx, x - 3.5, y - 3.5, w + 7, h + 7, r + 3.5)
-        ctx.strokeStyle = color
-        ctx.globalAlpha = alpha * (0.16 + 0.14 * phase)
-        ctx.lineWidth = 2 / cam.k
-        ctx.stroke()
-        ctx.beginPath()
-        roundRect(ctx, x - 7, y - 7, w + 14, h + 14, r + 7)
-        ctx.globalAlpha = alpha * 0.5
-        ctx.lineWidth = 1 / Math.max(cam.k, 0.5)
-        ctx.setLineDash([4 / cam.k, 5 / cam.k])
-        ctx.lineDashOffset = o.motion ? -((o.time / 260) % 9) / Math.max(cam.k, 0.5) : 0
-        ctx.stroke()
-        ctx.setLineDash([])
-        ctx.lineDashOffset = 0
         ctx.globalAlpha = alpha
       }
 
@@ -1732,42 +1729,11 @@ export function paint(o: PaintOptions) {
         ctx.stroke()
         ctx.globalAlpha = alpha
       }
-
-      if (n.status === 'reviewing') {
-        // The force-map diamond gets the same calm review frame as the pill:
-        // a breathing halo plus a slow dashed orbit.
-        const phase = o.motion ? 0.5 + 0.5 * Math.sin(o.time / 950) : 0.5
-        ctx.save()
-        ctx.translate(n.x, n.y)
-        ctx.rotate(Math.PI / 4)
-        const inner = r * 0.72 + 4
-        ctx.beginPath()
-        roundRect(ctx, -inner, -inner, 2 * inner, 2 * inner, 3)
-        ctx.strokeStyle = color
-        ctx.globalAlpha = alpha * (0.16 + 0.14 * phase)
-        ctx.lineWidth = 2 / cam.k
-        ctx.stroke()
-        const outer = inner + 3
-        ctx.beginPath()
-        roundRect(ctx, -outer, -outer, 2 * outer, 2 * outer, 3)
-        ctx.globalAlpha = alpha * 0.5
-        ctx.lineWidth = 1 / Math.max(cam.k, 0.5)
-        ctx.setLineDash([4 / cam.k, 5 / cam.k])
-        ctx.lineDashOffset = o.motion ? -((o.time / 260) % 9) / Math.max(cam.k, 0.5) : 0
-        ctx.stroke()
-        ctx.restore()
-        // restore() also put the dash pattern and alpha back.
-        ctx.globalAlpha = alpha
-      }
     } else if (n.type === 'ghost') {
       // The un-produced end of an intent step: a small pulsing ring, never a
       // pill. It disappears when the fact node replaces it.
-      const reviewing = n.status === 'reviewing'
-      const pulse = reviewing
-        ? o.motion
-          ? 0.6 + 0.4 * Math.sin(o.time / 950)
-          : 0.7
-        : n.status === 'running' && o.motion
+      const pulse =
+        n.status === 'running' && o.motion
           ? 0.55 + 0.45 * Math.sin(o.time / 320)
           : 0.7
       ctx.beginPath()
@@ -1776,20 +1742,6 @@ export function paint(o: PaintOptions) {
       ctx.lineWidth = 1.6 / cam.k
       ctx.globalAlpha = alpha * pulse
       ctx.stroke()
-      if (reviewing) {
-        // A reviewing direction with nothing produced yet: the same slow dashed
-        // frame as a step, so "waiting for the reviewer" is visible at a glance.
-        ctx.beginPath()
-        ctx.arc(n.x, n.y, 13, 0, TAU)
-        ctx.globalAlpha = alpha * 0.5
-        ctx.lineWidth = 1 / Math.max(cam.k, 0.5)
-        ctx.setLineDash([4 / cam.k, 5 / cam.k])
-        ctx.lineDashOffset = o.motion ? -((o.time / 260) % 9) / Math.max(cam.k, 0.5) : 0
-        ctx.stroke()
-        ctx.setLineDash([])
-        ctx.lineDashOffset = 0
-        ctx.globalAlpha = alpha
-      }
       ctx.beginPath()
       ctx.arc(n.x, n.y, 2.4, 0, TAU)
       ctx.fillStyle = color
@@ -1797,12 +1749,13 @@ export function paint(o: PaintOptions) {
       ctx.globalAlpha = alpha
     } else {
       const r = radiusOf(n) * entry
-      // Halo for nodes that carry evidence or are verified. The graph
-      // projection clears evidence_ids from the fact body, so the count carried
-      // by the model (fact_meta) is the only honest source; asking the body made
-      // this branch unreachable on the page that actually draws it, while the
-      // node panel showed "证据 N" for the same node.
-      if (n.status === 'verified' || (n.evidenceCount ?? 0) > 0) {
+      // Halo for nodes that carry evidence. The graph projection clears
+      // evidence_ids from the fact body, so the count carried by the model
+      // (fact_meta) is the only honest source; asking the body made this branch
+      // unreachable on the page that actually draws it, while the node panel
+      // showed "证据 N" for the same node. A review record is not a state of the
+      // fact, so it paints no halo.
+      if ((n.evidenceCount ?? 0) > 0) {
         ctx.beginPath()
         ctx.arc(n.x, n.y, r + 4, 0, TAU)
         ctx.fillStyle = color
@@ -1819,7 +1772,7 @@ export function paint(o: PaintOptions) {
       ctx.stroke()
       // needs_review: the claim asserted a version newer than the last review.
       // A dashed outer ring says "read this before trusting it" without touching
-      // the verified halo above (which stays a soft fill).
+      // the evidence halo above (which stays a soft fill).
       if (n.type === 'fact' && n.needsReview) {
         ctx.beginPath()
         ctx.arc(n.x, n.y, r + 4.5, 0, TAU)
@@ -1831,7 +1784,7 @@ export function paint(o: PaintOptions) {
         ctx.setLineDash([])
         ctx.globalAlpha = alpha
       }
-      if (n.status === 'rejected' || n.status === 'withdrawn') {
+      if (n.type === 'fact' && n.withdrawn) {
         drawStatusCross(ctx, n, r, cam.k, colors.background)
       }
     }
@@ -1966,7 +1919,7 @@ export function paint(o: PaintOptions) {
     // Labels for facts and boundary leaves: only what the pointer/search is on,
     // or a genuinely zoomed-in view. The graph is a map, not a table; hover is
     // the detail. A boundary leaf's label is what says why it is not a node
-    // (`未载入` expandable vs `引用缺失` gone from the ledger vs `已否定`).
+    // (`未载入` expandable vs `引用缺失` gone from the ledger vs `已撤回`).
     //
     // Selecting a node also names the facts on its chain: before this, reading
     // any fact meant opening the panel (a chain task cost one click per fact).

@@ -22,8 +22,7 @@ func digestOf(b []byte) string {
 
 // preservedReportFixture creates a real content-addressed evidence row and
 // returns a tamper function. The report must refuse bytes that no longer hash to
-// the recorded digest: copying them would launder tampering into the deliverable
-// (F2/D150).
+// the recorded digest: copying them would launder tampering into the deliverable.
 func preservedReportFixture(t *testing.T) (caseRoot string, row model.Evidence, original, uri string, tamper func()) {
 	t.Helper()
 	caseRoot = t.TempDir()

@@ -128,7 +128,7 @@ export function CreateIntentDialog({
               </span>
             )}
           </Field>
-          <Field label="验收标准（可选）" hint="怎样判断这一步完成；留空表示不设">
+          <Field label="验收标准（可选）" hint="怎样判断这一步完成；填了会启用评估器，留空则不评估">
             <Textarea
               disabled={busy}
               rows={3}

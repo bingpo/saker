@@ -30,23 +30,12 @@ import { PROJECT_SCENARIOS, scenarioPreset, type ProjectScenario } from '@/lib/p
 import { durationLabel } from '@/lib/settings'
 import type { CreateProjectOptions } from '@/lib/types'
 
-type ReviewChoice = 'inherit' | 'on' | 'off'
-
 type RequiredField = 'name' | 'start' | 'end'
 
 const REQUIRED_FIELDS: { field: RequiredField; message: string }[] = [
   { field: 'name', message: '项目名称不能为空：请填写一个显示名（不能用空白）。' },
   { field: 'start', message: '先写起点：它是项目简报，统领授权范围与已知状态。' },
   { field: 'end', message: '终点必填：它要能判断这次测试是否完成。' },
-]
-
-/** Reviews have two levels: the instance default and a per-project override.
- *  "跟随实例" is the absence of a value, so changing the default later still
- *  reaches this project; 开启/关闭 pin it. */
-const REVIEW_CHOICES: { id: ReviewChoice; label: string }[] = [
-  { id: 'inherit', label: '跟随实例' },
-  { id: 'on', label: '开启' },
-  { id: 'off', label: '关闭' },
 ]
 
 export function NewProjectDialog({
@@ -74,22 +63,14 @@ export function NewProjectDialog({
   // Project options, applied before the first dispatch. Without them the operator
   // had to create the project, pause it, edit settings and resume — and the first
   // round already ran under the wrong defaults.
-  //
-  // Reviews are three-state because they have two levels: the instance default
-  // (← --no-verify / the settings switch) and a per-project override. "跟随实例"
-  // sends nothing, which is what makes the project follow a later instance change;
-  // 开启/关闭 pin it.
-  const [review, setReview] = useState<ReviewChoice>('inherit')
   const [maxRuns, setMaxRuns] = useState('')
   const [roundTimeout, setRoundTimeout] = useState('')
   const [maxRunsError, setMaxRunsError] = useState('')
   // Instance defaults, so the hints can name the number instead of saying
   // "follow the instance" and leaving the operator to guess it.
   const index = useLoad(api.projectIndex, [])
-  const runtime = useLoad(api.runtimeSettings, [])
   const instanceMaxRuns = index.data?.max_runs
   const instanceRoundTimeout = index.data?.round_timeout_seconds
-  const instanceReviewsOff = runtime.data?.reviews_disabled
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<RequiredField, string>>>({})
@@ -188,8 +169,6 @@ export function NewProjectDialog({
       // server creates a dormant project for false so no watchdog sweep can run a
       // round the operator did not ask for.
       const options: CreateProjectOptions = { start: run }
-      if (review === 'on') options.reviews_disabled = false
-      else if (review === 'off') options.reviews_disabled = true
       if (runs) options.max_runs = Number(runs)
       if (roundTimeout.trim()) options.round_timeout = roundTimeout.trim()
       const created = await api.createProject(
@@ -205,7 +184,6 @@ export function NewProjectDialog({
       setScenarioID(null)
       setConstraintsOn(true)
       setConstraints(DEFAULT_PROJECT_CONSTRAINTS)
-      setReview('inherit')
       setMaxRuns('')
       setRoundTimeout('')
       setMaxRunsError('')
@@ -364,30 +342,6 @@ export function NewProjectDialog({
               </p>
             </div>
             <div className="space-y-3 border-t border-hairline px-3 py-2.5">
-              <fieldset className="min-w-0 space-y-1.5">
-                <legend className="mb-1.5 text-caption font-medium text-ink-2">复核</legend>
-                <div className="flex flex-wrap gap-1.5">
-                  {REVIEW_CHOICES.map((choice) => (
-                    <Button
-                      key={choice.id}
-                      type="button"
-                      size="sm"
-                      variant={review === choice.id ? 'default' : 'outline'}
-                      aria-pressed={review === choice.id}
-                      data-review-choice={choice.id}
-                      onClick={() => setReview(choice.id)}
-                    >
-                      {choice.label}
-                    </Button>
-                  ))}
-                </div>
-                <p className="text-[11px] leading-4 text-ink-3">
-                  跟随实例时读实例默认（当前：{instanceReviewsOff === undefined ? '…' : instanceReviewsOff ? '关闭' : '开启'}）；选开启或关闭会把这个项目钉住，之后改实例默认它也不跟随。
-                </p>
-                <p className="text-[11px] leading-4 text-ink-3">
-                  开启：意图结束后由独立复核者重跑，通过才算完成。关闭：本项目从一开始就不产生复核 run，未复核事实按原文可见。
-                </p>
-              </fieldset>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field
                   label="执行者并发"

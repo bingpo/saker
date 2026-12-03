@@ -13,13 +13,15 @@ import (
 // done under it would be overwritten when the run finishes.
 func settleable(in model.Intent) bool {
 	switch in.Status {
-	case model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+	case model.StatusParked:
 		return true
 	case model.StatusPending:
-		// A stopped direction waits in pending+Hold; the commander may decide
-		// the work visible in the record is enough. An idle pending row is not
-		// a completion candidate: nobody produced anything for it yet.
-		return in.Hold
+		// A stopped direction or one whose last run failed waits in pending;
+		// the commander may decide the work visible in the record is enough. An
+		// idle pending row is not a completion candidate: nobody produced
+		// anything for it yet. An operator stop is refused by the handler, not
+		// here, so the refusal can name it.
+		return in.StoppedBy != "" || in.StoppedReason != ""
 	default:
 		return false
 	}
@@ -33,7 +35,7 @@ func settleable(in model.Intent) bool {
 //
 // Only the operator and the harness commander reach this route; executors have
 // no write route on the project mux. The operator's stop is never flipped by
-// the commander: that is the same rule as retry (held_by_operator).
+// the commander: that is the same rule as retry (stopped_by_operator).
 func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
@@ -44,9 +46,9 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r.Body, &req) {
 		return
 	}
-	actor := model.HoldActorOperator
+	actor := model.StopActorOperator
 	if harnessSession(r) {
-		actor = model.HoldActorCommander
+		actor = model.StopActorCommander
 	}
 	in, ok := s.Store.GetIntent(id)
 	if !ok {
@@ -55,15 +57,15 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	if !settleable(in) {
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "意图当前是 " + in.Status + "：只有 failed / review_failed / parked，或已被停止的 pending 可以判定完成",
+			"error": "意图当前是 " + in.Status + "：只有 parked，或带停止字段的 pending 可以判定完成",
 			"code":  "settle_conflict",
 		})
 		return
 	}
-	if in.HeldBy == model.HoldActorOperator {
+	if in.StoppedBy == model.StopActorOperator {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "意图由操作员停止：判定完成请让操作员处理",
-			"code":  "held_by_operator",
+			"code":  "stopped_by_operator",
 		})
 		return
 	}
@@ -87,9 +89,7 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 	for _, f := range db.Facts {
 		facts[f.ID] = f
 	}
-	verified := 0
 	doneClaims := make(map[string]uint64, len(factIDs))
-	doneStatuses := make(map[string]string, len(factIDs))
 	for _, fid := range factIDs {
 		f, found := facts[fid]
 		if !found {
@@ -98,16 +98,12 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.Unusable() {
 			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": "事实 " + fid + " 已撤回或驳回，不能当作完成依据",
+				"error": "事实 " + fid + " 已撤回，不能当作完成依据",
 				"code":  "evidence_unusable",
 			})
 			return
 		}
 		doneClaims[fid] = f.ClaimVersion
-		doneStatuses[fid] = f.Status
-		if f.Status == "verified" {
-			verified++
-		}
 	}
 	runs := make(map[string]struct{}, len(runIDs))
 	for _, run := range db.Runs {
@@ -119,15 +115,8 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// With reviews off nothing ever becomes verified, so "unverified" is not a
-	// defect there. With reviews on the completion is a claim until every cited
-	// fact has a verdict; the surfaces show that rather than hiding it.
-	unverified := false
-	if !s.ReviewsDisabled() {
-		unverified = len(factIDs) == 0 || verified < len(factIDs)
-	}
 	at := time.Now()
-	cur, applied, err := s.Store.UpdateIntentIfHeld(id, in.Status, in.RunID, in.Hold, in.HeldBy, func(i *model.Intent) {
+	cur, applied, err := s.Store.UpdateIntentIfStopped(id, in.Status, in.RunID, in.StoppedBy, func(i *model.Intent) {
 		i.Status = model.StatusDone
 		i.DoneDeclaredBy = actor
 		i.DoneNote = note
@@ -135,8 +124,6 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 		i.DoneRunIDs = runIDs
 		i.DoneAt = &at
 		i.DoneFactClaims = doneClaims
-		i.DoneFactStatuses = doneStatuses
-		i.DoneUnverified = unverified
 		i.DoneReceiptStale = false
 		i.DoneReceiptChanged = nil
 		i.Wait = nil
@@ -164,7 +151,7 @@ func (s *Server) settleIntent(w http.ResponseWriter, r *http.Request) {
 	s.pump()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settled": true, "intent_id": id, "done_by": actor,
-		"done_unverified": unverified, "intent": cur,
+		"intent": cur,
 	})
 }
 

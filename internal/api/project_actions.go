@@ -3,6 +3,7 @@ package api
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
@@ -40,6 +41,7 @@ const (
 	reasonProviderFaultResume = "provider_fault_recovery"
 	reasonGoalMetPendingWork  = "goal_met_pending_work"
 	reasonGoalMetNothingToDo  = "goal_met_no_work"
+	reasonWaitingOperator     = "waiting_operator"
 )
 
 // ProjectAction is one action plus why it is or is not available.
@@ -74,7 +76,7 @@ type ProjectFacts struct {
 	GoalsStale int `json:"goals_stale_receipt,omitempty"`
 	// Pending is directions a resume would actually have something to do for.
 	Pending  int  `json:"pending_directions"`
-	Held     int  `json:"held_directions,omitempty"`
+	Stopped  int  `json:"stopped_directions,omitempty"`
 	Parked   int  `json:"parked_directions,omitempty"`
 	Running  int  `json:"running_directions,omitempty"`
 	Unread   int  `json:"unread_messages,omitempty"`
@@ -110,12 +112,48 @@ func (s *Server) projectActions() ProjectActions {
 func (s *Server) projectActionsLocked() ProjectActions {
 	st := s.projectStateLocked()
 	facts := s.projectFactsLocked()
+	notes := projectNotes(st, facts)
+	// A paused project is not waiting on a request: its one way out is 继续.
+	if !st.Paused {
+		if note := s.waitingOperatorNote(); note != nil {
+			notes = append(notes, *note)
+		}
+	}
 	return ProjectActions{
 		State:   st,
 		Facts:   facts,
 		Actions: []ProjectAction{s.pauseActionLocked(st, facts), s.resumeActionLocked(st, facts), s.appendGoalActionLocked(facts)},
-		Notes:   projectNotes(st, facts),
+		Notes:   notes,
 	}
+}
+
+// waitingOperatorNote is the idle card's "等操作员" as a contract note: the
+// project is running, the goal is open, nothing is in flight and a request is
+// waiting. The age is the point — a project can sit like this for hours, and
+// "running" was the only word the overview had for it.
+func (s *Server) waitingOperatorNote() *ProjectNote {
+	wait := s.Decider.OperatorWait()
+	if wait == nil {
+		return nil
+	}
+	return &ProjectNote{
+		Code: reasonWaitingOperator,
+		Text: "目标未达成、没有在办意图：等操作员处理请求 " + strings.Join(wait.Requests, "、") +
+			"（已等待 " + waitedText(time.Since(wait.Since)) + "）",
+	}
+}
+
+// waitedText is an elapsed time in the units a person scans: minutes, then
+// hours and minutes.
+func waitedText(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	minutes := int(d / time.Minute)
+	if hours := minutes / 60; hours > 0 {
+		return strconv.Itoa(hours) + " 小时 " + strconv.Itoa(minutes%60) + " 分"
+	}
+	return strconv.Itoa(minutes) + " 分钟"
 }
 
 // pauseActionLocked mirrors projectPause: a pause is always available while
@@ -264,22 +302,26 @@ func (s *Server) projectFactsLocked() ProjectFacts {
 		case model.StatusRunning:
 			f.Running++
 			f.Pending++
-		case model.StatusClaimed, model.StatusWaiting, model.StatusReviewing:
+		case model.StatusWaiting:
 			f.Pending++
 		case model.StatusParked:
 			f.Parked++
 			f.Pending++
-		case model.StatusPending, model.StatusFailed, model.StatusReviewFailed:
-			if in.Hold {
-				f.Held++
+		case model.StatusPending:
+			if in.StoppedBy != "" || in.StoppedReason != "" {
+				f.Stopped++
 			} else {
 				f.Pending++
 			}
 		}
 	}
-	for _, m := range s.Store.PendingFor(collab.CommanderID) {
-		if m.NoticeFactID == "" && m.Kind != model.NoticeKindFact {
-			f.Unread++
+	if s.NativeInbox != nil {
+		if msgs, err := s.NativeInbox(collab.CommanderID, s.Store.NativeInboxCursor(collab.CommanderID)); err == nil {
+			for _, m := range msgs {
+				if !nativeMessageIsNotice(m) {
+					f.Unread++
+				}
+			}
 		}
 	}
 	return f

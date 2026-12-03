@@ -93,24 +93,47 @@ async function mount() {
   })
 }
 
-test('an empty reason never calls the API and explains why', async () => {
+test('an empty reason never calls parkIntent and explains why', async () => {
   let calls = 0
-  api.cancelIntent = async () => { calls++; return { intent_id: 'in_example', run_id: 'r_1', held: true } }
+  api.parkIntent = async () => { calls++; return { id: 'in_example', status: 'parked' } }
   await mount()
-  await act(async () => { button('确认停止').props.onClick() })
+  await act(async () => { button('确认停放').props.onClick() })
   assert.equal(calls, 0)
   assert.match(pageText(), /理由必填/)
 })
 
+test('a valid reason parks the intent with trimmed text and notifies onStopped', async () => {
+  const sent: { id: string; reason: string }[] = []
+  let completed: unknown = null
+  api.parkIntent = async (id: string, reason: string) => {
+    sent.push({ id, reason })
+    return { id, title: '核对账户访问边界', status: 'parked', park_reason: reason, stopped_by: 'operator' }
+  }
+  await act(async () => {
+    renderer = create(
+      React.createElement(StopIntentDialog, {
+        target: { id: 'in_example', title: '核对账户访问边界' },
+        onOpenChange() {},
+        onStopped(result: unknown) { completed = result },
+      }),
+    )
+  })
+  const textarea = renderer!.root.findByProps({ id: 'stop-intent-reason' })
+  await act(async () => { textarea.props.onChange({ target: { value: '  已被其他意图覆盖  ' } }) })
+  await act(async () => { button('确认停放').props.onClick(); await Promise.resolve() })
+  assert.deepEqual(sent, [{ id: 'in_example', reason: '已被其他意图覆盖' }])
+  assert.equal((completed as any)?.status, 'parked')
+})
+
 test('a 409 from the server is shown with its status, not swallowed', async () => {
-  api.cancelIntent = async () => {
-    throw new ApiError(409, '意图 in_example 已经是 failed：用 retry 或 park，不要 cancel')
+  api.parkIntent = async () => {
+    throw new ApiError(409, '意图 in_example 已结束（done）：用 reopen 或 retry，不要停放改写终态')
   }
   await mount()
   const textarea = renderer!.root.findByProps({ id: 'stop-intent-reason' })
-  await act(async () => { textarea.props.onChange({ target: { value: '重复停止' } }) })
-  await act(async () => { button('确认停止').props.onClick(); await Promise.resolve() })
+  await act(async () => { textarea.props.onChange({ target: { value: '重复停放' } }) })
+  await act(async () => { button('确认停放').props.onClick(); await Promise.resolve() })
   const text = pageText()
   assert.match(text, /HTTP 409/)
-  assert.match(text, /用 retry 或 park/)
+  assert.match(text, /用 reopen 或 retry/)
 })

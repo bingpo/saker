@@ -128,21 +128,38 @@ function ids(rows: readonly { id: string }[]): string[] {
 
 // ---------------------------------------------------------------- Evidence ----
 
-test('Evidence rows render newest-first from an unsorted API payload and the payload stays untouched', async () => {
+// The view previously fetched the whole collection and sliced locally. Each
+// navigation now requests one page and renders only the rows from that page.
+test('Evidence requests page cursors and keeps downloads tied to the row ID', async () => {
   const evidence = [
-    { id: 'e_old', run_id: 'r_1', intent_id: 'in_1', name: 'EVID_OLD', size: 1, uri: 'p/old.txt', created_at: '2026-11-10T01:00:00Z' },
     { id: 'e_new', run_id: 'r_1', intent_id: 'in_1', name: 'EVID_NEW', size: 2, uri: 'p/new.txt', created_at: '2026-11-10T03:00:00Z' },
     { id: 'e_mid', run_id: 'r_1', intent_id: 'in_1', name: 'EVID_MID', size: 3, uri: 'p/mid.txt', created_at: '2026-11-10T02:00:00Z' },
   ]
-  const before = ids(evidence)
-  api.evidence = async () => evidence
+  const cursors: string[] = []
+  api.evidencePage = async ({ cursor, limit }: { cursor: string; limit: number }) => {
+    assert.equal(limit, 200)
+    cursors.push(cursor)
+    return {
+      evidence: cursor ? [evidence[1]] : [evidence[0]], total: 2, total_bytes: 5,
+      next_cursor: cursor ? undefined : 'e_new',
+    }
+  }
   api.evidenceDownloadURL = (id: string) => `/download/${id}`
   await mount(React.createElement(EvidenceView))
   const list = renderer!.root.findAllByType('ul').find((node: any) => node.props['aria-label'] === '证据文件')
   assert.ok(list, 'evidence list must render')
-  assert.equal(list.findAllByType('li').length, 3)
-  assertRenderedOrder(['EVID_NEW', 'EVID_MID', 'EVID_OLD'])
-  assert.deepEqual(ids(evidence), before, 'the API payload must not be reordered in place')
+  assert.equal(list.findAllByType('li').length, 1)
+  const next = renderer!.root.findAllByType('button').find(node => node.props.children === '下一页')
+  assert.ok(next)
+  await act(async () => next.props.onClick())
+  assert.deepEqual(cursors, ['', 'e_new'])
+  assert.equal(renderer!.root.findByProps({ download: 'EVID_MID' }).props.href, '/download/e_mid')
+  const previous = renderer!.root.findAllByType('button').find(node => node.props.children === '上一页')
+  assert.ok(previous)
+  await act(async () => previous.props.onClick())
+  assert.deepEqual(cursors, ['', 'e_new', ''])
+  assert.equal(renderer!.root.findAllByProps({ download: 'EVID_MID' }).length, 0)
+  assert.equal(renderer!.root.findByProps({ download: 'EVID_NEW' }).props.href, '/download/e_new')
 })
 
 // ---------------------------------------------------------- ExternalActions ----
@@ -165,22 +182,24 @@ test('ExternalActions renders the payload reversed and the payload stays untouch
 
 // ----------------------------------------------------------------- Workers ----
 
-test('Workers ranks running first, newest second, and never reorders the payload', async () => {
-  const worker = (id: string, status: string, created: string): any => ({
+test('Workers ranks running first, stopped next, excludes parked from working view, and never reorders payload', async () => {
+  const worker = (id: string, status: string, created: string, extra: Record<string, unknown> = {}): any => ({
     intent_id: id,
     participant_id: `pt_${id}`,
     title: `W_${id.toUpperCase()}`,
     status,
     running: status === 'running',
-    can_kill: status === 'running',
+    can_kill: status !== 'done' && status !== 'parked',
     run_id: `r_${id}`,
     created_at: created,
+    ...extra,
   })
   const workers = [
     worker('w_done', 'done', '2026-11-10T04:00:00Z'),
     worker('w_run_old', 'running', '2026-11-10T01:00:00Z'),
     worker('w_run_new', 'running', '2026-11-10T02:00:00Z'),
-    worker('w_failed', 'failed', '2026-11-10T03:00:00Z'),
+    worker('w_stopped', 'pending', '2026-11-10T03:00:00Z', { stopped_by: 'operator', stopped_reason: '越界停测' }),
+    worker('w_parked', 'parked', '2026-11-10T05:00:00Z', { park_reason: '已由新意图覆盖', stopped_by: 'commander' }),
   ]
   const before = workers.map((row) => row.intent_id)
   api.workers = async () => ({ workers, count: workers.length })
@@ -189,8 +208,19 @@ test('Workers ranks running first, newest second, and never reorders the payload
   await mount(React.createElement(ConfirmProvider, null, React.createElement(Workers, {})))
   const list = renderer!.root.findAllByType('ul').find((node: any) => node.props['aria-label'] === '执行者名单')
   assert.ok(list, 'worker roster must render')
+  // Default working view excludes parked workers.
   assert.equal(list.findAllByType('li').length, 4)
-  assertRenderedOrder(['W_W_RUN_NEW', 'W_W_RUN_OLD', 'W_W_FAILED', 'W_W_DONE'])
+  assertRenderedOrder(['W_W_RUN_NEW', 'W_W_RUN_OLD', 'W_W_STOPPED', 'W_W_DONE'])
+  assert.doesNotMatch(pageText(), /W_W_PARKED/, 'parked worker must stay out of default working view')
+  assert.match(pageText(), /已停止（操作员）/, 'stopped pending worker shows who stopped it')
+  assert.match(pageText(), /越界停测/, 'stopped pending worker shows the stop reason')
+  // Switching to the explicit 已停放 filter surfaces the parked row and offers 重开.
+  const parkedChip = renderer!.root.findAllByType('button').find((node: any) => textContent(node.props.children).includes('已停放'))
+  assert.ok(parkedChip, 'parked filter chip must be present')
+  await act(async () => { parkedChip.props.onClick() })
+  assert.match(pageText(), /W_W_PARKED/)
+  assert.match(pageText(), /已由新意图覆盖/)
+  assert.match(pageText(), /重开/)
   assert.deepEqual(workers.map((row) => row.intent_id), before, 'the API payload must not be sorted in place')
 })
 
@@ -202,8 +232,8 @@ function boardFixture(over: Record<string, unknown> = {}): any {
     project_paused: false,
     digest: '',
     decider: { enabled: false, paused: false, phase: 'idle', tokens_total: 0 },
-    intents: { total: 0, pending: 0, running: 0, done: 0, waiting: 0, held: 0 },
-    facts: { total: 0, verified: 0, with_evidence: 0, reviewable_unverified: 0, notes: 0 },
+    intents: { total: 0, pending: 0, stopped: 0, running: 0, done: 0, waiting: 0, parked: 0 },
+    facts: { total: 0, with_evidence: 0, withdrawn: 0, notes: 0 },
     runs: { total: 0, running: 0, done: 0, failed: 0, canceled: 0 },
     goals: { total: 0, met: 0 },
     evidence: 0,
@@ -276,7 +306,7 @@ test('ProjectState roster keeps live (newest updated) before queued (oldest crea
     facts: [
       {
         id: 'f_live', intent_id: id, kind: 'host', title: 'FACT_LIVE', summary: '',
-        confidence: 'observed', status: 'verified', claim_version: 2,
+        declared_confidence: 'observed', withdrawn: false, claim_version: 2,
         evidence_ids: ['e_1'], created_at: '2026-11-10T05:00:00Z',
       },
     ],
@@ -299,7 +329,9 @@ test('ProjectState roster keeps live (newest updated) before queued (oldest crea
   assert.match(latestText, /历次运行/)
   assert.match(latestText, /关联证据/)
   assert.match(latestText, /FACT_LIVE/)
-  assert.match(latestText, /已复核/)
+  // An active fact carries no verification badge at all; the only fact state
+  // the roster can show is withdrawal.
+  assert.doesNotMatch(latestText, /已复核|未复核|已核验|未核验/)
   const more = renderer!.root.findByProps({ 'data-testid': 'detail-more' })
   assert.equal(
     more.findAll((node: any) => String(node.props?.['data-testid'] ?? '').startsWith('attempt-tab-')).length,
@@ -347,17 +379,16 @@ test('a settled direction says who declared it, in the roster and in the detail'
 })
 
 test('a canceled run says its category once and gives the operator words the full width', async () => {
-  const stopped = intentRow('stopped_one', 'failed', '2026-11-10T01:00:00Z', '2026-11-10T05:00:00Z', {
-    hold: true,
-    held_by: 'commander',
-    hold_reason: '止损',
+  const stopped = intentRow('stopped_one', 'pending', '2026-11-10T01:00:00Z', '2026-11-10T05:00:00Z', {
+    stopped_by: 'commander',
+    stopped_reason: '先停黑盒摸索，等白盒给出判定',
   })
   const runs = [runRow('r_stop', 'stopped_one', '2026-11-10T04:00:00Z', {
     status: 'canceled',
-    cancel_cause: 'stop_loss',
+    cancel_cause: 'park',
     ended_at: '2026-11-10T04:30:00Z',
     exit_reason:
-      '止损：操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒给出各级 file:line 判定',
+      '停放：操作员指令：白盒优先（本来就是想复现）。先停黑盒摸索，等白盒给出各级 file:line 判定',
   })]
   api.intents = async () => [stopped]
   api.runs = async () => runs
@@ -372,35 +403,85 @@ test('a canceled run says its category once and gives the operator words the ful
   const text = pageText()
   assert.match(text, /取消原因/, 'the row keeps its own label')
   assert.match(text, /操作员指令：白盒优先（本来就是想复现）/, "the operator's words are shown verbatim")
-  assert.doesNotMatch(text, /止损：/, 'the category is not repeated inside the reason')
+  assert.doesNotMatch(text, /停放：操作员指令/, 'the category is not repeated inside the reason')
+  assert.match(text, /已停止（指挥官）/)
   const body = renderer!.root.findAll((node: any) =>
     typeof node.type === 'string' &&
     String(node.props?.className ?? '').includes('saker-break') &&
-    String(node.props?.title ?? '').includes('止损')).at(-1)
+    String(node.props?.title ?? '').includes('停放')).at(-1)
   assert.ok(body, 'the cancel reason body is rendered')
   assert.doesNotMatch(String(body.props.className), /flex-1/, 'the reason must not share its row with the label')
 })
 
+test('ProjectState distinguishes stopped pending, last-run failure, parked list, and non-blocking premise notice', async () => {
+  const lastFailed = intentRow('failed_prev', 'pending', '2026-11-10T01:00:00Z', '2026-11-10T05:00:00Z', {
+    stopped_by: '',
+    stopped_reason: '拨号失败：上游超时',
+  })
+  const parked = intentRow('parked_one', 'parked', '2026-11-10T02:00:00Z', '2026-11-10T06:00:00Z', {
+    stopped_by: 'operator',
+    park_reason: '范围调整，先搁置',
+  })
+  api.intents = async () => [lastFailed, parked]
+  api.runs = async () => []
+  api.intentReadiness = async () => null
+  api.runContext = async () => null
+  api.events = async () => []
+  api.intent = async (id: string) => ({
+    intent: id === 'parked_one' ? parked : lastFailed,
+    facts: [],
+    facts_total: 0,
+  })
+  const board = boardFixture({
+    intents: { total: 2, pending: 1, stopped: 1, running: 0, done: 0, waiting: 0, parked: 1 },
+    frontier: [{ id: 'failed_prev', title: lastFailed.title, status: 'pending', ready: false, blocked_on: ['f_gone（已撤回）'] }],
+  })
+  await mount(React.createElement(ConfirmProvider, null, React.createElement(ProjectState, { boardState: shellBoard(board) })))
+  const text = pageText()
+  assert.match(text, /1 个意图 · 0 在跑 · 1 已停放/, 'parked is excluded from active intent total and counted separately')
+  assert.match(text, /上一轮运行失败/, 'empty stopped_by with stopped_reason renders as last-run failure')
+  assert.match(text, /拨号失败：上游超时/)
+  assert.match(text, /挂载的事实当前不成立/, 'premise callout states fact without claiming dispatch is refused')
+  assert.doesNotMatch(text, /派发会被拒绝/)
+  const parkedDisclosure = renderer!.root.findByProps({ 'data-testid': 'parked-intents-list' })
+  assert.ok(parkedDisclosure, 'parked intents live in their own collapsible list')
+  const parkedText = textContent(parkedDisclosure.children)
+  assert.match(parkedText, /范围调整，先搁置/)
+  assert.match(parkedText, /重开/)
+  // Clicking 重开 when the server refuses with 409 stopped_by_operator surfaces
+  // the code and explanation instead of swallowing it.
+  const { ApiError } = await server.ssrLoadModule('/src/lib/api.ts')
+  api.reopenIntent = async () => {
+    throw new ApiError(409, '意图由操作员停止：请让操作员处理', 'stopped_by_operator')
+  }
+  const reopenBtn = parkedDisclosure.findAllByType('button').find((node: any) => textContent(node.children).includes('重开'))
+  assert.ok(reopenBtn, 'reopen button must render inside parked list')
+  await act(async () => { reopenBtn.props.onClick(); await Promise.resolve() })
+  assert.match(pageText(), /stopped_by_operator/)
+  assert.match(pageText(), /操作员停止拦截/)
+})
+
 // ----------------------------------------------------------------- Overview ----
-test('Overview distinguishes parked, held, failed, and prerequisite blockers', async () => {
+test('Overview distinguishes stopped actors, last-run failure, and prerequisite annotations, and trusts operator_frontier', async () => {
   api.goals = async () => []
   api.runs = async () => []
   api.nodes = async () => ({ nodes: [], project_default: '' })
   api.usageBreakdown = async () => null
+  // The server keeps parked directions out of every frontier this panel reads,
+  // so the fixture does not invent one; the assertions below pin the working
+  // rows and the fact that the operator-only frontier wins over the plain one.
   const rows = [
-    { id: 'wait', title: 'Awaiting verdict', status: 'pending', ready: false,
-      premise_issues: [{ fact_id: 'f_review', reason: '断言尚未通过独立核验' }] },
-    { id: 'parked', title: 'Parked direction', status: 'parked', ready: false, held: true,
-      premise_issues: [{ fact_id: 'f_missing', reason: '前提缺少保全的原始证据' }] },
-    { id: 'held', title: 'Held direction', status: 'pending', ready: false, held: true, no_premise: true },
-    { id: 'last_failed', title: 'Failed direction', status: 'failed', ready: false, last_stop: 'error' },
+    { id: 'wait', title: 'Awaiting verdict', status: 'pending', ready: true,
+      premise_issues: [{ fact_id: 'f_review', reason: '事实已撤回' }] },
+    { id: 'stopped_op', title: 'Stopped direction', status: 'pending', ready: false, stopped_by: 'operator', no_premise: true },
+    { id: 'last_failed', title: 'Failed direction', status: 'pending', ready: false, last_stop: 'error' },
   ]
   await mount(React.createElement(ConfirmProvider, null, React.createElement(Overview, {
     current: 'alpha',
     projects: [],
     inbox: shellInbox(),
     board: boardFixture({
-      intents: { ...boardFixture().intents, total: rows.length, pending: 2, held: 1, parked: 1 },
+      intents: { ...boardFixture().intents, total: rows.length, pending: 2, stopped: 2, parked: 0 },
       frontier: [{ id: 'legacy', title: 'Legacy fallback', ready: true }],
       operator_frontier: rows,
     }),
@@ -408,10 +489,9 @@ test('Overview distinguishes parked, held, failed, and prerequisite blockers', a
     onOpenNode() {},
   })))
   const text = pageText()
-  assert.match(text, /已停放Parked direction.*f_missing.*缺少保全的原始证据/)
-  assert.match(text, /前提未就绪Awaiting verdict.*f_review.*尚未通过独立核验/)
-  assert.match(text, /已挂起Held direction无前提/)
-  assert.match(text, /上轮失败Failed direction上轮 error/)
+  assert.match(text, /可起跑Awaiting verdict.*f_review.*事实已撤回/)
+  assert.match(text, /已停止（操作员）Stopped direction无前提/)
+  assert.match(text, /上一轮运行失败Failed direction上轮 error/)
   assert.doesNotMatch(text, /Legacy fallback/)
 })
 
@@ -473,8 +553,8 @@ test('失败运行 is a chip in the status row, not a 26px metric tile', async (
     inbox: shellInbox(),
     board: boardFixture({
       runs: { total: 341, running: 0, done: 332, failed: 9, canceled: 0 },
-      intents: { total: 57, pending: 7, running: 0, done: 43, waiting: 0, held: 1, parked: 6 },
-      facts: { total: 303, verified: 51, with_evidence: 260, reviewable_unverified: 12, notes: 4 },
+      intents: { total: 57, pending: 7, stopped: 1, running: 0, done: 43, waiting: 0, parked: 6 },
+      facts: { total: 303, with_evidence: 260, withdrawn: 12, notes: 4 },
       goals: { total: 2, met: 1 },
     }),
     onRefresh() {},

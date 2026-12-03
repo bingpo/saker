@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/kksty/saker/internal/aop/guardrail"
 	"github.com/kksty/saker/internal/aop/operation"
 	pb "github.com/kksty/saker/internal/aop/pb"
+	types "github.com/kksty/saker/internal/aop/types"
 	"github.com/kksty/saker/internal/ws"
 )
 
@@ -49,21 +49,24 @@ func TestWorkDirExtensionPayload(t *testing.T) {
 	}
 }
 
-// The eval criterion is a harness extension, not prompt text. Pin the wire
-// shape here: the harness validates it with cyber.agent.AgentRunOptions, and a
-// wrong type URL or field number silently disables evaluation.
+// The eval criterion is a harness extension, not prompt text. Pin the shape
+// here: the harness validates it with cyber.agent.AgentRunOptions, and a wrong
+// type URL or message silently disables evaluation. The payload is decoded with
+// the vendored generated type, so the test names no field numbers.
 func TestAgentRunOptionsExtensionCarriesEvalCriteria(t *testing.T) {
-	ext := agentRunOptions("完成验收标准")
+	ext, err := agentRunOptions("完成验收标准")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ext.GetTypeUrl() != agentRunOptionsTypeURL {
 		t.Fatalf("type url = %q", ext.GetTypeUrl())
 	}
-	num, typ, n := protowire.ConsumeTag(ext.GetValue())
-	if num != 1 || typ != protowire.BytesType || n < 0 {
-		t.Fatalf("tag = %d/%d/%d", num, typ, n)
+	var decoded types.AgentRunOptions
+	if err := proto.Unmarshal(ext.GetValue(), &decoded); err != nil {
+		t.Fatalf("payload = %q: %v", ext.GetValue(), err)
 	}
-	criteria, m := protowire.ConsumeString(ext.GetValue()[n:])
-	if m < 0 || criteria != "完成验收标准" {
-		t.Fatalf("criteria = %q, n = %d", criteria, m)
+	if decoded.GetEvalCriteria() != "完成验收标准" {
+		t.Fatalf("criteria = %q", decoded.GetEvalCriteria())
 	}
 }
 

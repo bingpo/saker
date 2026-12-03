@@ -46,18 +46,6 @@ type Memory struct {
 	ContentHash string                `json:"content_hash"`
 	History     []Change              `json:"history,omitempty"`
 	Checkpoints map[string]Checkpoint `json:"checkpoints,omitempty"`
-	// ReviewCursors remembers, per intent, the candidate ID the automatic review
-	// walk resumes at (F11). It is queue bookkeeping, not delivery state: keeping
-	// it out of Checkpoints means a rewound delivery cannot move the review
-	// queue, and SetReviewCursor persists it through the same meta transaction
-	// without bumping the decider's change counter.
-	ReviewCursors map[string]string `json:"review_cursors,omitempty"`
-	// ReviewAttempts is the durable last attempt per fact, keyed by fact ID and
-	// carrying the assertion version it judged. The automatic queue's cooldown
-	// and blocked state used to live only in process memory, so a restart forgot
-	// why a finding was not moving and retried it immediately. It is queue
-	// bookkeeping, not a verdict: the Review row stays the proof record.
-	ReviewAttempts map[string]ReviewAttempt `json:"review_attempts,omitempty"`
 	// AttentionThrough is a delivery checkpoint for global decision events, not
 	// a fact/read ACK. Local events remain in History after routing past them.
 	AttentionThrough uint64 `json:"attention_through,omitempty"`
@@ -70,6 +58,12 @@ type Memory struct {
 	// One sequence per observer fences callback retries, even when different
 	// native hosts interleave mail or a crash delays one observer's receipt.
 	NativeMailCursors map[string]int64 `json:"native_mail_cursors,omitempty"`
+	// NativeInbox is the per-participant delivery cursor for IOA-native mail:
+	// the last IOA message id already injected into that participant's prompt.
+	// The message bodies stay in IOA; only the prompt-delivery position lives
+	// here. The field is additive: old builds ignore native_inbox and a ledger
+	// written before it decodes as nil, so the schema version is unchanged.
+	NativeInbox map[string]string `json:"native_inbox,omitempty"`
 	// The stall observation (progress.go). The watermark is the journal seq the
 	// decision loop has already counted; rounds and escalated are the durable
 	// count and its one-shot alert inside the current dry episode; directions is
@@ -77,13 +71,16 @@ type Memory struct {
 	// alert can name the reshuffling instead of saying only "no progress". They
 	// are durable on purpose: a restart that reset the count would hide a
 	// direction that has been idling for hours.
-	StallThrough      uint64 `json:"stall_through,omitempty"`
-	StallRounds       int    `json:"stall_rounds,omitempty"`
-	StallEscalated    bool   `json:"stall_escalated,omitempty"`
-	StallDirections   int    `json:"stall_directions,omitempty"`
-	StallParked       int    `json:"stall_parked,omitempty"`
-	StallFailed       int    `json:"stall_failed,omitempty"`
-	StallReviewFailed int    `json:"stall_review_failed,omitempty"`
+	StallThrough    uint64 `json:"stall_through,omitempty"`
+	StallRounds     int    `json:"stall_rounds,omitempty"`
+	StallEscalated  bool   `json:"stall_escalated,omitempty"`
+	StallDirections int    `json:"stall_directions,omitempty"`
+	StallParked     int    `json:"stall_parked,omitempty"`
+	StallStopped    int    `json:"stall_stopped,omitempty"`
+	// CommanderDeadline is the time box the commander set for itself. It rides
+	// this row so it survives a restart with the rest of the commander's
+	// scheduling state; see commander_deadline.go.
+	CommanderDeadline *CommanderDeadline `json:"commander_deadline,omitempty"`
 }
 
 type record struct {
@@ -99,11 +96,8 @@ func newsKind(kind string) bool {
 }
 
 // Private note history is preserved without becoming shared context or news.
-// Proposals are control state: their decisions must stay auditable across
-// restarts, but a new suggestion is not a fact/intent change and must not
-// enter the content fingerprint or the shared "news" window.
 func historyKind(kind string) bool {
-	return newsKind(kind) || kind == "notebook" || kind == "document" || kind == "proposal"
+	return newsKind(kind) || kind == "notebook" || kind == "document"
 }
 func reportKind(kind string) bool {
 	return newsKind(kind) && kind != "playbook" && kind != "instruction"
@@ -183,11 +177,6 @@ func visitKinds(db *DB, kinds map[string]bool, visit func(string, string, int, a
 	if allowed("action") {
 		for i, v := range db.Actions {
 			visit("action", v.ID, i, v)
-		}
-	}
-	if allowed("proposal") {
-		for i, v := range db.Proposals {
-			visit("proposal", v.ID, i, v)
 		}
 	}
 }
@@ -297,12 +286,6 @@ func (s *Store) prepareMemory(selected ...string) (*Memory, map[string]record, [
 		r.seq = mem.Seq
 		r.version++
 		c := Change{Seq: mem.Seq, Transaction: txn, Kind: r.kind, ID: r.id, Version: r.version, Operation: op, Fields: fields, At: now, Position: r.position, Value: r.raw}
-		// A reason belongs to the rows it was recorded for, and never to a
-		// baseline row: "why did this row change" is meaningless for the first
-		// snapshot of pre-existing data.
-		if op != "baseline" && r.kind == "fact" && s.changeReasonIDs[r.id] {
-			c.Reason = s.changeReason
-		}
 		changes = append(changes, c)
 		return r
 	}
@@ -463,11 +446,7 @@ type ReadVersion struct {
 func (s *Store) ReadView() (DB, ReadVersion) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	v := ReadVersion{Epoch: s.readEpoch}
-
-	if s.db.Memory != nil {
-		v = ReadVersion{s.db.Memory.Epoch, s.db.Memory.Seq}
-	}
+	v := s.watermarkLocked()
 	db := s.db.clone()
 	db.Memory, db.Notebooks = nil, nil
 	return db, v
@@ -476,36 +455,48 @@ func (s *Store) ReadView() (DB, ReadVersion) {
 func (s *Store) ReadAt(v ReadVersion) (DB, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	epoch := s.readEpoch
-	seq := uint64(0)
+	live := s.watermarkLocked()
+	if err := validateReadVersion(v, live); err != nil {
+		return DB{}, err
+	}
+	view, current, err := s.contentViewLocked(v, live)
+	if err != nil {
+		return DB{}, err
+	}
+	db := view.clone()
+	db.Memory, db.Notebooks = nil, nil
+	if current && v.Seq != live.Seq {
+		db.Runs, db.Messages, db.Actions = nil, nil, nil
+	}
+	return db, nil
+}
 
-	if s.db.Memory != nil {
-		epoch = s.db.Memory.Epoch
-		seq = s.db.Memory.Seq
+func validateReadVersion(v, live ReadVersion) error {
+	if v.Epoch != live.Epoch || v.Seq > live.Seq {
+		return fmt.Errorf("cursor_expired: ledger identity or watermark changed")
 	}
-	if v.Epoch != epoch || v.Seq > seq {
-		return DB{}, fmt.Errorf("cursor_expired: ledger identity or watermark changed")
+	return nil
+}
+
+// contentViewLocked returns a borrowed view. Callers must detach any rows they
+// return before releasing the store lock.
+func (s *Store) contentViewLocked(v, live ReadVersion) (DB, bool, error) {
+	if v.Seq == live.Seq {
+		return s.db, true, nil
 	}
-	if v.Seq == seq {
-		db := s.db.clone()
-		db.Memory, db.Notebooks = nil, nil
-		return db, nil
-	}
-	// Run/message bookkeeping advances the durable sequence but does not change
-	// any object that participates in content pagination.
+	// Run/message bookkeeping advances the durable sequence without changing
+	// the objects used for content pagination.
 	history := s.db.Memory.History
 	effective := sort.Search(len(history), func(i int) bool { return history[i].Seq > v.Seq }) - 1
 	if effective == len(history)-1 {
-		db := s.db.clone()
-		db.Memory, db.Runs, db.Messages, db.Actions, db.Notebooks = nil, nil, nil, nil, nil
-		return db, nil
+		return s.db, true, nil
 	}
 	contentSeq := uint64(0)
 	if effective >= 0 {
 		contentSeq = history[effective].Seq
 	}
 	if cached, ok := s.cachedView(contentSeq); ok {
-		return cached, nil
+		return cached, false, nil
 	}
 
 	rows := map[string]Change{}
@@ -538,12 +529,12 @@ func (s *Store) ReadAt(v ReadVersion) (DB, error) {
 			continue
 		}
 		if err := appendRow(&db, c.Kind, c.Value); err != nil {
-			return DB{}, err
+			return DB{}, false, err
 		}
 		bytes += len(c.Value) + 512
 	}
 	s.cacheView(contentSeq, db, bytes)
-	return db.clone(), nil
+	return db, false, nil
 }
 
 func (s *Store) ReadCheckpoint(name string) Checkpoint {

@@ -3,7 +3,7 @@ import { Activity, CircleAlert, Flag, KeyRound, ShieldCheck } from 'lucide-react
 
 import { Button } from '@cyber/ui'
 import { api } from '@/lib/api'
-import { fmtTime } from '@/lib/format'
+import { fmtAgo, fmtTime } from '@/lib/format'
 import { GuardrailCard } from '@/components/GuardrailCard'
 import type { OperatorInbox } from '@/lib/types'
 
@@ -132,10 +132,14 @@ export function OperatorInboxCard({
   const hiddenRows = rows.length - visible.length
   if (!actionable && !inbox.guardrail) return null
 
+  // The absolute time orders the rows; the age is what a request that has been
+  // waiting for hours needs to say at a glance.
   const timeChip = (at: string) =>
     at ? (
       <span className="ml-auto shrink-0 font-mono saker-nums text-[10.5px] text-ink-3" title="待处理行按这个时间倒序混排">
         {fmtTime(at)}
+        <span className="px-1" aria-hidden="true">·</span>
+        {fmtAgo(at)}
       </span>
     ) : null
 

@@ -18,10 +18,11 @@ import (
 )
 
 // gateFixtureContent is a minimal generated-file stand-in for the current pair
-// set; the buildinfo tests own the comparison semantics.
+// set; the buildinfo tests own the comparison semantics. The core/types files
+// keep their upstream package name; every other fixture uses a neutral one.
 func gateFixtureContent(file buildinfo.AOPProtoFile) []byte {
 	pkg := "fixture"
-	if file.VendoredPackage == "command" {
+	if strings.HasPrefix(file.Name, "types/") {
 		pkg = "types"
 	}
 	var b strings.Builder

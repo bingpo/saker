@@ -29,9 +29,9 @@ func TestTaskContextIsAVersionedSelection(t *testing.T) {
 	if len(updated.PinnedFactIDs) != 1 || updated.PinnedFactIDs[0] != pin.ID || updated.InterestEntityRefs[0] != "host:10.0.0.5" {
 		t.Fatalf("pins/entities lost: %+v", updated)
 	}
-	// References are not prerequisites: the hard premise list is untouched.
+	// References are not prerequisites: the mounted fact list is untouched.
 	if len(updated.FromFactIDs) != 1 || updated.FromFactIDs[0] != ref.ID {
-		t.Fatalf("hard premises rewritten: %v", updated.FromFactIDs)
+		t.Fatalf("mounted facts rewritten: %v", updated.FromFactIDs)
 	}
 
 	// A stale editor is refused, and a refused edit changes nothing.
@@ -72,8 +72,8 @@ func TestTaskContextUpdateRequiresTheCurrentRun(t *testing.T) {
 	}
 }
 
-// Dispatch freezes what the run actually saw: premise claim versions, explicit
-// context record versions and the hard premises.
+// Dispatch freezes what the run actually saw: mounted fact claim versions,
+// explicit context record versions and all.
 func TestDispatchFreezesClaimAndContextVersions(t *testing.T) {
 	s := open(t)
 	e, err := s.AddEvidence(model.Evidence{URI: "in_1/proof.txt", Digest: testDigest})
@@ -93,7 +93,7 @@ func TestDispatchFreezesClaimAndContextVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.PrepareRunInput(run.ID, in, model.PremiseVerifiedOnly, DispatchGate{}); err != nil {
+	if _, _, err := s.PrepareRunInput(run.ID, in); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ := s.GetRun(run.ID)

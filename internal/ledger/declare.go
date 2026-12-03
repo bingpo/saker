@@ -57,7 +57,11 @@ type DeclaredFact struct {
 	Title        string                   `json:"title"`
 	Summary      string                   `json:"summary"`
 	Doc          string                   `json:"doc"`
-	Confidence   string                   `json:"confidence"`
+	// Confidence is the input channel's name for the writer's declared base
+	// (observed|inferred). It maps to model.Fact.DeclaredConfidence; the ledger
+	// never derives a second, review-dependent confidence label and never
+	// rewrites this value.
+	Confidence string `json:"confidence"`
 	// Severity is the optional grade the writer declares for this conclusion:
 	// critical|high|medium|low. It is a label, not part of the assertion; an
 	// unknown value is dropped (and reported) rather than coerced to a tier.
@@ -92,6 +96,14 @@ type DeclaredFact struct {
 	// true — they make it checkable by a human, which is why the fact is kept
 	// instead of dropped (D44).
 	Refs []model.Ref `json:"-"`
+	// Invocation is the verified tool-call identity of a structured
+	// declaration. It never comes from a file line (facts.jsonl has no such
+	// binding) and is provenance only, not part of the assertion fingerprint.
+	Invocation *model.DeclarationInvocation `json:"-"`
+	// DeclaredByRun is set by the structured entry after it verified the
+	// invocation. The file channel leaves it empty and keeps the byte-range
+	// ownership rule; a structured declaration has no byte range.
+	DeclaredByRun string `json:"-"`
 }
 
 // EvidenceRef is one entry of a fact's evidence list after both accepted shapes

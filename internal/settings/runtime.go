@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/kksty/saker/internal/ws"
 )
 
 // Defaults for the harness's shared `traffic` section, written into the host
@@ -21,7 +23,22 @@ const (
 	defaultTrafficBodyStorage        = "disk"
 	defaultTrafficBodyMaxBytes       = int64(8 << 20) // 8 MiB per request/response body
 	defaultTrafficBodyRetentionBytes = int64(2 << 30) // 2 GiB retained on disk
+
+	// trafficEventEnvelopeReserve is the room one aop.traffic.Flow event needs
+	// on top of its captured bodies (session, turn, operation ids, URL and
+	// headers). A flow can carry both a request and a response body, each
+	// truncated at body_max_bytes, so the wire frame is at most
+	// 2*body_max_bytes + this reserve. The AOP client closes the connection on
+	// a frame it cannot assemble; validateTrafficFrameBudget keeps the
+	// configured body size below that edge.
+	trafficEventEnvelopeReserve = int64(1 << 20)
 )
+
+// maxTrafficBodyBytes is the largest per-body capture one flow event can carry:
+// two bodies plus the envelope have to fit the AOP client's frame cap.
+func maxTrafficBodyBytes() int64 {
+	return (ws.MaxMessage - trafficEventEnvelopeReserve) / 2
+}
 
 // MaxTrafficBodyRetentionBytes is the console's upper bound for the scan
 // capture-directory retention budget (1 TiB). The harness itself has no upper
@@ -385,7 +402,10 @@ func ensureTraffic(doc *yaml.Node) error {
 	if mapGet(traffic, "body_retention_bytes") == nil {
 		mapSet(traffic, "body_retention_bytes", intScalar(defaultTrafficBodyRetentionBytes))
 	}
-	return validateTraffic(traffic)
+	if err := validateTraffic(traffic); err != nil {
+		return err
+	}
+	return validateTrafficFrameBudget(traffic)
 }
 
 // validateTraffic mirrors the checks in cyber-harness pkg/config/traffic.go
@@ -421,6 +441,27 @@ func validateTraffic(traffic *yaml.Node) error {
 	}
 	if maxBytes > retention/2 {
 		return fmt.Errorf("harness 配置的 traffic 限制不成立：body_max_bytes(%d) 不能超过 body_retention_bytes(%d) 的一半", maxBytes, retention)
+	}
+	return nil
+}
+
+// validateTrafficFrameBudget is the AOP client's rule, not a harness rule: the
+// runtime config decides how large a captured body may be, and the harness
+// inlines those bodies into aop.traffic.Flow events. A setting that makes an
+// event larger than ws.MaxMessage makes the client drop the connection on a
+// frame it cannot assemble — the run then fails, and every auto-resume replays
+// the same oversized event and fails again before it can start. Reject the
+// value while the operator is editing instead of at scan start.
+func validateTrafficFrameBudget(traffic *yaml.Node) error {
+	maxBytes, err := int64Field(traffic, "body_max_bytes")
+	if err != nil {
+		return err
+	}
+	if maxBytes == 0 {
+		maxBytes = defaultTrafficBodyMaxBytes
+	}
+	if limit := maxTrafficBodyBytes(); maxBytes > limit {
+		return fmt.Errorf("harness 配置的 traffic.body_max_bytes(%d) 超出 AOP 单帧上限：请求与响应两份正文加信封必须不超过 %d 字节，单份正文最多 %d 字节", maxBytes, int64(ws.MaxMessage), limit)
 	}
 	return nil
 }

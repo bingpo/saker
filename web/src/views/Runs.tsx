@@ -1,10 +1,10 @@
 import { RunEventStream } from '@/components/RunEventStream'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Activity, Ban, Bot, Copy, FileText, RefreshCw, Search, ShieldCheck, TriangleAlert } from 'lucide-react'
+import { Activity, Ban, Bot, Clock3, Coins, Copy, FileText, RefreshCw, Search, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { cn } from '@cyber/theme'
 import {
   Badge, Button, Callout, EmptyState, Input, ScrollArea, Skeleton, SkeletonList,
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, StatusIndicator,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, StatTile, StatusIndicator,
 } from '@cyber/ui'
 import { Page, Panel, pageGutter } from '@/components/Page'
 import { WorkspaceSidebar } from '@/components/WorkspaceSidebar'
@@ -35,6 +35,7 @@ import { navigate } from '@/lib/navigation'
 import { guardrailCallEventIndex } from '@/lib/guardrail'
 import { createRequestGate } from '@/lib/requests'
 import { groupRunHistory, participantsByIntent, runExecutor, selectRunHistory } from '@/lib/run-history'
+import { sessionActivityLabel } from '@/lib/session-activity'
 import type { Event, Intent, Run } from '@/lib/types'
 
 const PROFILE_SOURCE_LABEL: Record<string, string> = {
@@ -339,6 +340,7 @@ export function Runs({
   }
 
   const streamLoading = eventsLoading || eventRun !== selected
+  const runTokens = current?.usage?.known === false ? undefined : current?.usage?.total_tokens ?? current?.tokens
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   return (
@@ -434,7 +436,7 @@ export function Runs({
               <p role="status" aria-live="polite" className="sr-only">
                 显示 {visible.length} / {groups.length} 组运行
               </p>
-              <ul role="list" className="space-y-0.5" aria-label="执行者与运行记录">
+              <ul role="list" className="space-y-1" aria-label="执行者与运行记录">
                 {visible.map((group, index) => {
                   const r = group.runs[0]
                   const executor = executorOf(r)
@@ -442,10 +444,10 @@ export function Runs({
                   return (
                     <li
                       key={group.key}
-                      className={`rounded-lg transition-colors ${
+                      className={`rounded-lg border border-transparent transition-colors ${
                         index >= 6 ? '[contain-intrinsic-size:auto_9rem] [content-visibility:auto]' : ''
                       } ${
-                        active ? 'bg-primary/[0.09] shadow-[inset_2px_0_0_var(--primary)]' : 'hover:bg-surface-2'
+                        active ? 'border-info/25 bg-info/[0.07] shadow-[inset_2px_0_0_var(--info)]' : 'hover:bg-surface-2'
                       }`}
                     >
                       <button
@@ -456,6 +458,9 @@ export function Runs({
                       >
                         <div className="flex items-center gap-2">
                           <StatusIndicator compact status={statusKind(r.status)} label={runStatusLabel(r)} />
+                          {group.running && r.status !== 'running' && (
+                            <StatusIndicator compact status={statusKind('running')} label="另有运行中" />
+                          )}
                           {r.purpose ? <PurposeBadge purpose={r.purpose} /> : <Badge size="sm" variant="muted">执行者</Badge>}
                           {(r.warnings?.length ?? 0) > 0 && !r.warnings_dismissed && (
                             <span className="text-[11px] font-medium text-warning" title={r.warnings!.join('\n')}>
@@ -467,8 +472,11 @@ export function Runs({
                           </span>
                         </div>
                         <div className="mt-1 truncate text-[13px] font-medium text-ink" title={executor.label}>
-                          {executor.kind === 'executor' && <span className="text-ink-3">指挥官 → </span>}
                           {executor.label}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-ink-3">
+                          <span className="min-w-0 flex-1 truncate" title={r.model}>{r.model || fmtTime(r.started_at)}</span>
+                          <span className="saker-nums shrink-0">{fmtInt(group.runs.length)} 次</span>
                         </div>
                         {needle && !matchesFilter(r) && (
                           <div className="text-[11px] font-medium text-primary">匹配历史运行，可在详情下拉选择</div>
@@ -528,13 +536,20 @@ export function Runs({
           {current && (
             <div className="flex min-h-0 flex-col @3xl:h-full">
               {/* Status strip: the one-glance verdict + run totals. */}
-              <div className="shrink-0 space-y-1.5 border-b border-hairline px-3 py-2.5">
+              <div className="saker-run-summary shrink-0 space-y-2.5 border-b border-hairline px-3 py-3">
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-2">
                   <StatusIndicator compact status={statusKind(current.status)} label={runStatusLabel(current)} />
-                  <span>耗时 <span className="saker-nums font-mono text-ink">{fmtDuration(current.started_at, current.ended_at)}</span></span>
+                  {current.model && <span className="saker-break min-w-0 font-mono text-[11px]">{current.model}</span>}
+                  {current.node && <span className="saker-break min-w-0 text-[11px] text-ink-3">{current.node}</span>}
                   {current.warnings?.length && !current.warnings_dismissed ? (
                     <span className="text-warning">⚠ {current.warnings.length} 条交接告警</span>
                   ) : null}
+                </div>
+                <div className="saker-run-metrics grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-hairline bg-hairline @3xl:grid-cols-4 [&>div]:bg-card [&>div]:px-2.5 [&>div]:py-2">
+                  <StatTile label="耗时" icon={<Clock3 className="size-3.5 text-info" aria-hidden="true" />} value={fmtDuration(current.started_at, current.ended_at)} />
+                  <StatTile label="事件" icon={<Activity className="size-3.5 text-info" aria-hidden="true" />} value={current.events == null ? '—' : fmtInt(current.events)} />
+                  <StatTile label="Token 用量" icon={<Coins className="size-3.5 text-ai" aria-hidden="true" />} value={runTokens == null ? '—' : fmtInt(runTokens)} />
+                  <StatTile label="声明事实" icon={<FileText className="size-3.5 text-success" aria-hidden="true" />} value={current.declared_facts == null ? '—' : fmtInt(current.declared_facts)} />
                 </div>
                 {(current.status === 'canceled' || current.exit_reason) && !yieldOnly && (
                   <p className="text-[12px] leading-relaxed text-warning">
@@ -622,6 +637,8 @@ export function Runs({
                     {current.provider && <span className="text-ink-3">协议 {current.provider}</span>}
                     {current.context_window ? (
                       <span className="text-ink-3">上下文窗口 {fmtInt(current.context_window)}</span>
+                    ) : current.context_tokens ? (
+                      <span className="text-ink-3">上下文窗口 未知（已观测 {fmtInt(current.context_tokens)}）</span>
                     ) : null}
                     {current.purpose && <PurposeBadge purpose={current.purpose} />}
                     {current.generation && <span className="text-ink-3">第 {current.generation} 代</span>}
@@ -645,10 +662,14 @@ export function Runs({
                         </span>
                       </>
                     )}
-                    <span>Token {current.tokens == null ? '未记录' : fmtInt(current.tokens)}</span>
                     <span>工具失败 {current.tool_failures ?? '未记录'}</span>
                     {!!current.native_subagent_calls && (
-                      <span>原生 subagent {current.native_subagent_calls} 次</span>
+                      <span>
+                        原生 subagent {current.native_subagent_calls} 次
+                        {sessionActivityLabel(current.session_activity)
+                          ? ` · ${sessionActivityLabel(current.session_activity)}`
+                          : ''}
+                      </span>
                     )}
                     {current.note_read && (
                       <span>

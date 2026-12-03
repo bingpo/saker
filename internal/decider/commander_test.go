@@ -58,15 +58,17 @@ func TestRoundPromptReportsContextPressure(t *testing.T) {
 
 // The round prompt is the one input that survives compaction/resume. It must
 // state the rules the commander kept getting wrong: purpose runs do not consume
-// max_runs, a fact still under review is not a from_fact_ids premise, and a
-// ready pending direction must be run instead of waiting for the next round.
+// max_runs, intents link to prior work through mounted facts, and a pending
+// direction whose mounted facts were corrected must be run instead of waiting
+// for the next round.
 func TestCommanderPromptStatesConcurrencyAndPremiseDiscipline(t *testing.T) {
 	p := CommanderRoundPrompt(board.View{}, "", "", ContextStatus{}, RoundContext{})
 	for _, want := range []string{
-		"max_runs 只统计意图 run",
+		"max_runs 限制同时 running 的 run 数",
+		"不是意图数",
 		"commander/verifier/report 不计入",
-		"还在复核中的线索不要放进 from_fact_ids",
-		"复核通过后重读相关 pending 意图的 readiness",
+		"意图之间的衔接靠挂载体现",
+		"挂载的事实被更正后，重读相关的 pending 意图",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("commander prompt missing %q:\n%s", want, p)

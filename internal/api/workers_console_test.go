@@ -110,11 +110,11 @@ func TestConsoleWorkersAndKill(t *testing.T) {
 	// settled": wait for the intent, not for the run.
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := f.p.Store.GetIntent(owned.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusParked && got.StoppedBy == model.StopActorOperator
 	}, func() string {
 		got, _ := f.p.Store.GetIntent(owned.ID)
 		run, _ := f.p.Store.GetRun(byID[owned.ID].RunID)
-		return fmt.Sprintf("killed worker = %s hold=%v (run %s/%s)", got.Status, got.Hold, run.Status, run.CancelCause)
+		return fmt.Sprintf("killed worker = %s by=%q (run %s/%s)", got.Status, got.StoppedBy, run.Status, run.CancelCause)
 	})
 
 	// A finished worker is a conflict, not a silent kill.
@@ -141,7 +141,6 @@ func TestWorkerViewCarriesTheParkReason(t *testing.T) {
 	parkedAt := time.Now()
 	in, err = st.UpdateIntent(in.ID, func(i *model.Intent) {
 		i.Status = model.StatusParked
-		i.Hold = true
 		i.ParkReason = "测定完成：全阴性，不再重开"
 		i.ParkedAt = &parkedAt
 	})
@@ -151,5 +150,24 @@ func TestWorkerViewCarriesTheParkReason(t *testing.T) {
 	v := (&Server{Store: st}).workerViewOf(in, model.Run{}, workerCaller{operator: true})
 	if v.ParkReason != "测定完成：全阴性，不再重开" || v.ParkedAt == nil || !v.ParkedAt.Equal(parkedAt) {
 		t.Fatalf("worker view lost the park decision: %+v", v)
+	}
+}
+
+// R6: killing a worker with nothing live settles the direction parked right
+// here — the stop is final without a run for settlement to park.
+func TestKillWorkerWithoutALiveRunParksDirectly(t *testing.T) {
+	f := newWorkerFixture(t)
+	quiet, err := f.p.Store.CreateIntent(model.Intent{Title: "没在跑的 worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := consoleCall(t, f.srv, http.MethodPost, "/api/workers/"+quiet.ID+"/kill", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kill without a live run = %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ := f.p.Store.GetIntent(quiet.ID)
+	if got.Status != model.StatusParked || got.StoppedBy != model.StopActorOperator ||
+		got.ParkReason == "" || got.ParkedAt == nil {
+		t.Fatalf("quiet kill settled = %+v, want parked by the operator with the reason stamped", got)
 	}
 }

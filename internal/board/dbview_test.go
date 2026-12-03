@@ -23,7 +23,7 @@ func TestBuildFromDBSameViewAsBuild(t *testing.T) {
 	if _, err := st.CreateIntent(model.Intent{Title: "查 /admin"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "越权", Status: "unverified"}); err != nil {
+	if _, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "越权"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AddEvidence(model.Evidence{IntentID: "in_1", URI: "in_1/a.txt", Name: "a.txt"}); err != nil {
@@ -52,7 +52,7 @@ func TestBuildFromDBFrozenPurposeInputKeepsContentDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "越权", Status: "unverified"}); err != nil {
+	if _, err := st.AddFact(model.Fact{IntentID: "in_1", Kind: "vuln", Title: "越权"}); err != nil {
 		t.Fatal(err)
 	}
 	run, err := st.AddRun(model.Run{Purpose: "report", Node: "local"})

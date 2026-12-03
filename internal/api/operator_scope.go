@@ -7,10 +7,10 @@ package api
 //   - authorization: the operator records a widened scope decision;
 //   - stop: the operator explicitly names the directions and/or entities to stop.
 //
-// A stop is applied to the directions the operator named, using the existing
-// cancel semantics (CancelIntent: Hold first, then cancel the live run). The
+// A stop parks the directions the operator named, through the park semantics
+// (stop fields first, then the live run is cancelled and settles parked). The
 // program never derives the affected directions from interest_entity_refs,
-// titles, or the stop's prose: only the explicit intent_ids list cancels
+// titles, or the stop's prose: only the explicit intent_ids list parks
 // anything. entity_refs are a read-only annotation rule for facts recorded after
 // the stop (board and graph projections mark them late_after_stop).
 //
@@ -77,12 +77,13 @@ func (s *Server) readOperatorScope() (store.OperatorScope, error) {
 type operatorScopeIntentView struct {
 	ID    string `json:"id"`
 	Exist bool   `json:"exists"`
-	// Status/Hold are the ledger's current answer for a direction the operator
-	// listed; both are derived at read time, not stored in the file.
-	Status       string `json:"status,omitempty"`
-	Hold         bool   `json:"hold,omitempty"`
-	RunID        string `json:"run_id,omitempty"`
-	CancelReason string `json:"cancel_reason,omitempty"`
+	// Status/Stopped are the ledger's current answer for a direction the
+	// operator listed; both are derived at read time, not stored in the file.
+	Status        string `json:"status,omitempty"`
+	StoppedBy     string `json:"stopped_by,omitempty"`
+	StoppedReason string `json:"stopped_reason,omitempty"`
+	RunID         string `json:"run_id,omitempty"`
+	CancelReason  string `json:"cancel_reason,omitempty"`
 }
 
 type operatorScopeEntryView struct {
@@ -192,7 +193,8 @@ func (s *Server) operatorScopeIntentView(id string) operatorScopeIntentView {
 		return out
 	}
 	out.Exist = true
-	out.Status, out.Hold, out.RunID = intent.Status, intent.Hold, intent.RunID
+	out.Status, out.StoppedBy, out.StoppedReason = intent.Status, intent.StoppedBy, intent.StoppedReason
+	out.RunID = intent.RunID
 	out.CancelReason = s.runCancelReason(intent.RunID)
 	return out
 }
@@ -235,12 +237,11 @@ type operatorScopeCreateRequest struct {
 
 type operatorScopeStopOutcome struct {
 	ID     string `json:"id"`
-	Result string `json:"result"` // held_run_canceled|held|already_held|terminal|not_found|not_canceled
+	Result string `json:"result"` // parked_run_canceled|parked|terminal|not_found|not_canceled
 	Status string `json:"status,omitempty"`
-	Hold   bool   `json:"hold,omitempty"`
 	RunID  string `json:"run_id,omitempty"`
-	// Reason is the cancel reason handed to the existing cancel semantics; it
-	// always references the stop id, which is what makes the hold traceable.
+	// Reason is the cancel reason handed to the existing park semantics; it
+	// always references the stop id, which is what makes the stop traceable.
 	Reason       string `json:"reason,omitempty"`
 	CancelReason string `json:"cancel_reason,omitempty"`
 	Error        string `json:"error,omitempty"`
@@ -316,10 +317,11 @@ func (s *Server) operatorScopeCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, result)
 }
 
-// applyOperatorScopeStop cancels exactly the directions the operator listed,
-// through the existing CancelIntent semantics (Hold first, then the live run is
-// cancelled with a reason that references the stop id). It is idempotent: a
-// replayed request finds the directions already held and does not cancel twice.
+// applyOperatorScopeStop parks exactly the directions the operator listed,
+// through the existing ParkIntentBy semantics (stop fields first, then the live
+// run is cancelled with a reason that references the stop id, and settlement
+// settles the direction as parked). It is idempotent: a replayed request finds
+// the directions already stopped or settled and does not cancel twice.
 // entity_refs never cause a cancellation.
 func (s *Server) applyOperatorScopeStop(entry store.OperatorScopeEntry) *operatorScopeStopApplication {
 	app := &operatorScopeStopApplication{
@@ -337,37 +339,37 @@ func (s *Server) applyOperatorScopeStop(entry store.OperatorScopeEntry) *operato
 			app.Intents = append(app.Intents, outcome)
 			continue
 		}
-		if intent.Hold {
-			outcome.Result = "already_held"
-			outcome.Status, outcome.Hold, outcome.RunID = intent.Status, true, intent.RunID
-			outcome.CancelReason = s.runCancelReason(intent.RunID)
-			app.Intents = append(app.Intents, outcome)
-			continue
-		}
-		switch intent.Status {
-		case model.StatusDone, model.StatusParked, model.StatusFailed, model.StatusReviewFailed:
+		if model.Settled(intent.Status) {
 			outcome.Result = "terminal"
 			outcome.Status = intent.Status
-			outcome.Error = "意图已结束（" + intent.Status + "），不通过 cancel 改写终态；停测记录仍保留"
+			outcome.Error = "意图已结束（" + intent.Status + "），不通过停放改写终态；停测记录仍保留"
 			app.Intents = append(app.Intents, outcome)
 			continue
 		}
-		runID, err := s.CancelIntentBy(id, reason, model.HoldActorOperator)
-		current, _ := s.Store.GetIntent(id)
-		outcome.Status, outcome.Hold = current.Status, current.Hold
-		switch {
-		case err != nil:
+		// Whether this stop cancelled a live run is judged from the row before
+		// the park: once finish lands first, the run row is already terminal
+		// and the post-park answer would report a plain park.
+		wasRunning := intent.Status == model.StatusRunning && intent.RunID != ""
+		runID := intent.RunID
+		if _, err := s.ParkIntentBy(id, reason, model.StopActorOperator); err != nil {
+			current, _ := s.Store.GetIntent(id)
+			outcome.Status = current.Status
 			outcome.Result = "not_canceled"
 			outcome.Error = err.Error()
 			app.PartialFailure = true
-		case runID != "":
-			outcome.Result = "held_run_canceled"
-			outcome.RunID = runID
-		default:
-			outcome.Result = "held"
+			app.Intents = append(app.Intents, outcome)
+			continue
 		}
-		if outcome.RunID != "" {
-			outcome.CancelReason = s.runCancelReason(outcome.RunID)
+		current, _ := s.Store.GetIntent(id)
+		outcome.Status = current.Status
+		outcome.RunID = runID
+		if wasRunning {
+			outcome.Result = "parked_run_canceled"
+		} else {
+			outcome.Result = "parked"
+		}
+		if runID != "" {
+			outcome.CancelReason = s.runCancelReason(runID)
 		}
 		app.Intents = append(app.Intents, outcome)
 	}

@@ -70,8 +70,6 @@ function phaseStatus(phase: string): StatusKind {
 function runStatus(status: string): StatusKind {
   switch (status) {
     case 'running':
-    case 'claimed':
-    case 'reviewing':
       return 'running'
     case 'pending':
     case 'waiting':
@@ -79,7 +77,6 @@ function runStatus(status: string): StatusKind {
     case 'done':
       return 'success'
     case 'failed':
-    case 'review_failed':
       return 'error'
     case 'canceled':
     case 'parked':
@@ -91,11 +88,12 @@ function runStatus(status: string): StatusKind {
 
 const STATUS_TEXT: Record<string, string> = {
   running: '在跑',
-  claimed: '认领',
   pending: '待办',
+  waiting: '等待',
   done: '完成',
   failed: '失败',
   canceled: '取消',
+  parked: '停放',
 }
 
 /**
@@ -186,7 +184,7 @@ function ProjectCard({ project, now }: { project: FleetProject; now: number }) {
             在跑 <span className="saker-nums font-mono">{fmtInt(project.intents.running)}</span>
           </span>
           <span>
-            待派 <span className="saker-nums font-mono">{fmtInt(project.intents.pending)}</span>
+            待派 <span className="saker-nums font-mono">{fmtInt(Math.max(0, project.intents.pending - (project.intents.stopped ?? 0)))}</span>
           </span>
           {goalsOpen > 0 && (
             <span>
@@ -536,7 +534,10 @@ export function Fleet() {
 
   const running = timelineProjects.reduce((n, p) => n + p.running.length, 0)
   const activeDeciders = filteredProjects.filter((p) => isPhaseActive(phaseOf(p.decider))).length
-  const pending = filteredProjects.reduce((n, p) => n + p.intents.pending, 0)
+  const pending = filteredProjects.reduce(
+    (n, p) => n + Math.max(0, p.intents.pending - (p.intents.stopped ?? 0)),
+    0,
+  )
   const goalsOpen = filteredProjects.reduce((n, p) => n + Math.max(0, p.goals.total - p.goals.met), 0)
   const filtered = Boolean(projectFilter || nodeFilter || onlyRunning)
 

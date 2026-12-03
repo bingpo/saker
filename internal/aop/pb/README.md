@@ -1,10 +1,10 @@
 # Vendored AOP 生成代码
 
-本目录（以及 `pty/`、`traffic/`、`tool/`、`command/`、`operation/`、`guardrail/`）
+本目录（以及 `pty/`、`traffic/`、`tool/`、`types/`、`operation/`、`guardrail/`）
 下的 `*.pb.go` 是 cyber-harness 生成文件的副本。Saker 不重新生成也不修改 AOP
-wire 协议：只把 import 指到 `internal/aop` 并给 `command` 改 package 名，其余
-字节保持上游生成结果。手改这些文件会让 Saker 的 wire 格式与 harness 静默分叉，
-因此不要手工编辑；升级时用仓库根的同步脚本从 harness 源重新复制。
+wire 协议：只把 import 指到 `internal/aop`，其余字节保持上游生成结果。手改这些
+文件会让 Saker 的 wire 格式与 harness 静默分叉，因此不要手工编辑；升级时用
+仓库根的同步脚本从 harness 源重新复制。
 
 ## 映射
 
@@ -20,8 +20,16 @@ wire 协议：只把 import 指到 `internal/aop` 并给 `command` 改 package �
 | `internal/aop/pty/protocol.pb.go` | `aop/pty/protocol.pb.go` | 无 |
 | `internal/aop/tool/protocol.pb.go` | `aop/tool/protocol.pb.go` | import → `internal/aop/pb` |
 | `internal/aop/traffic/protocol.pb.go` | `aop/traffic/protocol.pb.go` | import → `internal/aop/operation` |
-| `internal/aop/command/command.pb.go` | `core/types/command.pb.go` | import → `internal/aop/pb`；package `types` → `command` |
+| `internal/aop/types/command.pb.go` | `core/types/command.pb.go` | import → `internal/aop/pb`、`internal/aop/types` |
+| `internal/aop/types/agent.pb.go` | `core/types/agent.pb.go` | import → `internal/aop/pb`、`internal/aop/types` |
+| `internal/aop/types/chat.pb.go` | `core/types/chat.pb.go` | import → `internal/aop/pb`、`internal/aop/types` |
+| `internal/aop/types/config.pb.go` | `core/types/config.pb.go` | 无 |
 | `internal/aop/guardrail/guardrail.pb.go` | `exts/guardrail/guardrail.pb.go` | import → `internal/aop/pb`、`internal/aop/operation` |
+
+`core/types` 的四份文件必须放在同一个包（`internal/aop/types`）里：上游生成代码
+在同一 package 内互相引用（`agent.pb.go` 直接写 `CommandSpec`），拆成不同 package
+就不再是逐字节副本。Saker 用它们解码 harness 的 typed 扩展（评估、压缩、委派、
+运行选项）和控制面 RPC 消息，不再手写字段号。
 
 映射和改写规则只有一份实现：`internal/buildinfo/aopproto.go` 的
 `AOPProtoFiles`。新增 vendored 生成文件时改那里，gate 检查与同步脚本会一起

@@ -41,8 +41,9 @@ func failedTransportDirection(t *testing.T, p *project.Project, title string) (i
 		t.Fatal(err)
 	}
 	if _, err := p.Store.UpdateIntent(in.ID, func(i *model.Intent) {
-		i.Status = model.StatusFailed
+		// The settlement of a failed run: pending with the failure recorded.
 		i.RunID = run.ID
+		i.StoppedReason = "运行失败：传输"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestSharedDependencyGateStopsTheSecondRecovery(t *testing.T) {
 	if !strings.Contains(skipped, "共享依赖闸") {
 		t.Fatalf("second direction skip note = %q, want the shared-dependency refusal", skipped)
 	}
-	if got, _ := p.Store.GetIntent(secondIntent); got.Status != model.StatusFailed {
+	if got, _ := p.Store.GetIntent(secondIntent); got.Status != model.StatusPending {
 		t.Fatalf("a refused recovery changed the direction to %q", got.Status)
 	}
 }

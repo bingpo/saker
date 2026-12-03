@@ -13,36 +13,11 @@ import (
 	"github.com/kksty/saker/internal/store"
 )
 
-// A direction derived from a fact a review rejected is dead work: dispatch must
-// refuse it instead of spending a run on a premise nobody stands behind (D52).
-func TestDispatchRefusesARejectedPremise(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "ledger.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := st.AddFact(model.Fact{Kind: "vuln", Title: "被判不成立"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ReviewFact(model.Review{FactID: f.ID, Verdict: "reject", Notes: "复现不了"}); err != nil {
-		t.Fatal(err)
-	}
-	in, err := st.CreateIntent(model.Intent{Title: "沿着它继续", FromFactIDs: []string{f.ID}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(st, &handoffExec{}, dir, filepath.Join(dir, "cases"))
-	if _, err := s.StartRun(in.ID); err == nil || !strings.Contains(err.Error(), "前提") {
-		t.Fatalf("dispatch = %v, want a premise refusal", err)
-	}
-}
-
-// A cancel is our decision: it stops the run without spending an attempt
-// (D19/D52) and settles the direction as failed+Hold, so neither the pump nor
-// dispatchPending immediately starts the same work again (task-31 / final-e2e
-// E7). Retry is the explicit way to clear Hold and start a new run.
-func TestCancelHoldsTheDirection(t *testing.T) {
+// A park is our decision: it stops the run without spending an attempt
+// (D19/D52) and settles the direction as parked, so neither the pump nor the
+// scheduler immediately starts the same work again. Retry is the explicit way
+// to clear the stop and start a new run.
+func TestParkParksTheDirection(t *testing.T) {
 	s, _, in := newSteerServer(t)
 	// The retry below starts another blocking run; let it finish before the
 	// temp dir is removed, or Windows refuses to delete the open run log.
@@ -54,37 +29,30 @@ func TestCancelHoldsTheDirection(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	})
 	prevRun := in.RunID
-	if _, err := s.CancelIntent(in.ID, "这条不走了"); err != nil {
+	if _, err := s.ParkIntent(in.ID, "这条不走了"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := s.Store.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusParked
 	})
 	if prevRun != "" {
 		run, ok := s.Store.GetRun(prevRun)
-		if !ok || run.Status != model.RunCanceled || run.CancelCause != model.CancelCauseStopLoss {
-			t.Fatalf("stop-loss run = %+v", run)
+		if !ok || run.Status != model.RunCanceled || run.CancelCause != model.CancelCausePark {
+			t.Fatalf("park run = %+v", run)
 		}
 	}
-	// An explicit retry is what clears Hold and starts a new run.
+	// An explicit retry is what clears the stop and starts a new run.
 	runID, err := s.RetryIntent(in.ID, "换入口再试", false)
 	if err != nil || runID == "" {
 		t.Fatalf("retry = %q, %v", runID, err)
 	}
 	got, _ := s.Store.GetIntent(in.ID)
-	if got.Hold {
-		t.Fatal("retry did not clear Hold")
+	if got.StoppedBy != "" || got.StoppedReason != "" {
+		t.Fatal("retry did not clear the stop fields")
 	}
-	if got.Status != model.StatusRunning && got.Status != model.StatusClaimed {
+	if got.Status != model.StatusRunning {
 		t.Fatalf("retry status = %s", got.Status)
-	}
-}
-
-func TestParkRefusesALiveRun(t *testing.T) {
-	s, _, in := newSteerServer(t)
-	if _, err := s.ParkIntent(in.ID, "先停一下"); err == nil {
-		t.Fatal("parking a running intent would be overwritten by finish()")
 	}
 }
 
@@ -120,9 +88,10 @@ func TestRetryBriefCarriesTheLastFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) {
-		i.Status = model.StatusFailed
+		// The settlement of a failed run: pending with the failure recorded.
 		i.RunID = prev.ID
 		i.Attempts = 1
+		i.StoppedReason = "运行失败：provider_auth"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -182,9 +151,11 @@ func (l *liveFactExec) Run(ctx context.Context, req executor.Request, emit func(
 	return executor.Result{ExitCode: -1, StopReason: "canceled"}, ctx.Err()
 }
 
-// A run's declared fact must reach the ledger before the run ends, and the
-// finish path must update that row rather than add a second one.
-func TestLiveFactsReachTheLedgerBeforeFinish(t *testing.T) {
+// After the switch to the structured entry, a file declaration is the old
+// prompt's compatibility path: it is no longer applied by a live ticker, and the
+// finish settlement is the one writer, exactly once. New runs declare through
+// POST /api/declarations, whose live commit is covered by the declaration tests.
+func TestFileDeclarationsFromAnOldPromptSettleAtFinish(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "ledger.json"))
 	if err != nil {
@@ -201,14 +172,12 @@ func TestLiveFactsReachTheLedgerBeforeFinish(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor did not write the fact")
 	}
-	waitFor(t, 5*time.Second, func() bool {
-		for _, f := range st.ListFacts(in.ID, 20) {
-			if f.Title == "实时事实" {
-				return true
-			}
-		}
-		return false
-	})
+	// The live ticker is gone: an old-prompt line must not reach the board
+	// before this run settles.
+	time.Sleep(150 * time.Millisecond)
+	if facts := st.ListFacts(in.ID, 20); len(facts) != 0 {
+		t.Fatalf("file declaration was applied before settle: %+v", facts)
+	}
 	s.CancelAll()
 	s.WaitIdle(5 * time.Second)
 	time.Sleep(200 * time.Millisecond)
@@ -291,34 +260,12 @@ func TestIdleRunIsCanceledAndHeld(t *testing.T) {
 	s.reapIdle()
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := st.GetIntent(in.ID)
-		return ok && got.Status == model.StatusPending && got.Hold
+		return ok && got.Status == model.StatusPending && got.StoppedBy == model.StopActorWatchdog
 	})
 	run, _ := st.GetIntent(in.ID)
 	last, ok := st.GetRun(run.RunID)
 	if !ok || !strings.Contains(last.ExitReason, "静默") {
 		t.Fatalf("idle reason not recorded: %+v", last)
-	}
-}
-
-func TestReapClaimsReturnsLostIntentToPending(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "ledger.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(st, &blockingExec{}, dir, filepath.Join(dir, "cases"))
-	in, _ := st.CreateIntent(model.Intent{Title: "认领后丢了"})
-	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) {
-		i.Status = model.StatusClaimed
-		i.ClaimedBy = "local"
-		i.UpdatedAt = time.Now().Add(-5 * time.Minute)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	s.reapClaims()
-	got, _ := st.GetIntent(in.ID)
-	if got.Status != model.StatusPending {
-		t.Fatalf("claimed intent = %s, want pending", got.Status)
 	}
 }
 
@@ -331,11 +278,11 @@ func TestCanceledRunDoesNotSpendAnAttempt(t *testing.T) {
 	if err := s.CancelRun(live.RunID); err != nil {
 		t.Fatal(err)
 	}
-	// A run-level cancel is an explicit stop too: failed+Hold, so the pump does
-	// not immediately re-dispatch it (task-31 / final-e2e E7).
+	// A run-level cancel is an explicit stop: parked, so the pump does not
+	// immediately re-dispatch it.
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := s.Store.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusParked && got.StoppedBy == model.StopActorOperator
 	})
 	if got, _ := s.Store.GetIntent(in.ID); got.Attempts != 0 {
 		t.Fatalf("attempts = %d, want 0 (a cancel must not climb the ladder)", got.Attempts)

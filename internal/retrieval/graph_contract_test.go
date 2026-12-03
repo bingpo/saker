@@ -303,17 +303,17 @@ func TestGraphProjectionTrimsFactsBeforeBudgetAndKeepsCounts(t *testing.T) {
 	producer, _ := s.CreateIntent(model.Intent{Title: "producer"})
 	combined := strings.Repeat("长", 30000) // ~90KB of doc, over the per-node budget
 	big, err := s.AddFact(model.Fact{
-		IntentID:    producer.ID,
-		Kind:        "vuln",
-		Title:       "big finding",
-		Summary:     "short summary",
-		Doc:         combined,
-		Proof:       "dynamic",
-		Confidence:  "observed",
-		EntityRef:   "host:web",
-		EvidenceIDs: []string{"ev_1", "ev_2"},
-		Refs:        []model.Ref{{Scheme: "url", Locator: "https://example.test/a"}, {Scheme: "file", Locator: "/tmp/a"}, {Scheme: "artifact", Locator: "ax_1"}},
-		Tags:        []string{"product:demo", "technique:rce"},
+		IntentID:           producer.ID,
+		Kind:               "vuln",
+		Title:              "big finding",
+		Summary:            "short summary",
+		Doc:                combined,
+		Proof:              "dynamic",
+		DeclaredConfidence: "observed",
+		EntityRef:          "host:web",
+		EvidenceIDs:        []string{"ev_1", "ev_2"},
+		Refs:               []model.Ref{{Scheme: "url", Locator: "https://example.test/a"}, {Scheme: "file", Locator: "/tmp/a"}, {Scheme: "artifact", Locator: "ax_1"}},
+		Tags:               []string{"product:demo", "technique:rce"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +364,7 @@ func TestGraphProjectionTrimsFactsBeforeBudgetAndKeepsCounts(t *testing.T) {
 	if got.Doc != "" || got.EvidenceIDs != nil || got.Refs != nil || got.Tags != nil {
 		t.Fatalf("projection kept body fields: %+v", got)
 	}
-	if got.Title != "big finding" || got.ClaimVersion == 0 || got.Status != "unverified" || got.Proof != "dynamic" || got.EntityRef != "host:web" || got.IntentID != producer.ID || got.CreatedAt.IsZero() {
+	if got.Title != "big finding" || got.ClaimVersion == 0 || got.Withdrawn() || got.Proof != "dynamic" || got.EntityRef != "host:web" || got.IntentID != producer.ID || got.CreatedAt.IsZero() {
 		t.Fatalf("projection dropped a kept field: %+v", got)
 	}
 	// "Not in this projection" is a contract, not a data gap: no details entry.

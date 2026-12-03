@@ -36,12 +36,12 @@ func TestGraphKeepsRawFactsWithoutPortsOrTargets(t *testing.T) {
 		Facts: []model.Fact{
 			{
 				ID: "f_svc1", Kind: "service", Title: "10.0.0.5:443", Summary: "nginx",
-				Status: "unverified", Confidence: "observed", Origin: model.OriginDeclared,
+				Origin:   model.OriginDeclared,
 				IntentID: "in_run", CreatedAt: now,
 			},
 			{
 				ID: "f_svc2", Kind: "service", Title: "10.0.0.6:443",
-				Status: "unverified", Confidence: "observed", IntentID: "in_done",
+				IntentID:  "in_done",
 				CreatedAt: now.Add(time.Minute),
 			},
 			{
@@ -50,8 +50,8 @@ func TestGraphKeepsRawFactsWithoutPortsOrTargets(t *testing.T) {
 			},
 			{
 				ID: "f_cred", Kind: "cred", Title: "admin", Summary: "password",
-				Doc:    "curl -u admin:password http://10.0.0.5:443/admin -> 200",
-				Status: "unverified", EvidenceIDs: []string{"e_1"}, CreatedAt: now,
+				Doc:         "curl -u admin:password http://10.0.0.5:443/admin -> 200",
+				EvidenceIDs: []string{"e_1"}, CreatedAt: now,
 			},
 		},
 		Evidence: []model.Evidence{{ID: "e_1", URI: "in_done/creds.txt"}},

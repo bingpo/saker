@@ -173,18 +173,17 @@ func TestSteerRefusesWhenIntentIsNotRunning(t *testing.T) {
 	}
 }
 
-// A worker kill (or a subtree cancel) marks the direction aborted so its
-// cancelled run settles failed for the parent's wait. That marking belongs to
-// the cancelled turn, not to the direction: after a retry the next steer must
-// work like any other. It used to stay sticky, so the steer's own cancel
-// settled failed+Hold and SteerIntent waited 30s for a pending state that never
-// came, leaving the direction dead after one kill.
+// A worker kill parks the direction (the stop fields make the cancelled run
+// settle parked). That stop belongs to the killed turn, not to the direction:
+// after a retry the next steer must work like any other. A stop that stayed
+// sticky made the steer's own cancel settle as a stop again and SteerIntent
+// wait 30s for a pending state that never came, leaving the direction dead
+// after one kill.
 func TestSteerAfterKillAndRetryContinuesTheDirection(t *testing.T) {
 	s, ex, in := newSteerServer(t)
 	cur, _ := s.Store.GetIntent(in.ID)
 	if _, err := s.Store.UpdateIntent(in.ID, func(i *model.Intent) {
-		i.Hold = true
-		i.Aborted = true
+		i.StoppedBy, i.StoppedReason = model.StopActorOperator, "worker kill"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -193,17 +192,17 @@ func TestSteerAfterKillAndRetryContinuesTheDirection(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := s.Store.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusParked && got.StoppedBy == model.StopActorOperator
 	})
 
 	// The operator retries the killed direction: a new run starts on a fresh
-	// session, and the claim is where the abort marking must end.
+	// session, and the claim is where the stop must end.
 	if _, err := s.RetryIntent(in.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool { return len(ex.requests()) == 2 })
-	if got, _ := s.Store.GetIntent(in.ID); got.Aborted {
-		t.Fatal("the abort marking outlived a deliberate new run")
+	if got, _ := s.Store.GetIntent(in.ID); got.StoppedBy != "" || got.StoppedReason != "" {
+		t.Fatal("the stop outlived a deliberate new run")
 	}
 
 	// The retried turn left a trajectory, so the direction can now be steered.
@@ -223,7 +222,7 @@ func TestSteerAfterKillAndRetryContinuesTheDirection(t *testing.T) {
 		t.Fatal("steer did not start a continuation run")
 	}
 	waitFor(t, 5*time.Second, func() bool { return len(ex.requests()) == 3 })
-	if got, _ := s.Store.GetIntent(in.ID); got.Status != model.StatusRunning || got.Hold {
-		t.Fatalf("steered direction = %s hold=%v, want running", got.Status, got.Hold)
+	if got, _ := s.Store.GetIntent(in.ID); got.Status != model.StatusRunning {
+		t.Fatalf("steered direction = %s, want running", got.Status)
 	}
 }

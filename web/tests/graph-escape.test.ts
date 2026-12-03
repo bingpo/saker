@@ -78,7 +78,6 @@ before(async () => {
   })
   GraphNodePanel = (await server.ssrLoadModule('/src/components/graph/GraphNodePanel.tsx')).GraphNodePanel
   const { api } = await server.ssrLoadModule('/src/lib/api.ts')
-  api.premisePolicy = async () => ({ premise_policy: 'verified_only' })
   const focus = await server.ssrLoadModule('/src/components/graph/focus.ts')
   isTypingTarget = focus.isTypingTarget
   isEscapeToClose = focus.isEscapeToClose

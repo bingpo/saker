@@ -34,3 +34,21 @@ func TestPerCallUsageWithoutCountersIsStillRecorded(t *testing.T) {
 		t.Fatalf("legacy observed usage: %+v", res)
 	}
 }
+
+// Some usage records report cache counters without a request count or token
+// totals. Those counters are measured usage and must retain their provenance.
+func TestCacheOnlyUsageIsKnown(t *testing.T) {
+	for _, tc := range []struct {
+		kind   string
+		source string
+	}{
+		{executor.KindUsage, executor.UsageFromObservedCalls},
+		{executor.KindTurnEnd, executor.UsageFromTurnFinal},
+	} {
+		var res executor.Result
+		absorb(&res, executor.Event{Kind: tc.kind, CachedInputTokens: 8, CacheWriteTokens: 2})
+		if !res.UsageKnown || res.UsageSource != tc.source || res.CachedInputTokens != 8 || res.CacheWriteTokens != 2 || res.UsageRequests != 0 {
+			t.Errorf("%s: cache-only usage = %+v", tc.kind, res)
+		}
+	}
+}

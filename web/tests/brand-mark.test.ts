@@ -48,6 +48,12 @@ test('the console and login link to the same tab icon', () => {
   // Both entry points need an explicit icon link or the browser uses its default.
   assert.match(index, /<link rel="icon" type="image\/svg\+xml" href="\/saker-favicon\.svg"/)
   assert.match(auth, /<link rel="icon" type="image\/svg\+xml" href="\/static\/saker-favicon\.svg"/)
+  const embeddedIndex = readFileSync(new URL('../../internal/web/static/index.html', import.meta.url), 'utf8')
+  assert.match(embeddedIndex, /<link rel="icon" type="image\/svg\+xml" href="\/static\/saker-favicon\.svg"/)
+
+  // Go embeds a copy of the artwork. Updating only the source leaves the old tab icon in the release.
   const icon = readFileSync(new URL('../public/saker-favicon.svg', import.meta.url), 'utf8')
+  const embeddedIcon = readFileSync(new URL('../../internal/web/static/saker-favicon.svg', import.meta.url), 'utf8')
   assert.match(icon, /viewBox="0 0 64 64"/)
+  assert.equal(embeddedIcon, icon)
 })

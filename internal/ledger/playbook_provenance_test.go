@@ -43,9 +43,8 @@ func settlePlaybookLine(t *testing.T, st *store.Store, runID, intentID string, s
 
 // The declaration is stored as the executor wrote it, and its provenance (source
 // run, source ids, admitted versions) is kept. Whether it may be called confirmed
-// is decided on read: the source was admitted unverified and has no evidence yet,
-// so the playbook is recalled as a candidate — storing a "confirmed" row is not
-// the verdict.
+// is decided on read: the source has no evidence, so the playbook is recalled as
+// a candidate — storing a "confirmed" row is not the verdict.
 func TestDeclaredExperiencePreservesExplicitSourceFactsAndRun(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "ledger.sqlite"))
@@ -72,7 +71,7 @@ func TestDeclaredExperiencePreservesExplicitSourceFactsAndRun(t *testing.T) {
 		t.Fatalf("the executor's declaration was rewritten at write time: %+v", books[0])
 	}
 	if books[0].Confirmed(model.FactIndex(db.Facts)) {
-		t.Fatal("an unverified, evidence-free source was accepted as confirmed")
+		t.Fatal("an evidence-free source was accepted as confirmed")
 	}
 }
 
@@ -109,27 +108,24 @@ func TestPlaybookWithUnqualifiedSourceWarnsOnTheRun(t *testing.T) {
 
 // A qualified source needs no warning: the warning is about a label the ledger
 // cannot honestly show, not about every executor declaration.
-func TestPlaybookWithVerifiedSourceIsNotWarned(t *testing.T) {
+func TestPlaybookWithEvidencedSourceIsNotWarned(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	// A qualified source cites a row the ledger can open: production only ever
-	// cites ids that ingest created (ingest.go:153-158), and the write gate refuses
-	// a pass that names evidence nobody preserved — a hard-coded "ev_fixture" would
-	// make this fixture depend on the hole that rule closes.
+	// cites ids that ingest created (ingest.go:153-158). Since 4.1 a review record
+	// is not what qualifies it — evidence is, and the withdrawal state is the only
+	// disqualifier — so no pass record is needed here.
 	ev, err := st.AddEvidence(model.Evidence{URI: "in_task/proof.txt", Name: "proof.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	src, err := st.AddFact(model.Fact{
-		Title: "已核验观察", Kind: "vuln", EvidenceIDs: []string{ev.ID},
+		Title: "有证据的观察", Kind: "vuln", EvidenceIDs: []string{ev.ID},
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ReviewFact(model.Review{FactID: src.ID, Verdict: "pass"}); err != nil {
 		t.Fatal(err)
 	}
 	run, err := st.AddRun(model.Run{IntentID: "in_task"})

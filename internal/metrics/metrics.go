@@ -151,7 +151,9 @@ func (r *Recorder) Observe(runID, purpose, intentID string, ev executor.Event) {
 	}
 	switch ev.Kind {
 	case executor.KindStatus:
-		if executor.IsCompactionState(ev.State) {
+		// A completed compaction carries the typed detail; a word in the state
+		// text is not a measurement.
+		if ev.Compact != nil && ev.Compact.Error == "" {
 			r.mu.Lock()
 			st := r.state(runID)
 			st.compacted = true
@@ -242,9 +244,11 @@ func ClassifyCancel(cause, reason string) string {
 		return CancelRoundTimeout
 	case "model_stall":
 		return CancelModelStall
-	case "pause", "review_pause", "stop_loss", "project_stop":
+	case "pause", "review_pause", "project_stop":
 		return CancelProjectStop
-	case "operator", "operator_wait":
+	case "operator", "operator_wait", "park":
+		// A park is an explicit decision to set one direction aside, the same
+		// class of event as an operator stop of one direction.
 		return CancelOperatorPause
 	case "watchdog":
 		if containsAny(reason, "idle", "静默", "无事件", "no event") {

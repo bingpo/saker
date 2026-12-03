@@ -167,7 +167,7 @@ func TestDispatchRetriesOnceWithSlimBriefAfterHarnessContextLimit(t *testing.T) 
 	if !strings.Contains(first, "可选摘要标记") {
 		t.Fatalf("the full brief did not carry the optional summaries the retry drops:\n%s", first)
 	}
-	for _, want := range []string{"本轮可选摘要有界省略", "## 本轮指派", "## 交接（必做）", runInputFile, "声明字段（唯一来源"} {
+	for _, want := range []string{"本轮可选摘要有界省略", "## 本轮指派", "## 事实写入", runInputFile, "声明字段（唯一来源"} {
 		if !strings.Contains(second, want) {
 			t.Errorf("slim retry brief missing %q:\n%s", want, second)
 		}
@@ -210,7 +210,8 @@ func TestContextSlimRetryHappensOnlyOnce(t *testing.T) {
 	}
 	waitFor(t, 10*time.Second, func() bool {
 		got, ok := st.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && len(ex.captured()) == 2
+		// A failed run settles to pending with the failure recorded.
+		return ok && got.Status == model.StatusPending && got.StoppedReason != "" && len(ex.captured()) == 2
 	})
 	time.Sleep(500 * time.Millisecond)
 	if prompts := ex.captured(); len(prompts) != 2 {

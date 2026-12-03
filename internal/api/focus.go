@@ -51,23 +51,29 @@ func (s *Server) focusPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if harnessSession(r) {
+		// Withhold prose for a row the live ledger says is gone or withdrawn, or
+		// whose assertion changed since the projection was frozen. The store, not
+		// the projection's state field, is the authority: a fact has no
+		// verification state, only existence and withdrawal.
 		for i := range out.Facts {
 			item := &out.Facts[i]
 			fact, _, ok := s.Store.FactVersion(item.ID)
-			if !ok || fact.Status != "verified" || fact.ClaimVersion != item.ClaimVersion {
+			if !ok || fact.Unusable() || fact.ClaimVersion != item.ClaimVersion {
 				item.Title, item.Summary = "", ""
 			}
 		}
-		redactFocusProse(out.Facts)
 	}
 	writeJSON(w, 200, out)
 }
 
-// Preserve focus ordering and routing metadata while withholding prose for
-// assertions that have not been verified.
+// redactFocusProse withholds the prose of rows the projection already marks as
+// not standing: a withdrawn record should not be read as project knowledge, and
+// a missing row has no text to show. Ordering and routing metadata stay, and the
+// row stays readable by id. A fact carries no verification state, so there is
+// nothing else to redact for.
 func redactFocusProse(facts []retrieval.FocusFact) {
 	for i := range facts {
-		if facts[i].Status != "verified" {
+		if facts[i].Withdrawn || facts[i].Missing {
 			facts[i].Title, facts[i].Summary = "", ""
 		}
 	}

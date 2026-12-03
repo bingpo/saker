@@ -218,7 +218,7 @@ function Composer({ onSent, paused, runningExecutors, autoFocus = false, compact
 
   if (compact) {
     return (
-      <div className="shrink-0 space-y-1.5 border-t border-hairline p-2.5" data-directive-composer data-compact="true">
+      <div className="shrink-0 space-y-1.5 px-3 py-2.5 sm:px-6" data-directive-composer data-compact="true">
         <div className="flex items-end gap-2">
           <Textarea
             rows={2}
@@ -230,8 +230,8 @@ function Composer({ onSent, paused, runningExecutors, autoFocus = false, compact
             autoFocus={autoFocus}
             enterKeyHint="send"
             aria-describedby="composer-hint"
-            placeholder={placeholder}
-            className="min-h-[44px] flex-1 text-[12px] leading-relaxed placeholder:text-ink-2"
+            placeholder={target === 'commander' ? '给指挥官写消息…' : '给选中的意图写消息…'}
+            className="h-12 min-h-[44px] min-w-0 flex-1 text-base leading-relaxed placeholder:text-ink-2 @sm:h-auto sm:text-[12px]"
             aria-label="下发内容"
           />
           <Button

@@ -44,7 +44,7 @@ func openScaleStore(t *testing.T) *Store {
 // seedScaleLedger plants the synthetic ledger directly under the lock, in one
 // flush. Going through the additive API would pay one durable commit per row,
 // which measures disk sync, not the read/routing paths this test is about.
-func seedScaleLedger(t *testing.T, s *Store) (factIDs, intentIDs []string, threadRoot string) {
+func seedScaleLedger(t *testing.T, s *Store) (factIDs, intentIDs []string) {
 	t.Helper()
 	now := time.Now()
 	s.mu.Lock()
@@ -55,7 +55,6 @@ func seedScaleLedger(t *testing.T, s *Store) (factIDs, intentIDs []string, threa
 			ID: id, IntentID: "pending-intent", Kind: "host",
 			Title:     fmt.Sprintf("10.0.%d.%d 记录 %d", i/250, i%250, i),
 			Summary:   strings.Repeat("观察摘要", 40),
-			Status:    "unverified",
 			CreatedAt: now,
 		})
 	}
@@ -78,7 +77,7 @@ func seedScaleLedger(t *testing.T, s *Store) (factIDs, intentIDs []string, threa
 		} else if i%3 == 0 {
 			in.Status = model.StatusDone
 		} else if i%3 == 1 {
-			in.Status = model.StatusFailed
+			in.Status = model.StatusWaiting
 		} else {
 			in.Status = model.StatusParked
 		}
@@ -93,47 +92,12 @@ func seedScaleLedger(t *testing.T, s *Store) (factIDs, intentIDs []string, threa
 			Usage: model.Usage{InputTokens: 800, OutputTokens: 100, TotalTokens: 900},
 		})
 	}
-	for i := 0; i < scaleMessages; i++ {
-		to := "pt_" + intentIDs[i%len(intentIDs)]
-		from := "pt_" + intentIDs[(i+1)%len(intentIDs)]
-		if i%3 == 0 {
-			from = "commander"
-		}
-		id := NewID("m")
-		msg := model.Message{
-			ID: id, Seq: s.nextMessageSeqLocked(), EventID: id,
-			ProjectID: "p_scale", FromParticipantID: from, ToParticipantID: to,
-			Kind: "update", Text: strings.Repeat("消息正文", 12),
-			Status: model.MessageQueued, CreatedAt: now, UpdatedAt: now,
-		}
-		if i%5 == 0 {
-			// Delivered rows are part of the same table; filtering them is the
-			// cost a console/participant page pays.
-			msg.Status = model.MessageAccepted
-			msg.DeliveredRunID = "r_delivered"
-			msg.DeliveryPath = "ioa"
-		}
-		s.db.Messages = append(s.db.Messages, msg)
-	}
-	// One request thread inside the message table: a request plus 20 associated
-	// replies/results, so the correlation read path is measured on a real (still
-	// linear in table size) scan rather than a fresh ledger.
-	if len(s.db.Messages) >= 21 {
-		threadRoot = s.db.Messages[0].ID
-		for i := 1; i <= 20; i++ {
-			s.db.Messages[i].InReplyTo = threadRoot
-			s.db.Messages[i].Kind = model.MessageResult
-			if i%2 == 0 {
-				s.db.Messages[i].Kind = "answer"
-			}
-		}
-	}
-	err := s.flushNoRev("fact", "intent", "run", "message")
+	err := s.flushNoRev("fact", "intent", "run")
 	s.mu.Unlock()
 	if err != nil {
 		t.Fatalf("seed flush: %v", err)
 	}
-	return factIDs, intentIDs, threadRoot
+	return factIDs, intentIDs
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
@@ -154,12 +118,11 @@ func medianOf(t *testing.T, n int, fn func()) time.Duration {
 
 func TestScaleReadPathsRoutingAndTokenAggregation(t *testing.T) {
 	s := openScaleStore(t)
-	factIDs, intentIDs, threadRoot := seedScaleLedger(t, s)
+	factIDs, intentIDs := seedScaleLedger(t, s)
 	if len(factIDs) != scaleFacts || len(intentIDs) != scaleIntents {
 		t.Fatalf("seeded facts=%d intents=%d", len(factIDs), len(intentIDs))
 	}
 	oneIntent := intentIDs[0]
-	oneParticipant := "pt_" + oneIntent
 
 	report := func(name string, d time.Duration, runs int) {
 		t.Logf("scale %-28s median %9s (n=%d)", name, d.Round(time.Microsecond), runs)
@@ -168,18 +131,10 @@ func TestScaleReadPathsRoutingAndTokenAggregation(t *testing.T) {
 	// ---- page/list paths (the primitives behind console and participant pages)
 	report("Snapshot (full clone)", medianOf(t, 5, func() { _ = s.Snapshot() }), 5)
 	report("Messages console page (200)", medianOf(t, 5, func() { _ = s.Messages(200) }), 5)
-	report("MessagesForBox page (100)", medianOf(t, 5, func() { _ = s.MessagesForBox(oneParticipant, 0, 100, "") }), 5)
-	report("PendingFor inbox", medianOf(t, 5, func() { _ = s.PendingFor(oneParticipant) }), 5)
 	report("ListIntents", medianOf(t, 5, func() { _ = s.ListIntents() }), 5)
 	report("ListFacts(intent page 50)", medianOf(t, 5, func() { _ = s.ListFacts(oneIntent, 50) }), 5)
 	report("SearchFacts(q, 50)", medianOf(t, 5, func() { _ = s.SearchFacts("10.0.1.", "", 50) }), 5)
 	report("Runs (all)", medianOf(t, 5, func() { _ = s.Runs() }), 5)
-	report("QueueStatus(all)", medianOf(t, 5, func() { _ = s.QueueStatus("") }), 5)
-	thread, ok := s.MessageThread(threadRoot, 0)
-	if !ok || len(thread.Replies)+len(thread.Results) == 0 {
-		t.Fatalf("seeded thread not readable: ok=%v %+v", ok, thread)
-	}
-	report("MessageThread(seeded)", medianOf(t, 5, func() { _, _ = s.MessageThread(threadRoot, 0) }), 5)
 
 	// Token aggregation: the board/fleet path reads the run rows and sums usage.
 	var aggregateRuns int
@@ -201,21 +156,23 @@ func TestScaleReadPathsRoutingAndTokenAggregation(t *testing.T) {
 	// ---- routing pass: first pass drains the seeded backlog, later passes are
 	// cheap no-op passes (checkpoint catch-up). This is the fair-delivery cost.
 	backlog := time.Now()
-	if err := s.RouteFactChanges(64); err != nil {
+	notices, commit, err := s.PlanFactNotices(64)
+	if err != nil {
 		t.Fatalf("route backlog: %v", err)
 	}
-	report("RouteFactChanges (backlog)", time.Since(backlog), 1)
-	report("RouteFactChanges (caught up)", medianOf(t, 5, func() {
-		if err := s.RouteFactChanges(64); err != nil {
+	if err := commit(); err != nil {
+		t.Fatalf("route backlog commit: %v", err)
+	}
+	report(fmt.Sprintf("PlanFactNotices (backlog, %d notices)", len(notices)), time.Since(backlog), 1)
+	report("PlanFactNotices (caught up)", medianOf(t, 5, func() {
+		_, commit, err := s.PlanFactNotices(64)
+		if err != nil {
 			t.Fatalf("route caught-up: %v", err)
 		}
+		if err := commit(); err != nil {
+			t.Fatalf("route caught-up commit: %v", err)
+		}
 	}), 5)
-	queues := s.QueueStatus("")
-	queuedNotices := 0
-	for _, q := range queues {
-		queuedNotices += q.Pending
-	}
-	t.Logf("scale queues=%d pending=%d", len(queues), queuedNotices)
 
 	// ---- lock contention proxy: a reader's latency while another goroutine is
 	// writing durably. The store lock is held across the SQLite commit, so this
@@ -227,11 +184,7 @@ func TestScaleReadPathsRoutingAndTokenAggregation(t *testing.T) {
 	go func() {
 		defer close(writerDone)
 		for i := 0; i < writers; i++ {
-			to := "pt_" + intentIDs[(i+7)%len(intentIDs)]
-			if _, _, err := s.AddMessage(model.Message{
-				FromParticipantID: "pt_writer", ToParticipantID: to,
-				Kind: "update", Text: "写入压力", Status: model.MessageQueued,
-			}); err != nil {
+			if _, err := s.AddFact(model.Fact{IntentID: intentIDs[(i+7)%len(intentIDs)], Title: "写入压力"}); err != nil {
 				writeErr = err
 				return
 			}
@@ -272,7 +225,7 @@ loop:
 	}{
 		{"Snapshot", medianOf(t, 1, func() { _ = s.Snapshot() }), 5 * time.Second},
 		{"Messages page", medianOf(t, 1, func() { _ = s.Messages(200) }), 3 * time.Second},
-		{"RouteFactChanges caught up", medianOf(t, 1, func() { _ = s.RouteFactChanges(64) }), 3 * time.Second},
+		{"RouteFactChanges plan", medianOf(t, 1, func() { _, commit, _ := s.PlanFactNotices(64); _ = commit() }), 3 * time.Second},
 		{"token aggregation", tokenAgg, 3 * time.Second},
 	} {
 		if bound.d > bound.upTo {

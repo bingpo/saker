@@ -293,24 +293,29 @@ func (s *Server) notifyCommanderOfResolvedRequest(ctx context.Context, out model
 	}
 	text += "。处理说明：" + strings.TrimSpace(out.Resolution) + "。"
 	text += "请求只是待办，不阻塞其他意图：按项目文档与当前账本判断下一步，其它可推进意图照常派发；需要更多授权时再登记一条具体请求。"
-	msg, _, err := s.Store.AddMessage(model.Message{
-		ProjectID:         s.projectID(),
-		FromParticipantID: collab.OperatorID,
-		ToParticipantID:   collab.CommanderID,
-		Kind:              "operator_request_resolved",
-		Text:              text,
-		Durable:           true,
-		IdempotencyKey:    "operator-request:" + out.ID + ":resolved",
-		Status:            model.MessageQueued,
-	})
-	if err != nil {
-		log.Printf("操作员请求 %s 已处理，但通知指挥官失败：%v", out.ID, err)
+
+	// This notice is written to IOA at send time, not queued as a ledger row:
+	// the commander reads the same record either live (harness delivery) or in
+	// the next prompt's IOA-native inbox, and the console projection shows it.
+	// The stable event id is what makes a replayed resolution idempotent.
+	if _, err := s.sendOutgoing(ctx, outgoingMessage{
+		To: collab.CommanderID, From: collab.OperatorID, Kind: "operator_request_resolved",
+		EventID: "operator-request:" + out.ID + ":resolved", Text: text,
+	}); err != nil {
+		// The request row already carries the answer the round can read back;
+		// the failed notice is logged and the decider is still woken, but there
+		// is no ledger message fallback to grow a second copy.
+		log.Printf("操作员请求 %s 已处理，但通知写 IOA 失败：%v", out.ID, err)
 		if s.Decider != nil {
 			s.Decider.Wake("operator")
 		}
 		return
 	}
-	s.deliverToCommander(ctx, msg)
+	// A live commander round already received the record through the harness;
+	// only an idle commander needs the wake to spend a round on it.
+	if _, live := s.liveCommanderRun(); !live && s.Decider != nil {
+		s.Decider.Wake("operator")
+	}
 }
 
 // operatorRequestDetailSection is the one-shot prompt section for a request the

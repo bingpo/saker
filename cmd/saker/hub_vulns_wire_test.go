@@ -21,8 +21,8 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 	}
 	created := time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)
 	if _, err := lib.Upsert(vulnlib.Entry{
-		ProjectID: "acme", SourceID: "f_1", Title: "越权读订单", Status: "verified",
-		Proof: "dynamic",
+		ProjectID: "acme", SourceID: "f_1", Title: "越权读订单",
+		DeclaredConfidence: "observed", Proof: "dynamic",
 		Review: &vulnlib.Review{
 			Verdict: "pass", Notes: "重跑 200 且返回全部订单", VerifierRun: "r_7", CreatedAt: created,
 		},
@@ -30,7 +30,13 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := lib.Upsert(vulnlib.Entry{
-		ProjectID: "acme", SourceID: "f_2", Title: "待复核的弱口令", Status: "unverified",
+		ProjectID: "acme", SourceID: "f_2", Title: "没有复核记录的弱口令",
+		DeclaredConfidence: "inferred",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.Upsert(vulnlib.Entry{
+		ProjectID: "acme", SourceID: "f_3", Title: "作者撤回的记录", Withdrawn: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +53,8 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatalf("response is not json: %v", err)
 	}
-	if len(out.Vulns) != 2 {
-		t.Fatalf("vulns = %d, want 2", len(out.Vulns))
+	if len(out.Vulns) != 3 {
+		t.Fatalf("vulns = %d, want 3", len(out.Vulns))
 	}
 
 	bySource := map[string]map[string]json.RawMessage{}
@@ -84,5 +90,14 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 	}
 	if raw, ok := pending["proof"]; ok {
 		t.Fatalf("an entry with no proof mode must omit proof, got %s", raw)
+	}
+	// Withdrawal is the entry's only state; the wire still names it so the
+	// console can mark a retracted record after the project is gone.
+	withdrawn := bySource["f_3"]
+	if string(withdrawn["withdrawn"]) != "true" {
+		t.Fatalf("withdrawn entry = %s, want withdrawn:true", withdrawn["withdrawn"])
+	}
+	if _, ok := withdrawn["status"]; ok {
+		t.Fatalf("the wire still carries a removed status field: %s", withdrawn["status"])
 	}
 }

@@ -38,7 +38,11 @@ test('the pages that used to poll receive the shell state as props', async () =>
   assert.match(shell, /<Overview[\s\S]{0,400}?inbox=\{inbox\}/)
   assert.match(shell, /<Access inbox=\{inbox\} \/>/)
   assert.match(shell, /<StateCenter[\s\S]{0,400}?boardState=\{boardState\}/)
-  assert.match(shell, /<Messages boardState=\{boardState\} \/>/)
+  // 通信 is a merged group now: the shell forwards the board to the container,
+  // which forwards the same state to the conversation tab.
+  assert.match(shell, /<MessagesView[\s\S]{0,400}?boardState=\{boardState\}/)
+  const messages = await read('views/MessagesView.tsx')
+  assert.match(messages, /<Messages[\s\S]{0,200}?boardState=\{boardState\}/)
   const center = await read('views/StateCenter.tsx')
   assert.match(center, /<ProjectState[\s\S]{0,200}?boardState=\{boardState\}/)
   // A manual refresh covers the inbox too, so 刷新 on any page cannot leave the

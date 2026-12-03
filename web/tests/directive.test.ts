@@ -32,8 +32,8 @@ function draft(over: Partial<DirectiveDraft> = {}): DirectiveDraft {
 const directions = [
   { id: 'in_running', title: '在跑意图', status: 'running' },
   { id: 'in_pending', title: '待办意图', status: 'pending' },
+  { id: 'in_waiting', title: '等待意图', status: 'waiting' },
   { id: 'in_done', title: '完成意图', status: 'done' },
-  { id: 'in_failed', title: '失败意图', status: 'failed' },
   { id: 'in_parked', title: '停放意图', status: 'parked' },
 ] as Intent[]
 
@@ -81,11 +81,13 @@ test('the idempotency key follows content and recipient', () => {
 test('a message may only reach a direction that has not settled', () => {
   assert.deepEqual(
     oneShotDirections(directions).map((intent) => intent.id),
-    ['in_running', 'in_pending'],
+    ['in_running', 'in_pending', 'in_waiting'],
   )
   assert.equal(isDirectionFinished('done'), true)
   assert.equal(isDirectionFinished('parked'), true)
   assert.equal(isDirectionFinished('running'), false)
+  assert.equal(isDirectionFinished('pending'), false)
+  assert.equal(isDirectionFinished('waiting'), false)
 })
 
 function result(over: Partial<DirectiveResponse>): DirectiveResponse {

@@ -39,7 +39,7 @@ func TestSaveHandoffVersionCASAndProfile(t *testing.T) {
 	if _, err := s.SaveHandoff(in.ID, 0, model.Handoff{ToProfile: "third"}); !errors.Is(err, ErrHandoffConflict) {
 		t.Fatalf("stale handoff err = %v", err)
 	}
-	if err := s.ReleaseHandoffHold(in.ID, "下一次交接", held.HandoffOperation); err != nil {
+	if err := s.ReleaseHandoff(in.ID, "下一次交接", held.HandoffOperation); err != nil {
 		t.Fatal(err)
 	}
 	held, err = s.BeginHandoff(in.ID, 1)
@@ -105,7 +105,6 @@ func TestBeginHandoffCASLeavesStateUntouchedOnConflict(t *testing.T) {
 		i.Status = model.StatusRunning
 		i.RunID = live.ID
 		i.HandoffVersion = 1
-		i.Hold = false
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -115,14 +114,15 @@ func TestBeginHandoffCASLeavesStateUntouchedOnConflict(t *testing.T) {
 		t.Fatalf("stale begin = %v, want ErrHandoffConflict", err)
 	}
 	after, _ := s.GetIntent(in.ID)
-	if after.HandoffVersion != before.HandoffVersion || after.Hold || after.Status != model.StatusRunning ||
+	if after.HandoffVersion != before.HandoffVersion || after.HandoffOperation != "" || after.Status != model.StatusRunning ||
 		after.RunID != before.RunID {
 		t.Fatalf("stale begin changed the intent: before=%+v after=%+v", before, after)
 	}
 
-	// The matching version wins and takes the hold without touching the run.
+	// The matching version wins and takes the handoff operation without
+	// touching the run.
 	cur, err := s.BeginHandoff(in.ID, 1)
-	if err != nil || !cur.Hold || cur.RunID != live.ID {
+	if err != nil || cur.HandoffOperation == "" || cur.RunID != live.ID {
 		t.Fatalf("begin = %+v %v", cur, err)
 	}
 }
@@ -136,9 +136,9 @@ func archiveRun(t *testing.T, s *Store, runID string) {
 	}
 }
 
-// Hold survives SaveHandoff and is released by the successful claim of the
-// replacement run (or explicitly when the handoff aborts).
-func TestHandoffHoldSpansSnapshotUntilClaim(t *testing.T) {
+// HandoffOperation survives SaveHandoff and is cleared by the successful claim
+// of the replacement run (or explicitly when the handoff aborts).
+func TestHandoffOperationSpansSnapshotUntilClaim(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "ledger.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -155,24 +155,24 @@ func TestHandoffHoldSpansSnapshotUntilClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.Hold {
-		t.Fatal("SaveHandoff dropped the handoff hold")
+	if saved.HandoffOperation == "" {
+		t.Fatal("SaveHandoff dropped the handoff operation")
 	}
-	if _, ok, err := s.ClaimIntent(in.ID, "local"); !errors.Is(err, ErrHandoffConflict) || ok {
-		t.Fatalf("unowned claim = %v %v", ok, err)
+	if _, _, err := s.StartIntentRun(in.ID, "local", "", model.Run{}); !errors.Is(err, ErrHandoffConflict) {
+		t.Fatalf("unowned claim = %v", err)
 	}
-	if _, ok, err := s.ClaimIntent(in.ID, "local", held.HandoffOperation); err != nil || !ok {
-		t.Fatalf("claim = ok:%v err:%v", ok, err)
+	if _, _, err := s.StartIntentRun(in.ID, "local", held.HandoffOperation, model.Run{}); err != nil {
+		t.Fatalf("claim = %v", err)
 	}
 	claimed, _ := s.GetIntent(in.ID)
-	if claimed.Hold {
-		t.Fatal("claim did not clear the handoff hold")
+	if claimed.HandoffOperation != "" {
+		t.Fatal("claim did not clear the handoff operation")
 	}
 }
 
-// Aborting before the snapshot releases the hold so the direction can be
+// Aborting before the snapshot releases the operation so the direction can be
 // scheduled like any other pending unit.
-func TestReleaseHandoffHold(t *testing.T) {
+func TestReleaseHandoff(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "ledger.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -182,12 +182,12 @@ func TestReleaseHandoffHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReleaseHandoffHold(in.ID, "测试中止", held.HandoffOperation); err != nil {
+	if err := s.ReleaseHandoff(in.ID, "测试中止", held.HandoffOperation); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ := s.GetIntent(in.ID)
-	if cur.Hold {
-		t.Fatal("hold survived ReleaseHandoffHold")
+	if cur.HandoffOperation != "" {
+		t.Fatal("handoff operation survived ReleaseHandoff")
 	}
 }
 
@@ -223,7 +223,7 @@ func TestBeginHandoffRefusesUnarchivedSourceWithoutTouchingTheDirection(t *testi
 		t.Fatalf("the refusal does not name the run it refused: %v", err)
 	}
 	after, _ := s.GetIntent(in.ID)
-	if after.HandoffOperation != "" || after.Hold || after.Handoff != nil ||
+	if after.HandoffOperation != "" || after.Handoff != nil ||
 		after.Status != before.Status || after.RunID != before.RunID ||
 		after.HandoffVersion != before.HandoffVersion {
 		t.Fatalf("the refusal changed the direction: before=%+v after=%+v", before, after)
@@ -231,7 +231,7 @@ func TestBeginHandoffRefusesUnarchivedSourceWithoutTouchingTheDirection(t *testi
 
 	// The same call is accepted once the replaced run has archived its prompt.
 	archiveRun(t, s, run.ID)
-	if held, err := s.BeginHandoff(in.ID, 0); err != nil || !held.Hold {
+	if held, err := s.BeginHandoff(in.ID, 0); err != nil || held.HandoffOperation == "" {
 		t.Fatalf("handoff from an archived run = %+v %v", held, err)
 	}
 }
@@ -252,7 +252,7 @@ func TestBeginHandoffOfANeverRunDirectionNeedsNoArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handoff of a never-run direction = %v", err)
 	}
-	if !held.Hold || held.HandoffOperation == "" {
-		t.Fatalf("begin = %+v, want the hold taken", held)
+	if held.HandoffOperation == "" {
+		t.Fatalf("begin = %+v, want the handoff operation taken", held)
 	}
 }

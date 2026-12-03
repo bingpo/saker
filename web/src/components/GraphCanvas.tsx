@@ -290,9 +290,6 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   const indexRef = useRef<{ sim: ForceSim; index: GraphIndex } | null>(null)
   // Cached "does this sim have a running edge" flag; edges are fixed per sim.
   const breathingRef = useRef<{ sim: ForceSim | null; value: boolean }>({ sim: null, value: false })
-  // Cached "does this sim have a direction in review" flag; the verification
-  // frame is time-based, so the frame loop has to stay alive for it.
-  const reviewingRef = useRef<{ sim: ForceSim | null; value: boolean }>({ sim: null, value: false })
   // Cached "does this sim have a live native-subagent helper" flag; its satellite
   // pulse is time-based too, so the loop must keep painting while it breathes.
   const helperPulseRef = useRef<{ sim: ForceSim | null; show: boolean; value: boolean }>({
@@ -376,7 +373,6 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     invalidateIndex()
     derivedRef.current = { sim: null, byId: new Map(), focusID: null, display: null }
     breathingRef.current = { sim: null, value: false }
-    reviewingRef.current = { sim: null, value: false }
     keyboardOrderRef.current = { sim: null, nodes: [] }
 
     // Settle the layout before the first paint: a background tab may never get
@@ -723,17 +719,6 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     return value
   }
 
-  /** Does this layout contain a direction waiting on independent review? The
-   *  canvas paints a slow verification frame for it, which needs frames even
-   *  when the tree itself is settled. */
-  function hasReviewingNode(sim: ForceSim): boolean {
-    const cached = reviewingRef.current
-    if (cached.sim === sim) return cached.value
-    const value = sim.nodes.some((n) => n.status === 'reviewing')
-    reviewingRef.current = { sim, value }
-    return value
-  }
-
   /** Does a step/ghost have a live native-subagent helper? Its satellite pulse is
    *  time-based, so the frame loop must stay alive (30fps) while it breathes. */
   function hasHelperPulse(sim: ForceSim): boolean {
@@ -748,15 +733,13 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   /** Which time-based animations are currently running (reduced motion: none). */
   function animations(now: number): {
     breathing: boolean
-    reviewing: boolean
     helpers: boolean
     rippling: boolean
   } {
     const sim = simRef.current
-    if (!sim || !motionRef.current) return { breathing: false, reviewing: false, helpers: false, rippling: false }
+    if (!sim || !motionRef.current) return { breathing: false, helpers: false, rippling: false }
     return {
       breathing: hasRunningEdge(sim),
-      reviewing: hasReviewingNode(sim),
       helpers: hasHelperPulse(sim),
       rippling: now < rippleUntilRef.current,
     }
@@ -918,13 +901,13 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     if (!motionRef.current && settlePendingRef.current) settleWithoutMotion()
     const now = performance.now()
     simMsRef.current = 0
-    const { breathing, reviewing, helpers, rippling } = animations(now)
+    const { breathing, helpers, rippling } = animations(now)
     const dragging = dragRef.current.mode === 'node'
     // The eased focus fade is the only drawing-only effect that needs extra
     // frames; every other animation is either the simulation running or a
     // bounded one-shot.
     const focusFading = now < focusFadeUntilRef.current
-    if (!sim.running && !dragging && !breathing && !reviewing && !helpers && !rippling && !focusFading) {
+    if (!sim.running && !dragging && !breathing && !helpers && !rippling && !focusFading) {
       paintOnce()
       return
     }
@@ -983,6 +966,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     for (const n of model.nodes) {
       if (n.type === 'fact' || n.type === 'ghost') continue
       // A pill's box depends on its text and, on a step, on the model line.
+      if (n.type === 'subagent') continue
       const key = `${n.type}\u0000${n.label}\u0000${n.type === 'step' ? (n.model ?? '') : ''}`
       const cached = cache.get(key)
       if (cached) {

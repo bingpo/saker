@@ -206,12 +206,24 @@ func TestStallCountsIntentTransitionsWithoutReset(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, status := range []string{model.StatusFailed, model.StatusReviewFailed, model.StatusParked} {
-		in, err := st.CreateIntent(model.Intent{Title: status})
+	// One parked direction and one whose run failed (settled to a stopped
+	// pending row) in the sixth dry round must not suppress its alert.
+	for _, failed := range []bool{false, true} {
+		in, err := st.CreateIntent(model.Intent{Title: "stall"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.UpdateIntent(in.ID, func(in *model.Intent) { in.Status = status }); err != nil {
+		if failed {
+			_, run, err := st.StartIntentRun(in.ID, "local", "", model.Run{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.SettleIntentForRun(in.ID, run.ID, model.RunFailed); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := st.UpdateIntent(in.ID, func(in *model.Intent) {
+			in.Status = model.StatusParked
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -219,7 +231,7 @@ func TestStallCountsIntentTransitionsWithoutReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if obs.Rounds != 6 || !obs.Escalate || obs.Opened != 3 || obs.Parked != 1 || obs.Failed != 1 || obs.ReviewFailed != 1 {
+	if obs.Rounds != 6 || !obs.Escalate || obs.Opened != 2 || obs.Parked != 1 || obs.Stopped != 1 {
 		t.Fatalf("sixth round with intent changes: %+v", obs)
 	}
 }

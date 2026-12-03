@@ -33,7 +33,9 @@ function typeText(node: GraphNode): string {
 }
 
 function stateText(node: GraphNode): string {
+  if (node.subagent) return node.subagent.statusLabel
   if (node.type === 'project') return '—'
+  if (node.type === 'fact') return node.withdrawn ? '已撤回' : '—'
   if (node.type === 'goal') return node.status === 'met' ? '已达成' : '未达成'
   if (node.stopped) return INTENT_STOPPED_LABEL
   // A declared close is still `done`, but the list must not read it as a run

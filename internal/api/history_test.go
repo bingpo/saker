@@ -57,15 +57,16 @@ func TestOwnHistoryIndexesEverySettledRunOfThisDirection(t *testing.T) {
 	}
 }
 
-// An operator's hold is a decision, not a failure: the successor must be able to
-// tell it apart from a pause or a crash before it tries to restart the same
-// direction through another entry point (the hold refusal returns 409).
+// An operator's stop is a decision, not a failure: the successor must be able
+// to tell it apart from a pause or a crash before it tries to restart the same
+// direction through another entry point (the operator fence returns 409
+// stopped_by_operator to a commander session).
 func TestOwnHistoryNamesTheStopperForOperatorCancel(t *testing.T) {
 	db := historyFixture()
 	db.Runs[0].CancelCause = model.CancelCauseOperator
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
-	if !strings.Contains(p, "操作员停止（hold，不可换入口重试）") {
-		t.Fatalf("operator hold not named in history:\n%s", p)
+	if !strings.Contains(p, "操作员停止（是否再跑由操作员决定）") {
+		t.Fatalf("operator stop not named in history:\n%s", p)
 	}
 }
 

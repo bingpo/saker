@@ -49,12 +49,12 @@ func TestUnsuccessfulRunCannotSupplyPassReceipt(t *testing.T) {
 			t.Fatalf("a failed run supplied a verdict: %+v (%+v)", review, result)
 		}
 		// The pass file it wrote before failing must not become a review, and the
-		// fact must keep its unverified status.
+		// fact must keep its claim untouched.
 		if reviews := st.Reviews(f.ID); len(reviews) != 0 {
 			t.Fatalf("a failed run's leftover pass was stored: %+v (%+v)", reviews, result)
 		}
-		if got, _ := st.FactByID(f.ID); got.Status != "unverified" {
-			t.Fatalf("a failed run changed the fact to %q (%+v)", got.Status, result)
+		if got, _ := st.FactByID(f.ID); got.Withdrawn() || got.ClaimVersion != f.ClaimVersion {
+			t.Fatalf("a failed run changed the fact: %+v (%+v)", got, result)
 		}
 	}
 }

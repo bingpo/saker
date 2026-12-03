@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -56,6 +57,67 @@ func TestEchoRoundTrip(t *testing.T) {
 		if string(got) != "echo:"+want {
 			t.Fatalf("echo mismatch: %d bytes back", len(got))
 		}
+	}
+}
+
+// 2026-11-29: one aop.traffic.Flow event carrying an 8 MiB heapdump body was
+// 8,389,810 bytes. The old 8 MiB cap rejected that frame with "帧长度不合法",
+// killing the AOP connection; every auto-resume replayed the same backlog and
+// died before the run could start. A flow just over that old cap must now
+// round-trip, because the harness is allowed to send it.
+func TestFlowEventOverOldCapRoundTrips(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		msg, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = c.WriteMessage(msg)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := dialTestServer(t, ctx, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	payload := make([]byte, 8<<20+4<<10) // 8,392,704 bytes; the field event was 8,389,810
+	if err := c.WriteMessage(payload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("an 8 MiB flow event was rejected: %v", err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("echo length = %d, want %d", len(got), len(payload))
+	}
+}
+
+// The raised cap is still a cap: a frame that declares more than MaxMessage is
+// rejected from its header, before the payload allocates, so a broken peer
+// cannot grow the client heap.
+func TestFrameOverMaxMessageIsRejected(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	c := &Conn{conn: a, br: bufio.NewReader(a), client: false}
+	go func() {
+		head := make([]byte, 10)
+		head[0] = 0x82 // FIN + binary frame
+		head[1] = 0x7F // 64-bit length follows
+		binary.BigEndian.PutUint64(head[2:], uint64(MaxMessage)+1)
+		_, _ = b.Write(head)
+	}()
+	if _, _, _, err := c.readFrame(); err == nil || !strings.Contains(err.Error(), "帧长度不合法") {
+		t.Fatalf("frame over MaxMessage must be rejected, got %v", err)
 	}
 }
 

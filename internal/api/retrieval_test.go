@@ -86,7 +86,7 @@ func TestCleanupUsesNativeInboxWithoutExtendingDeadline(t *testing.T) {
 	// delivery happens within the original, unextended hard deadline.
 	s.Timeout = 2 * time.Second
 	sent := make(chan string, 1)
-	s.SayEvent = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, id string) (string, error) {
+	s.SayEvent = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, id string, _ DeliveryMeta) (string, error) {
 		if !interrupt || id != "cleanup:"+run.ID {
 			t.Error("wrong native delivery")
 		}
@@ -99,7 +99,7 @@ func TestCleanupUsesNativeInboxWithoutExtendingDeadline(t *testing.T) {
 	defer stop()
 	select {
 	case text := <-sent:
-		if !strings.Contains(text, "事实交接契约") {
+		if !strings.Contains(text, "按「事实写入」的写法提交") {
 			t.Fatal("lost handoff contract")
 		}
 		// The wrap-up must point at the command output already on disk; without

@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 )
 
@@ -64,18 +63,3 @@ func TestCrashBetweenWaitRegistrationAndYieldPreservesWait(t *testing.T) {
 	}
 }
 
-func TestCrashRequeuesUnconfirmedCommanderInputButNotUnknownOrAcknowledged(t *testing.T) {
-	h := newHarness(t)
-	run, _ := h.store.AddRun(model.Run{Purpose: "commander"})
-	now := time.Now()
-	a, _, _ := h.store.AddMessage(model.Message{FromParticipantID: collab.OperatorID, ToParticipantID: collab.CommanderID, Text: "request", Status: model.MessageAccepted, DeliveredRunID: run.ID})
-	u, _, _ := h.store.AddMessage(model.Message{FromParticipantID: collab.OperatorID, ToParticipantID: collab.CommanderID, Text: "uncertain", Status: model.MessageUnknown, DeliveredRunID: run.ID})
-	c, _, _ := h.store.AddMessage(model.Message{FromParticipantID: collab.OperatorID, ToParticipantID: collab.CommanderID, Text: "acked", Status: model.MessageConfirmed, AckedAt: &now, DeliveredRunID: run.ID})
-	h.svc.Recover()
-	got, _ := h.store.MessageByID(a.ID)
-	unknown, _ := h.store.MessageByID(u.ID)
-	confirmed, _ := h.store.MessageByID(c.ID)
-	if got.Status != model.MessageQueued || got.EventID != a.EventID || unknown.Status != model.MessageUnknown || confirmed.Status != model.MessageConfirmed {
-		t.Fatal("restart lost input identity or replayed uncertain work")
-	}
-}

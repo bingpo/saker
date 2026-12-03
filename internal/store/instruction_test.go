@@ -3,9 +3,9 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
@@ -61,28 +61,21 @@ func TestInstructionsSurviveRestartAndRespectScope(t *testing.T) {
 	}
 }
 
-func TestInstructionAndRelevantNotificationsCommitOrRollbackTogether(t *testing.T) {
+func TestInstructionAndNoticeMarkerCommitOrRollbackTogether(t *testing.T) {
 	s := open(t)
 	parent, _ := s.CreateIntent(model.Intent{Title: "parent"})
-	_, run, err := s.StartIntentRun(parent.ID, "local", "", model.Run{})
+	_, _, err := s.StartIntentRun(parent.ID, "local", "", model.Run{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _ := s.CreateIntent(model.Intent{Title: "other"})
-	_, _, _ = s.StartIntentRun(other.ID, "local", "", model.Run{})
+	commander, _ := s.AddRun(model.Run{Purpose: "commander", Status: model.RunRunning})
 	local := instructionFixture(t, s, parent.ID, "local")
-	notices := s.InstructionNotifications(local.ID, 1)
-	if len(notices) != 1 {
-		t.Fatalf("wanted commander + child: %+v", notices)
+	r, _ := s.GetRun(commander.ID)
+	if r.InstructionNotices[local.ID] != 1 {
+		t.Fatalf("notice marker not committed: %+v", r.InstructionNotices)
 	}
-	for _, m := range notices {
-		if !m.Durable || m.ToParticipantID != collab.CommanderID {
-			t.Fatal("unrelated notification")
-		}
-	}
-	r, _ := s.GetRun(run.ID)
-	if len(r.InstructionNotices) != 0 {
-		t.Fatal("notice version not committed")
+	if len(s.Messages(0)) != 0 {
+		t.Fatal("instruction notice wrote a ledger message row")
 	}
 	before, _ := json.Marshal(s.Snapshot())
 	if _, err := s.sqlite.db.Exec("CREATE TRIGGER fail_instruction BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'fixture'); END"); err != nil {
@@ -153,28 +146,9 @@ func TestInstructionCreateRetryKeepsOriginalIdentityAfterRevision(t *testing.T) 
 	}
 }
 
-func TestTaskResultsAndExplicitDurableMessagesSurviveChatRetention(t *testing.T) {
-	s := open(t)
-	for _, m := range []model.Message{{Kind: model.MessageResult}, {Kind: "question", Durable: true}, {Kind: "note"}} {
-		m.FromParticipantID, m.ToParticipantID, m.Text = "a", "b", "content"
-		row, _, err := s.AddMessage(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = s.UpdateMessage(row.ID, func(m *model.Message) { m.CreatedAt = time.Now().Add(-48 * time.Hour) })
-	}
-	if n, err := s.SweepQueued(time.Now(), time.Hour, 1); err != nil || n != 1 {
-		t.Fatalf("sweep=%d %v", n, err)
-	}
-	if len(s.PendingFor("b")) != 2 {
-		t.Fatal("durable result lost")
-	}
-}
 
-// A project written by the previous build opens here, and opening it must not
-// rewrite the stamp: the file stays readable by that build for as long as it
-// holds only rows both layouts can place.
-func TestPreviousProjectSchemaOpensWithoutRewritingMetadata(t *testing.T) {
+// Refusing an earlier schema version must leave its metadata untouched.
+func TestRefusedEarlierSchemaDoesNotRewriteMetadata(t *testing.T) {
 	s := open(t)
 	var raw []byte
 	if err := s.sqlite.db.QueryRow("SELECT payload FROM meta WHERE id=1").Scan(&raw); err != nil {
@@ -184,23 +158,20 @@ func TestPreviousProjectSchemaOpensWithoutRewritingMetadata(t *testing.T) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		t.Fatal(err)
 	}
+	// T7: A schema 16 ledger is refused by schema 17 without rewriting metadata.
 	meta.Version = schemaVersion - 1
 	raw, _ = json.Marshal(meta)
 	if _, err := s.sqlite.db.Exec("UPDATE meta SET payload=? WHERE id=1", raw); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(s.Path())
-	if err != nil {
-		t.Fatalf("a previous-build project was refused: %v", err)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := Open(s.Path()); err == nil || !strings.Contains(err.Error(), "unsupported ledger schema "+strconv.Itoa(schemaVersion-1)) {
+		t.Fatalf("expected unsupported ledger schema %d, got: %v", schemaVersion-1, err)
 	}
 	var after []byte
 	if err := s.sqlite.db.QueryRow("SELECT payload FROM meta WHERE id=1").Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if string(after) != string(raw) {
-		t.Fatal("opening an earlier project rewrote its metadata")
+		t.Fatal("refusing an earlier project rewrote its metadata")
 	}
 }

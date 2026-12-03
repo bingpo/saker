@@ -208,7 +208,7 @@ func TestCorruptVulnIndexKeepsLibraryEvidenceOnRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fact, err := p.Store.AddFact(model.Fact{Kind: "vuln", Title: "fixture vuln", Status: "unverified", EvidenceIDs: []string{ev.ID}})
+	fact, err := p.Store.AddFact(model.Fact{Kind: "vuln", Title: "fixture vuln", EvidenceIDs: []string{ev.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}

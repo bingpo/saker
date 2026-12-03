@@ -19,6 +19,10 @@ import (
 	"github.com/kksty/saker/internal/store"
 )
 
+// fixtureFailed asks finishedServer for the failed shape: a pending row whose
+// last run failed (the failure recorded on it). Status failed no longer exists.
+const fixtureFailed = "fixture-failed"
+
 // finishedServer builds a direction that already ran once. The ledger rows are
 // written directly, so the continue path can be tested without a model or a
 // host; withMarker writes the AOP session pointer that makes continuation
@@ -57,7 +61,12 @@ func finishedServer(t *testing.T, status, runStatus string, withMarker bool) (*S
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) {
-		i.Status = status
+		if status == fixtureFailed {
+			i.Status = model.StatusPending
+			i.StoppedReason = "运行失败：completed"
+		} else {
+			i.Status = status
+		}
 		i.RunID = run.ID
 		i.Attempts = 1
 	}); err != nil {
@@ -134,7 +143,7 @@ func TestContinueDoneIntentResumesTheSameSession(t *testing.T) {
 	if !strings.HasPrefix(req.Prompt, continuationBriefHeader) {
 		t.Fatalf("continue did not lead with the authoritative brief:\n%s", req.Prompt)
 	}
-	if !strings.Contains(req.Prompt, "## 交接（必做）") || !strings.Contains(req.Prompt, "## 简报") {
+	if !strings.Contains(req.Prompt, "## 事实写入") || !strings.Contains(req.Prompt, "## 简报") {
 		t.Fatalf("continue did not carry the current brief:\n%s", req.Prompt)
 	}
 
@@ -152,11 +161,11 @@ func TestContinueDoneIntentResumesTheSameSession(t *testing.T) {
 		t.Fatalf("continued run's archived brief missing: %v", err)
 	}
 	got, _ := s.Store.GetIntent(in.ID)
-	if got.Status != model.StatusRunning && got.Status != model.StatusClaimed {
+	if got.Status != model.StatusRunning {
 		t.Fatalf("intent after continue = %+v", got)
 	}
-	if got.Hold {
-		t.Fatalf("continue left the direction held: %+v", got)
+	if got.StoppedBy != "" || got.StoppedReason != "" {
+		t.Fatalf("continue left stop fields behind: %+v", got)
 	}
 }
 
@@ -228,7 +237,7 @@ func TestContinueWithoutSessionIsExplicit(t *testing.T) {
 		t.Fatalf("refusal does not name the alternative: %v", ce)
 	}
 	got, _ := s.Store.GetIntent(in.ID)
-	if got.Status != model.StatusDone || got.Hold {
+	if got.Status != model.StatusDone {
 		t.Fatalf("refused continue changed the direction: %+v", got)
 	}
 	if len(ex.requests()) != 0 {
@@ -250,7 +259,8 @@ func TestContinueWithoutSessionIsExplicit(t *testing.T) {
 	}
 }
 
-// Live or queued directions have no finished turn to continue.
+// Live or queued directions have no finished turn to continue. Plain queued
+// pending work (no stop fields) is refused like the rest.
 func TestContinueRefusesUnfinishedDirection(t *testing.T) {
 	for _, status := range []string{model.StatusRunning, model.StatusPending, model.StatusWaiting} {
 		t.Run(status, func(t *testing.T) {
@@ -267,23 +277,22 @@ func TestContinueRefusesUnfinishedDirection(t *testing.T) {
 	}
 }
 
-// A failed direction that was held (cancel/kill) is continued only because the
-// operator asked explicitly; the hold is cleared by that request.
-func TestContinueFailedDirectionClearsHold(t *testing.T) {
-	s, ex, in, prev := finishedServer(t, model.StatusFailed, model.RunFailed, true)
-	updateIntentForTest(t, s, in.ID, func(i *model.Intent) { i.Hold = true })
+// A direction whose last run failed is a pending row with the failure on it;
+// continue is allowed and the claim clears the recorded failure.
+func TestContinueFailedPendingClearsTheFailure(t *testing.T) {
+	s, ex, in, prev := finishedServer(t, fixtureFailed, model.RunFailed, true)
 
 	runID, _, err := s.continueIntentRun(in.ID, "")
 	if err != nil {
-		t.Fatalf("continue held direction: %v", err)
+		t.Fatalf("continue failed direction: %v", err)
 	}
 	waitFor(t, 5*time.Second, func() bool { return len(ex.requests()) == 1 })
 	if !ex.requests()[0].Resume {
 		t.Fatal("continue dispatched a fresh session")
 	}
 	got, _ := s.Store.GetIntent(in.ID)
-	if got.Hold {
-		t.Fatalf("hold survived continue: %+v", got)
+	if got.StoppedBy != "" || got.StoppedReason != "" {
+		t.Fatalf("failure record survived continue: %+v", got)
 	}
 	run, _ := s.Store.GetRun(runID)
 	if run.ContinuedFrom != prev.ID || run.Generation != 2 {
@@ -297,7 +306,6 @@ func TestContinueParkedDirectionClearsParkReason(t *testing.T) {
 	s, ex, in, _ := finishedServer(t, model.StatusParked, model.RunDone, true)
 	updateIntentForTest(t, s, in.ID, func(i *model.Intent) {
 		i.ParkReason = "需要内网出口"
-		i.Hold = true
 	})
 
 	if _, _, err := s.continueIntentRun(in.ID, ""); err != nil {
@@ -305,7 +313,7 @@ func TestContinueParkedDirectionClearsParkReason(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool { return len(ex.requests()) == 1 })
 	got, _ := s.Store.GetIntent(in.ID)
-	if got.ParkReason != "" || got.Hold {
+	if got.ParkReason != "" || got.StoppedBy != "" || got.StoppedReason != "" {
 		t.Fatalf("park state survived continue: %+v", got)
 	}
 }
@@ -382,7 +390,7 @@ func TestContinueAfterCompactionInjectsWorkerNote(t *testing.T) {
 	}
 	// The current brief rides in front of the continuation: the session's copy is
 	// history and must not outrank the ledger.
-	if !strings.HasPrefix(prompt, continuationBriefHeader) || !strings.Contains(prompt, "## 交接（必做）") {
+	if !strings.HasPrefix(prompt, continuationBriefHeader) || !strings.Contains(prompt, "## 事实写入") {
 		t.Fatalf("compacted continue did not carry the current brief:\n%s", prompt)
 	}
 }
@@ -581,11 +589,8 @@ func TestConcurrentContinuesStartOneRunAndLeaveItRunning(t *testing.T) {
 		t.Fatalf("dispatched runs = %d, want 1", got)
 	}
 	cur, _ := s.Store.GetIntent(in.ID)
-	if cur.Status != model.StatusRunning && cur.Status != model.StatusClaimed {
-		t.Fatalf("continued direction = %s hold=%v, want running", cur.Status, cur.Hold)
-	}
-	if cur.Hold {
-		t.Fatal("a losing continue held the direction under a live run")
+	if cur.Status != model.StatusRunning {
+		t.Fatalf("continued direction = %s, want running", cur.Status)
 	}
 	if cur.RunID == prev.ID {
 		t.Fatal("the direction still points at the finished run")

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/kksty/saker/internal/board"
@@ -25,15 +24,16 @@ func TestOperatorBoardExplainsBlockersWithoutChangingSessionFrontier(t *testing.
 		}
 		return created.ID
 	}
-	parked := create(model.Intent{Title: "parked direction", FromFactIDs: []string{noEvidence.ID}})
-	if _, err := project.Store.UpdateIntent(parked, func(in *model.Intent) {
-		in.Status = model.StatusParked
-		in.Hold = true
-	}); err != nil {
+	stopped := create(model.Intent{Title: "stopped direction", FromFactIDs: []string{noEvidence.ID}, StoppedBy: model.StopActorOperator, StoppedReason: "fixture stop"})
+	review := create(model.Intent{Title: "pending direction", FromFactIDs: []string{awaitingReview.ID}})
+	withdrawn, err := project.Store.AddFact(model.Fact{Kind: "vuln", Title: "已撤回的结论"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	review := create(model.Intent{Title: "pending direction", FromFactIDs: []string{awaitingReview.ID}})
-	held := create(model.Intent{Title: "held direction", Hold: true})
+	if _, err := project.Store.WithdrawFact(withdrawn.ID, "operator", "", "判断不成立"); err != nil {
+		t.Fatal(err)
+	}
+	standing := create(model.Intent{Title: "挂着已撤回事实的方向", FromFactIDs: []string{withdrawn.ID}})
 
 	readOperator := func() map[string]operatorFrontierItem {
 		t.Helper()
@@ -53,9 +53,10 @@ func TestOperatorBoardExplainsBlockersWithoutChangingSessionFrontier(t *testing.
 		}
 		return rows
 	}
-	// Missing evidence is an advisory annotation, never a blocker: with review
-	// on, the parked row is blocked by the verdict gate and still names the
-	// unevidenced premise; with review off it is ready and the annotation stays.
+	// Missing evidence is an advisory annotation, never a blocker: the stopped
+	// row names its unevidenced premise, the unverified one stays ready, and
+	// the stopped row is the only one that is not ready (Ready says the
+	// direction itself can start, nothing about its facts).
 	assertNoEvidence := func(row operatorFrontierItem) {
 		t.Helper()
 		if len(row.NoEvidenceFacts) != 1 || row.NoEvidenceFacts[0] != noEvidence.ID {
@@ -63,24 +64,22 @@ func TestOperatorBoardExplainsBlockersWithoutChangingSessionFrontier(t *testing.
 		}
 	}
 	rows := readOperator()
-	assertNoEvidence(rows[parked])
-	if row := rows[parked]; row.Ready || len(row.PremiseIssues) != 1 ||
-		!strings.Contains(row.PremiseIssues[0].Reason, "尚未通过独立核验") {
-		t.Fatalf("parked row (review on): %+v", row)
+	assertNoEvidence(rows[stopped])
+	if row := rows[stopped]; len(row.PremiseIssues) != 0 {
+		t.Fatalf("stopped row still blocked by a premise: %+v", row)
 	}
-	if row := rows[review]; row.Ready || len(row.PremiseIssues) != 1 ||
-		row.PremiseIssues[0].FactID != awaitingReview.ID ||
-		!strings.Contains(row.PremiseIssues[0].Reason, "尚未通过独立核验") {
-		t.Fatalf("awaiting review row: %+v", row)
+	if row := rows[review]; !row.Ready || len(row.PremiseIssues) != 0 {
+		t.Fatalf("unverified premise row should be ready: %+v", row)
 	}
-	if row := rows[held]; row.Ready || !row.Held || len(row.PremiseIssues) != 0 {
-		t.Fatalf("held row: %+v", row)
+	if row := rows[stopped]; row.Ready || row.StoppedBy != model.StopActorOperator || len(row.PremiseIssues) != 0 {
+		t.Fatalf("stopped row: %+v", row)
 	}
-	s.SetReviewsDisabled(true)
-	off := readOperator()
-	assertNoEvidence(off[parked])
-	if row := off[parked]; len(row.PremiseIssues) != 0 {
-		t.Fatalf("parked row (review off) still blocked by a premise: %+v", row)
+	// A mounted fact that no longer stands is listed with its state, and it does
+	// not clear Ready: the frontier flag only says the direction itself can
+	// start. Dispatch is not refused on it either.
+	if row := rows[standing]; !row.Ready || len(row.PremiseIssues) != 1 ||
+		row.PremiseIssues[0].FactID != withdrawn.ID || row.PremiseIssues[0].Reason != "事实已撤回" {
+		t.Fatalf("withdrawn premise row = %+v, want ready with one state-named issue", row)
 	}
 
 	for _, req := range []*http.Request{
@@ -101,10 +100,14 @@ func TestOperatorBoardExplainsBlockersWithoutChangingSessionFrontier(t *testing.
 		if len(body.OperatorFrontier) != 0 {
 			t.Fatal("operator blocker details leaked to a session")
 		}
+		found := false
 		for _, row := range body.Frontier {
-			if row.ID == parked {
-				t.Fatal("parked direction was added to the session frontier")
+			if row.ID == stopped {
+				found = true
 			}
+		}
+		if !found {
+			t.Fatal("a stopped pending direction lost its frontier row")
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kksty/saker/internal/aopexec"
@@ -123,7 +124,11 @@ func (h *hub) nativeIOARecords() ([]ioa.Record, error) {
 // may schedule its next commander turn, so pause and tracked usage also apply
 // to peer-triggered work. No text is interpreted or copied into facts/mail.
 func (h *hub) onNativeIOA(rec ioa.Record) error {
-	if rec.Error != "" || rec.Envelope == nil || rec.Envelope.Event != ioa.EventMessage || rec.Envelope.Target.SessionID == "" {
+	if rec.Error == "" && rec.Envelope != nil &&
+		(rec.Envelope.Event == ioa.EventMessage || rec.Envelope.Event == ioa.EventTaskResult) {
+		h.ioaChanges.notify()
+	}
+	if rec.Error != "" || rec.Envelope == nil || rec.Envelope.Event != ioa.EventMessage {
 		return nil
 	}
 	h.mu.RLock()
@@ -137,15 +142,33 @@ func (h *hub) onNativeIOA(rec ioa.Record) error {
 		if k.srv == nil || k.dec == nil {
 			continue
 		}
-		if sess, ok := aopexec.ReadSession(k.srv.CommanderDir()); ok && sess.Session == rec.Envelope.Target.SessionID {
-			if err := k.proj.Store.NoteCommanderNativeMailAt(rec.Key(), rec.ObserverID, rec.Seq); err != nil {
-				failures = append(failures, fmt.Errorf("native commander scheduling: %w", err))
-				continue
-			}
-			k.dec.Wake("message")
+		if !commanderMailTarget(k, rec.Envelope.Target) {
+			continue
 		}
+		if err := k.proj.Store.NoteCommanderNativeMailAt(rec.Key(), rec.ObserverID, rec.Seq); err != nil {
+			failures = append(failures, fmt.Errorf("native commander scheduling: %w", err))
+			continue
+		}
+		k.dec.Wake("message")
 	}
 	return errors.Join(failures...)
+}
+
+// commanderMailTarget reports whether a v1 message record is addressed to this
+// project's commander. Two addresses mean "commander mail": its live session
+// (the harness delivery path) and the project-scoped saker:commander sentinel
+// (a send-time write while the commander had no live round). An intent sentinel
+// or another project's commander sentinel must not schedule this project's
+// round: the sentinel is project-scoped for exactly this reason.
+func commanderMailTarget(k *kit, target ioa.Address) bool {
+	if k == nil || k.srv == nil || k.proj == nil {
+		return false
+	}
+	if sess, ok := aopexec.ReadSession(k.srv.CommanderDir()); ok && sess.Session != "" &&
+		target.SessionID == sess.Session {
+		return true
+	}
+	return strings.TrimSpace(target.SessionID) == commanderSentinel(k.proj.ID)
 }
 
 // sessionLabels names the harness sessions one project can see: the commander,
@@ -200,6 +223,7 @@ func (h *hub) serveProjectIOA(w http.ResponseWriter, r *http.Request, k *kit) {
 		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
+	projection := projectIOAConversation(k, records)
 	sessions := sessionLabels(k)
 	filtered := make([]ioa.Record, 0)
 	for _, rec := range records {
@@ -215,5 +239,44 @@ func (h *hub) serveProjectIOA(w http.ResponseWriter, r *http.Request, k *kit) {
 	if len(filtered) > 500 {
 		filtered = filtered[len(filtered)-500:]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"records": filtered, "sessions": sessions})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"records":      filtered,
+		"sessions":     sessions,
+		"participants": projection.Participants,
+		"messages":     projection.Messages,
+	})
+}
+
+type ioaConversation struct {
+	Participants map[string]projectedParticipant `json:"participants"`
+	Messages     []projectedMessage              `json:"messages"`
+}
+
+func projectIOAConversation(k *kit, records []ioa.Record) ioaConversation {
+	participants := projectParticipants(k)
+	messages := make([]projectedMessage, 0)
+	for _, pm := range projectMessages(k, records) {
+		if pm.From != "" || pm.To != "" {
+			messages = append(messages, pm)
+		}
+	}
+	if len(messages) > 500 {
+		messages = messages[len(messages)-500:]
+	}
+	// One deterministic row per participant: a participant may own several
+	// sessions (a rotated direction), and the answer must not depend on map
+	// iteration order.
+	sessionIDs := make([]string, 0, len(participants))
+	for session := range participants {
+		sessionIDs = append(sessionIDs, session)
+	}
+	sort.Strings(sessionIDs)
+	byID := make(map[string]projectedParticipant, len(participants))
+	for _, session := range sessionIDs {
+		p := participants[session]
+		if _, exists := byID[p.ID]; !exists {
+			byID[p.ID] = p
+		}
+	}
+	return ioaConversation{Participants: byID, Messages: messages}
 }

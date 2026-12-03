@@ -1,108 +1,30 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
-	"github.com/kksty/saker/internal/verifier"
 )
 
-// batchExec is a verifier run without a model: it optionally blocks (so the
-// test can observe the batch while it is live) and optionally writes a pass
-// verdict so the ledger shows the review actually happened.
-type batchExec struct {
-	block chan struct{}
-	body  string
-}
-
-func (e *batchExec) Name() string { return "batch-stub" }
-
-func (e *batchExec) Run(ctx context.Context, req executor.Request, emit func(executor.Event)) (executor.Result, error) {
-	if e.block != nil {
-		select {
-		case <-e.block:
-		case <-ctx.Done():
-			return executor.Result{ExitCode: 1}, ctx.Err()
-		}
-	}
-	if e.body != "" {
-		if err := os.WriteFile(filepath.Join(req.WorkDir, verifier.VerdictPath), []byte(e.body), 0o644); err != nil {
-			return executor.Result{ExitCode: 1}, err
-		}
-	}
-	return executor.Result{ExitCode: 0}, nil
-}
-
-func newBatchServer(t *testing.T, ex executor.Executor) (*Server, *store.Store, *http.ServeMux) {
-	t.Helper()
-	dir := t.TempDir()
-	cases := filepath.Join(dir, "cases")
-	if err := os.MkdirAll(cases, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(dir, "ledger.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(st, ex, dir, cases)
-	s.Timeout = 0
-	s.Verifier = verifier.New(st, ex, cases)
-	mux := http.NewServeMux()
-	s.Register(mux)
-	return s, st, mux
-}
-
-func addVerifyFact(t *testing.T, st *store.Store, kind, status string) model.Fact {
-	t.Helper()
-	ev, err := st.AddEvidence(model.Evidence{IntentID: "in_1", URI: "in_1/proof.txt", Name: "proof.txt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	seed := model.Fact{
-		IntentID: "in_1", Kind: kind, Title: kind + "/" + status,
-		EvidenceIDs: []string{ev.ID}, Origin: model.OriginDeclared,
-	}
-	if status == "verified" {
-		// Verified is a verdict: record the pass, do not seed the status.
-		return verifiedFixture(t, st, seed)
-	}
-	seed.Status = status
-	f, err := st.AddFact(seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f
-}
-
-func doPost(t *testing.T, mux *http.ServeMux, path string) (int, map[string]any) {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out
-}
-
-// One click queues every reviewable fact and nothing else: verified findings,
-// rejected findings and observations are not re-run. The reviews happen, so
-// the ledger shows the verdicts afterwards (D100).
-func TestVerifyPendingCoversOnlyUnreviewedConclusions(t *testing.T) {
+// One click queues every live vuln/cred conclusion and nothing else: the batch
+// entry filters with the same rule the single entry uses (kind + not withdrawn +
+// not already in flight). A review record does not stop a later review, and an
+// observation or a withdrawn row is not a conclusion to re-prove. The verdicts
+// are appended records, so the ledger shows the review count afterwards and no
+// fact changes state.
+func TestVerifyPendingCoversOnlyReviewableLiveFacts(t *testing.T) {
 	ex := &batchExec{body: `{"verdict":"pass","notes":"重跑一致","proof":"p"}`}
 	s, st, mux := newBatchServer(t, ex)
-	vuln := addVerifyFact(t, st, "vuln", "unverified")
-	cred := addVerifyFact(t, st, "cred", "unverified")
-	addVerifyFact(t, st, "vuln", "verified")
-	addVerifyFact(t, st, "vuln", "rejected")
-	addVerifyFact(t, st, "host", "unverified")
+	vuln := addVerifyFact(t, st, "vuln")
+	cred := addVerifyFact(t, st, "cred")
+	host := addVerifyFact(t, st, "host")
+	withdrawn := addWithdrawnFact(t, st, "vuln")
 
 	code, out := doPost(t, mux, "/api/facts/verify-pending")
 	if code != http.StatusAccepted {
@@ -112,20 +34,28 @@ func TestVerifyPendingCoversOnlyUnreviewedConclusions(t *testing.T) {
 		t.Fatalf("batch counts = %v, want queued 2 skipped 0", out)
 	}
 	waitFor(t, 5*time.Second, func() bool {
-		a, _ := st.FactByID(vuln.ID)
-		b, _ := st.FactByID(cred.ID)
-		return a.Status == "verified" && b.Status == "verified"
-	})
-	waitFor(t, 5*time.Second, func() bool {
 		s.verifyBatchMu.Lock()
 		defer s.verifyBatchMu.Unlock()
 		return !s.verifyBatch
 	})
-	// The two unverified findings get a review each. The "verified" fixture also
-	// carries one now: a fact cannot be born verified, so that fixture records
-	// the pass it claims. The rejected one stays without a pass.
-	if reviews := st.Reviews(""); len(reviews) != 3 {
-		t.Fatalf("reviews = %d, want 3 (batch's two + the seeded pass)", len(reviews))
+	if got := st.Reviews(vuln.ID); len(got) != 1 || got[0].Verdict != "pass" {
+		t.Fatalf("vuln reviews = %+v, want one pass", got)
+	}
+	if got := st.Reviews(cred.ID); len(got) != 1 {
+		t.Fatalf("cred reviews = %d, want 1", len(got))
+	}
+	if got := st.Reviews(host.ID); len(got) != 0 {
+		t.Fatalf("host (observation) was reviewed: %+v", got)
+	}
+	if got := st.Reviews(withdrawn.ID); len(got) != 0 {
+		t.Fatalf("withdrawn fact was reviewed: %+v", got)
+	}
+	// Only records appended: every fact is still the row that was written.
+	for _, f := range []model.Fact{vuln, cred} {
+		now, _ := st.FactByID(f.ID)
+		if now.Withdrawn() || now.ClaimVersion != f.ClaimVersion || now.ClaimHash != f.ClaimHash {
+			t.Fatalf("batch changed %s: %+v -> %+v", f.ID, f, now)
+		}
 	}
 }
 
@@ -135,7 +65,7 @@ func TestVerifyPendingRefusesASecondBatch(t *testing.T) {
 	block := make(chan struct{})
 	ex := &batchExec{block: block}
 	s, st, mux := newBatchServer(t, ex)
-	f := addVerifyFact(t, st, "vuln", "unverified")
+	f := addVerifyFact(t, st, "vuln")
 
 	code, out := doPost(t, mux, "/api/facts/verify-pending")
 	if code != http.StatusAccepted {
@@ -155,6 +85,32 @@ func TestVerifyPendingRefusesASecondBatch(t *testing.T) {
 	})
 }
 
+// A fact already in flight is reported as skipped, not silently absent from the
+// batch count: CanReview filters it out, and the batch names it as skipped. With
+// no other eligible fact the batch answers 200 (nothing was queued) and still
+// reports the one it did not start.
+func TestVerifyPendingCountsBusyFactsAsSkipped(t *testing.T) {
+	block := make(chan struct{})
+	ex := &batchExec{block: block}
+	s, st, mux := newBatchServer(t, ex)
+	f := addVerifyFact(t, st, "vuln")
+
+	if code, out := doPost(t, mux, "/api/facts/"+f.ID+"/verify"); code != http.StatusAccepted {
+		t.Fatalf("single verify = %d %v, want 202", code, out)
+	}
+	waitFor(t, 5*time.Second, func() bool { return s.Verifier.Busy(f.ID) })
+
+	code, out := doPost(t, mux, "/api/facts/verify-pending")
+	if code != http.StatusOK {
+		t.Fatalf("batch with only a busy fact = %d %v, want 200", code, out)
+	}
+	if out["queued"] != float64(0) || out["skipped"] != float64(1) {
+		t.Fatalf("batch counts = %v, want queued 0 skipped 1", out)
+	}
+	close(block)
+	waitFor(t, 5*time.Second, func() bool { return !s.Verifier.Busy(f.ID) })
+}
+
 // Without a verifier the button must say so instead of pretending to queue.
 func TestVerifyPendingWithoutAReviewer(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
@@ -171,16 +127,15 @@ func TestVerifyPendingWithoutAReviewer(t *testing.T) {
 }
 
 // The report dialog needs one cheap read: how many findings the report would
-// carry, and how many of them are still unverified. Rejected facts never
-// become findings, observations never did (D100).
-func TestReportPrecheckCountsFindingsByReviewState(t *testing.T) {
+// carry, and how many were withdrawn. Findings are live vuln/cred rows; a review
+// record does not change the count either way.
+func TestReportPrecheckCountsLiveAndWithdrawnFindings(t *testing.T) {
 	ex := &batchExec{}
 	_, st, mux := newBatchServer(t, ex)
-	addVerifyFact(t, st, "vuln", "unverified")
-	addVerifyFact(t, st, "cred", "unverified")
-	addVerifyFact(t, st, "vuln", "verified")
-	addVerifyFact(t, st, "vuln", "rejected")
-	addVerifyFact(t, st, "host", "unverified")
+	addVerifyFact(t, st, "vuln")
+	addVerifyFact(t, st, "cred")
+	addWithdrawnFact(t, st, "vuln")
+	addVerifyFact(t, st, "host")
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/reports/precheck", nil))
@@ -191,8 +146,16 @@ func TestReportPrecheckCountsFindingsByReviewState(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out["reportable"] != float64(3) || out["unverified"] != float64(2) || out["rejected"] != float64(1) {
-		t.Fatalf("precheck = %v, want reportable 3 unverified 2 rejected 1", out)
+	if out["reportable"] != float64(2) || out["withdrawn"] != float64(1) {
+		t.Fatalf("precheck = %v, want reportable 2 withdrawn 1", out)
+	}
+	// No delivered report exists yet, so nothing is cited and both live
+	// conclusions are in the unreported set.
+	if out["cited"] != float64(0) {
+		t.Fatalf("precheck cited = %v, want 0", out["cited"])
+	}
+	if unreported, _ := out["unreported"].(map[string]any); unreported["total"] != float64(2) {
+		t.Fatalf("precheck unreported = %v, want total 2", out["unreported"])
 	}
 	if out["running"] != false {
 		t.Fatalf("precheck running = %v, want false", out["running"])

@@ -327,9 +327,12 @@ func TestParkRecordsBlockedPremisesAndReopenClearsThem(t *testing.T) {
 	}
 	f, err := s.Store.AddFact(model.Fact{
 		IntentID: "in_1", Kind: "host", Title: "36.103.230.85:443",
-		Status: "unverified", ClaimVersion: 1, EvidenceIDs: []string{e.ID},
+		ClaimVersion: 1, EvidenceIDs: []string{e.ID},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.WithdrawFact(f.ID, "operator", "", "retracted"); err != nil {
 		t.Fatal(err)
 	}
 	in, err := s.Store.CreateIntent(model.Intent{Title: "park me", FromFactIDs: []string{f.ID}})

@@ -3,8 +3,10 @@ package main
 // The AOP drift check and the vendored-code sync share one implementation here
 // so scripts/gate.* and scripts/sync-aop-protos.* cannot diverge: the scripts are
 // thin entries that forward their arguments to this command. The comparison and
-// rewrite rules live in internal/buildinfo (aopproto.go); this file only decides
-// what a mismatch or a missing harness checkout means for the process.
+// rewrite rules live in internal/buildinfo (the aopproto.go table plus the shared
+// vendored.go engine); this file only decides what a mismatch or a missing
+// harness checkout means for the process. The vendored hand-written source half
+// of gate step 7 lives in vendored.go.
 
 import (
 	"errors"
@@ -20,9 +22,10 @@ type skipStep struct{ reason string }
 
 func (s skipStep) Error() string { return s.reason }
 
-// runAOPProtoCheck is the single check behind the gate step and
-// -check-aop-protos. A mismatch is an error (the gate fails with the fix
-// command); a missing harness checkout is a skipStep (recorded, not a failure).
+// runAOPProtoCheck is the single check behind the generated-code half of the
+// gate step and -check-aop-protos. A mismatch is an error (the gate fails with
+// the fix command); a missing harness checkout is a skipStep (recorded, not a
+// failure).
 func runAOPProtoCheck(root string, harness buildinfo.HarnessSource) (*buildinfo.AOPProtoInfo, error) {
 	info := buildinfo.CheckAOPProto(root, harness.Dir)
 	switch info.Status {

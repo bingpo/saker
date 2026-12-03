@@ -137,8 +137,9 @@ func TestProjectPauseCancelsAVerifierRun(t *testing.T) {
 	if run.CancelCause != model.CancelCausePause {
 		t.Fatalf("cancel cause = %q, want %q", run.CancelCause, model.CancelCausePause)
 	}
-	if got, _ := st.FactByID(f.ID); got.Status != "unverified" {
-		t.Fatalf("a canceled review changed the fact status to %q", got.Status)
+	before, _ := st.FactByID(f.ID)
+	if got, _ := st.FactByID(f.ID); got.Withdrawn() || got.ClaimVersion != before.ClaimVersion || got.ClaimHash != before.ClaimHash {
+		t.Fatalf("a canceled review changed the fact: %+v -> %+v", before, got)
 	}
 	if reviews := st.Reviews(f.ID); len(reviews) != 0 {
 		t.Fatalf("a canceled review wrote a verdict: %+v", reviews)

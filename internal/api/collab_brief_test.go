@@ -27,10 +27,20 @@ func TestCollaborationSectionKeepsPeersAndHandoff(t *testing.T) {
 
 	section := s.collaborationSection(self)
 	for _, want := range []string{"## 自主协作", "申请接班", "另一意图", "pt_in_",
-		"cyber://skills/collaborate/SKILL.md", ".saker/identity.json"} {
+		"harness skill `collaborate`", ".saker/skills/collaborate/SKILL.md", ".saker/identity.json"} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("collaboration section missing %q:\n%s", want, section)
 		}
+	}
+	// Collaboration is an affordance, not a workflow the model has to perform.
+	if !strings.Contains(section, "协作是可选的") {
+		t.Fatalf("collaboration section does not mark collaboration as optional:\n%s", section)
+	}
+	// A project skill's Location is a host path; `cyber://skills/` only mounts
+	// the runtime docs. Advertising that URI sent the model to an unopenable
+	// virtual path.
+	if strings.Contains(section, "cyber://") {
+		t.Fatalf("collaboration section advertises an unmounted skill URI:\n%s", section)
 	}
 	// Collaboration is described by what a model may do, never by a role
 	// ladder: the prompt must not resurrect 将军/士兵 or a fixed hierarchy.
@@ -118,7 +128,7 @@ func TestCollaborationSectionCarriesPeerRecentFacts(t *testing.T) {
 
 	got := s.collaborationSection(self)
 	for _, want := range []string{
-		"有产出（pt_in_", "：最近事实「最新结论」（未核验）、「较新结论」（未核验）",
+		"有产出（pt_in_", "：最近事实「最新结论」、「较新结论」",
 		"空手（pt_in_", "：还没有登记事实",
 	} {
 		if !strings.Contains(got, want) {

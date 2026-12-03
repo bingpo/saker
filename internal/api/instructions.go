@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,12 +69,23 @@ func (s *Server) createInstruction(w http.ResponseWriter, r *http.Request) {
 		s.instructionError(w, err)
 		return
 	}
-	s.deliverInstructionNotices(r.Context(), in)
+	if req.SourceMessageID != "" {
+		// The source is a message record; messages live in IOA, so the projection
+		// is the only place that can prove it exists and who wrote it. The
+		// instruction keeps the id as provenance either way.
+		if src, ok := s.nativeMessageByID(req.SourceMessageID); !ok || src.From != collab.OperatorID {
+			writeErr(w, http.StatusBadRequest, "来源消息不存在或不是操作员的消息")
+			return
+		}
+	}
+	if created {
+		s.deliverInstructionNotices(r.Context(), in)
+	}
 	code := http.StatusOK
 	if created {
 		code = http.StatusCreated
 	}
-	writeJSON(w, code, map[string]any{"instruction": in, "created": created, "notifications": s.Store.InstructionNotifications(in.ID, in.Version)})
+	writeJSON(w, code, map[string]any{"instruction": in, "created": created})
 }
 
 func (s *Server) updateInstruction(w http.ResponseWriter, r *http.Request) {
@@ -89,12 +101,20 @@ func (s *Server) updateInstruction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "指令请求不是有效 JSON")
 		return
 	}
+	before := uint64(0)
+	for _, old := range s.Store.Instructions() {
+		if old.ID == r.PathValue("id") {
+			before = old.Version
+		}
+	}
 	in, err := s.Store.UpdateInstruction(r.PathValue("id"), req.Version, req.Text, req.State)
 	if err != nil {
 		s.instructionError(w, err)
 		return
 	}
-	s.deliverInstructionNotices(r.Context(), in)
+	if before != 0 && in.Version != before {
+		s.deliverInstructionNotices(r.Context(), in)
+	}
 	writeJSON(w, 200, in)
 }
 
@@ -184,27 +204,23 @@ func (s *Server) acknowledgeInstruction(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, 200, map[string]any{"acknowledged": true, "run_id": req.RunID, "version": req.Version})
 }
 
+// deliverInstructionNotices writes the one mechanical notice per instruction
+// revision into IOA. The text is a pointer (instruction id and version), not the
+// instruction body; the commander reads the current version itself. There is no
+// ledger notice row: the stable event id makes a replay fold in the projection.
 func (s *Server) deliverInstructionNotices(ctx context.Context, in model.Instruction) {
 	// A live round can finish before draining IOA. Preserve one tracked decision
 	// opportunity for the committed control change; Pause still gates admission.
 	if s.Decider != nil {
 		s.Decider.Wake("operator")
 	}
-	for _, msg := range s.Store.InstructionNotifications(in.ID, in.Version) {
-		if msg.Status != model.MessageQueued {
-			continue
-		}
-		if msg.ToParticipantID == collab.CommanderID {
-			s.deliverToCommander(ctx, msg)
-			continue
-		}
-		if s.paused.Load() || s.closing.Load() {
-			continue
-		}
-		if id, ok := collab.IntentIDFromParticipant(msg.ToParticipantID); ok {
-			if target, found := s.Store.GetIntent(id); found {
-				s.deliverMessage(ctx, target, msg)
-			}
+	notice := "永久消息 " + in.ID + " 已更新至 v" + strconv.FormatUint(in.Version, 10) + "（" + in.State + "）。按 GET /api/instructions/" + in.ID + " 核对当前版本。消息用于沟通和记录待办。"
+	for _, to := range store.InstructionNoticeTargets() {
+		if _, err := s.sendOutgoing(ctx, outgoingMessage{
+			To: to, From: in.CreatedBy, Kind: "instruction", Text: notice,
+			EventID: "instruction:" + in.ID + ":v" + strconv.FormatUint(in.Version, 10) + ":" + to,
+		}); err != nil {
+			log.Printf("持续指令 %s v%d 通知 %s 写入 IOA 失败：%v", in.ID, in.Version, to, err)
 		}
 	}
 }

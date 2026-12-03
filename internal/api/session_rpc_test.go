@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"github.com/kksty/saker/internal/testutil"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
+	"github.com/kksty/saker/internal/testutil"
 )
 
 // sessionExec records dispatched requests without doing any work. The native
@@ -123,7 +123,17 @@ func (h *nativeSessionRPC) handler(t *testing.T) http.Handler {
 			h.mu.Lock()
 			h.listEvents = body
 			h.mu.Unlock()
-			_, _ = w.Write([]byte(`{"events":[{"cursor":"c1","event":{"id":"ev-1","sessionId":"sess-1","payload":{"message":{"role":"assistant"}}}}],"nextCursor":"c1"}`))
+			sessionID, _ := body["sessionId"].(string)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"events": []map[string]any{{
+					"cursor": "c1",
+					"event": map[string]any{
+						"id": "ev-1", "sessionId": sessionID,
+						"payload": map[string]any{"message": map[string]string{"role": "assistant"}},
+					},
+				}},
+				"nextCursor": "c1",
+			})
 		case strings.HasSuffix(r.URL.Path, "/ListCommands"):
 			h.mu.Lock()
 			h.listCommands = body
@@ -177,6 +187,155 @@ func TestRunHistoryRelaysCanonicalEvents(t *testing.T) {
 	}
 	if rpc.listEvents["sessionId"] != "sess-1" || rpc.listEvents["afterCursor"] != "c0" || rpc.listEvents["limit"] != float64(25) {
 		t.Fatalf("ListEvents request = %v", rpc.listEvents)
+	}
+}
+
+// The Hub's parent timeline carries late child events with their original
+// identities. Relaying them under the parent run must preserve those fields,
+// even if the root and child use the same turn ID.
+func TestRunHistoryRetainsLateChildEventIdentity(t *testing.T) {
+	const archived = `{"events":[
+		{"cursor":"c1","event":{"id":"root-end","sessionId":"sess-1","turnId":"turn-1","turnEnded":{}}},
+		{"cursor":"c2","event":{"id":"child-start","sessionId":"child","sessionStarted":{"parentSessionId":"sess-1","parentToolCallId":"call-1"}}},
+		{"cursor":"c3","event":{"id":"child-end","sessionId":"child","turnId":"turn-1","turnEnded":{}}}
+	],"nextCursor":"c3"}`
+	srv := testutil.NewServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.SessionID != "sess-1" {
+			t.Errorf("ListEvents request = %+v, err=%v", request, err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(archived))
+	})
+	defer srv.Close()
+	f := newNativeFixture(t, srv.URL)
+
+	rec := f.call(t, f.server.runHistory, http.MethodGet, "/api/runs/"+f.run.ID+"/history?session_id=sess-1", "", map[string]string{"id": f.run.ID})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history = %d %s", rec.Code, rec.Body.String())
+	}
+	var expected, actual struct {
+		Events []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(archived), &expected); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actual); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal(expected.Events)
+	got, _ := json.Marshal(actual.Events)
+	if string(got) != string(want) {
+		t.Fatalf("relayed events = %s; want %s", got, want)
+	}
+}
+
+// A Hub cursor belongs to one session. If the run's session changes between
+// page requests, the old cursor must never be sent to the new session.
+func TestRunHistoryKeepsCursorsWithinTheirSession(t *testing.T) {
+	rpc := &nativeSessionRPC{}
+	srv := testutil.NewServer(t, rpc.handler(t))
+	defer srv.Close()
+	f := newNativeFixture(t, srv.URL)
+
+	read := func(runID, session, cursor string) *httptest.ResponseRecorder {
+		t.Helper()
+		return f.call(t, f.server.runHistory, http.MethodGet,
+			"/api/runs/"+runID+"/history?session_id="+session+"&after_cursor="+cursor,
+			"", map[string]string{"id": runID})
+	}
+	first := read(f.run.ID, "sess-1", "")
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"next_cursor":"c1"`) {
+		t.Fatalf("first page = %d %s", first.Code, first.Body.String())
+	}
+	independent, err := f.server.Store.AddRun(model.Run{Node: "local", SessionID: "independent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other := read(independent.ID, "sess-1", "c1"); other.Code != http.StatusConflict {
+		t.Fatalf("other run with first session's cursor = %d %s", other.Code, other.Body.String())
+	}
+	if own := read(independent.ID, "independent", ""); own.Code != http.StatusOK ||
+		!strings.Contains(own.Body.String(), `"sessionId":"independent"`) {
+		t.Fatalf("other run's own history = %d %s", own.Code, own.Body.String())
+	}
+	if err := f.server.Store.ObserveRun(f.run.ID, "sess-2", false); err != nil {
+		t.Fatal(err)
+	}
+	stale := read(f.run.ID, "sess-1", "c1")
+	if stale.Code != http.StatusConflict || !strings.Contains(stale.Body.String(), "native_session_changed") {
+		t.Fatalf("stale page = %d %s", stale.Code, stale.Body.String())
+	}
+	rpc.mu.Lock()
+	requested := rpc.listEvents["sessionId"]
+	rpc.mu.Unlock()
+	if requested != "independent" {
+		t.Fatalf("stale cursor reached Hub for session %v", requested)
+	}
+	newPage := read(f.run.ID, "sess-2", "")
+	if newPage.Code != http.StatusOK || !strings.Contains(newPage.Body.String(), `"session_id":"sess-2"`) {
+		t.Fatalf("new page = %d %s", newPage.Code, newPage.Body.String())
+	}
+}
+
+// A session can change while ListEvents is in flight, after the request's
+// cursor passed the initial check. The old response must not leave the API.
+func TestRunHistoryRejectsPageAfterSessionChangesDuringRead(t *testing.T) {
+	rpc := (&nativeSessionRPC{}).handler(t)
+	var f *nativeFixture
+	srv := testutil.NewServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := f.server.Store.ObserveRun(f.run.ID, "sess-2", false); err != nil {
+			t.Error(err)
+			http.Error(w, "fixture could not rotate session", http.StatusInternalServerError)
+			return
+		}
+		rpc.ServeHTTP(w, r)
+	})
+	defer srv.Close()
+	f = newNativeFixture(t, srv.URL)
+
+	rec := f.call(t, f.server.runHistory, http.MethodGet,
+		"/api/runs/"+f.run.ID+"/history?session_id=sess-1&after_cursor=c0", "", map[string]string{"id": f.run.ID})
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "native_session_changed") ||
+		strings.Contains(rec.Body.String(), "ev-1") || strings.Contains(rec.Body.String(), "next_cursor") {
+		t.Fatalf("stale page = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A repeated non-empty cursor leaves the reader stuck on the same page. An
+// empty cursor is still valid when the Hub has exhausted the history.
+func TestRunHistoryReportsNonAdvancingCursor(t *testing.T) {
+	srv := testutil.NewServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			After string `json:"afterCursor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		next := ""
+		if body.After == "stuck" {
+			next = body.After
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"nextCursor": next})
+	})
+	defer srv.Close()
+	f := newNativeFixture(t, srv.URL)
+	for _, tc := range []struct {
+		after string
+		code  int
+		field string
+	}{
+		{"stuck", http.StatusBadGateway, `"code":"host_read_failed"`},
+		{"last", http.StatusOK, `"has_more":false`},
+	} {
+		rec := f.call(t, f.server.runHistory, http.MethodGet,
+			"/api/runs/"+f.run.ID+"/history?session_id=sess-1&after_cursor="+tc.after,
+			"", map[string]string{"id": f.run.ID})
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.field) {
+			t.Fatalf("history after %s = %d %s", tc.after, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -343,8 +502,10 @@ func TestResumeGoneRetriesOnResetSession(t *testing.T) {
 		r.SessionID = "sess-gone"
 	})
 	if _, err := f.server.Store.UpdateIntent(f.intent.ID, func(i *model.Intent) {
-		i.Status = model.StatusFailed
+		// The settlement of a failed run: pending with the failure recorded.
+		i.Status = model.StatusPending
 		i.RunID = f.run.ID
+		i.StoppedReason = "运行失败：sess-gone"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -378,8 +539,10 @@ func TestResumeGoneResetRejectionKeepsFreshFallback(t *testing.T) {
 		r.SessionID = "sess-gone"
 	})
 	if _, err := f.server.Store.UpdateIntent(f.intent.ID, func(i *model.Intent) {
-		i.Status = model.StatusFailed
+		// The settlement of a failed run: pending with the failure recorded.
+		i.Status = model.StatusPending
 		i.RunID = f.run.ID
+		i.StoppedReason = "运行失败：sess-gone"
 	}); err != nil {
 		t.Fatal(err)
 	}

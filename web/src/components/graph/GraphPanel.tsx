@@ -78,6 +78,7 @@ interface GraphPanelProps {
   onNavigate: (view: string) => void
   /** Cross-page link: open one run in the run ledger (`?view=runs&run=…`). */
   onOpenRun: (runID: string) => void
+  onOpenParticipantConversation: (participantID: string) => void
   onCreateIntent: () => void
   /** Shell refresh: reload the snapshot and the shared board/projects chrome. */
   onRefresh: () => void
@@ -94,6 +95,7 @@ export function GraphPanel({
   onSelect,
   onNavigate,
   onOpenRun,
+  onOpenParticipantConversation,
   onCreateIntent,
   onRefresh,
   onError,
@@ -453,7 +455,15 @@ export function GraphPanel({
   // screen, including a chain-only view.
   // Built from the snapshot, not the drawn model: the single-chain view and the
   // kind chips change what is drawn, never how many rows the axis has.
-  const timeline = useMemo(() => buildTimelineFromSnapshot(graph.data ?? {}), [graph.data])
+  const timeline = useMemo(() => {
+    const axis = buildTimelineFromSnapshot(graph.data ?? {})
+    for (const edge of model.edges) {
+      if (edge.kind !== 'delegation') continue
+      const parentRank = axis.rank.get(edge.source)
+      if (parentRank !== undefined) axis.rank.set(edge.target, parentRank)
+    }
+    return axis
+  }, [graph.data, model])
   const timelineUsable = timeline.order.length > 1
   // A shorter snapshot (chain-only view, a dropped fact) can leave the cursor past
   // the end: fall back to "latest" instead of pinning the map to a dead row.
@@ -874,7 +884,7 @@ export function GraphPanel({
               commander state sits at the bottom where it stays whole and pinned
               while the legend's own body scrolls above it. */}
           {openGoals.length > 0 && (
-            <div className="w-full shrink-0 rounded-xl border border-hairline bg-card/95 px-3 py-2 shadow-lifted backdrop-blur">
+            <div className="w-full shrink-0 rounded-xl border border-hairline bg-card px-3 py-2 shadow-lifted">
               <div className="flex items-center gap-1.5">
                 <Crosshair className="h-3.5 w-3.5 shrink-0 text-warning" />
                 <span className="saker-section-title">终点</span>
@@ -931,7 +941,7 @@ export function GraphPanel({
               palette={palette}
               layout={layout}
               defaultSide={stageWidth >= 2000 ? 184 : stageWidth >= 1150 ? 160 : undefined}
-              live={running > 0 || model.nodes.some((n) => n.status === 'reviewing')}
+              live={running > 0}
               matches={matches}
               onCenter={(x, y) => canvas.current?.centerOn(x, y)}
               onFit={() => canvas.current?.fit()}
@@ -959,6 +969,7 @@ export function GraphPanel({
             onClose={() => onSelect(null)}
             onChanged={refresh}
             onOpenRun={onOpenRun}
+            onOpenParticipantConversation={onOpenParticipantConversation}
             treeActive={Boolean(treeIds)}
             onOnlyTree={chain ? showOnlyTree : undefined}
             onShowAll={showWholeGraph}

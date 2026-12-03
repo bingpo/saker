@@ -16,7 +16,7 @@ import type {
 } from './types.ts'
 
 /** A settled direction cannot receive a one-shot prompt (server 409). */
-const FINISHED_STATUSES = new Set(['done', 'failed', 'parked'])
+const FINISHED_STATUSES = new Set(['done', 'parked'])
 
 export function isDirectionFinished(status?: string): boolean {
   return Boolean(status && FINISHED_STATUSES.has(status))
@@ -74,7 +74,7 @@ export function directiveKeyFor(
   return { fingerprint, key: generate() }
 }
 
-/** Directions a message may still reach (not done/failed/parked). */
+/** Directions a message may still reach (not done/parked). */
 export function oneShotDirections(intents: Pick<Intent, 'id' | 'title' | 'status'>[]) {
   return intents.filter((intent) => !isDirectionFinished(intent.status))
 }
@@ -110,7 +110,7 @@ export function directiveReceipt(result: DirectiveResponse): string {
 
 /**
  * 409 means "that effect is unavailable now" and carries a machine code:
- * `directive_steer_unavailable` (not running/claimed) or
+ * `directive_steer_unavailable` (not running) or
  * `directive_target_finished` (one-shot to a settled direction). 429 is
  * backpressure: the bytes were not dropped, so retrying the same content is safe.
  */

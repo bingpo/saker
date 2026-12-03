@@ -42,11 +42,6 @@ func (s *Server) BeginDrain() {
 	} else {
 		s.closing.Store(true)
 	}
-	s.reviewPumpMu.Lock()
-	if s.reviewPumpCancel != nil {
-		s.reviewPumpCancel()
-	}
-	s.reviewPumpMu.Unlock()
 }
 
 // DrainRunning stops every run this process is still executing, after one

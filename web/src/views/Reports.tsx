@@ -1,15 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, CheckCircle2, Download, FileText, Plus, XCircle } from 'lucide-react'
 import {
   Badge,
   Button,
   Callout,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
   EmptyState,
   ScrollArea,
   Sheet,
@@ -22,38 +16,43 @@ import {
 import { MiniMarkdown } from '@/components/MiniMarkdown'
 import { Page, Panel } from '@/components/Page'
 import { ApiError, api } from '@/lib/api'
-import { fmtInt, fmtTime, severityLabel, severityVariant, statusKind, statusLabel } from '@/lib/format'
+import { fmtInt, fmtTime, statusKind, statusLabel } from '@/lib/format'
 import { useLoad, usePoll, useConsoleLocation } from '@/lib/hooks'
 import { navigate } from '@/lib/navigation'
 import { evidenceProblems, factHref, precheckVerdict, unreportedView, withReportParam } from '@/lib/report-trace'
 import type { EvidenceProblemView } from '@/lib/report-trace'
-import { tallyFindingSeverities } from '@/lib/report-severity'
 import { useSessionState } from '@/lib/session-state'
-import type { Fact, ReportFinding, ReportMeta, ReportPrecheck } from '@/lib/types'
+import type { ReportFinding, ReportMeta, ReportPrecheck, ReviewRecord } from '@/lib/types'
 
 /**
- * Reports are a real executor run: a precheck first counts what would land.
- * Unverified conclusions are only allowed as candidates, so a report that writes
- * them confirmed fails validation — the operator gets one chance to review them
- * first, but the precheck is advisory and never blocks the run (D100).
+ * The standing caveat on this page. 4.1b narrowed the deliverable to four things
+ * per conclusion — description, reproduction, evidence files and the review
+ * record — and left the outline, grading and delivery shape deliberately open.
+ * Saying that is part of the product: an operator must not read a list of report
+ * rows as a finished report format.
+ */
+export const UNFINISHED_REPORT_NOTE =
+  '报告功能未完善：当前仅输出每条漏洞的描述、复现方式、证据文件与核验记录，章节体例、严重度与交付形态仍在收窄中'
+
+/**
+ * Reports are a real executor run: a precheck first counts what would land and
+ * whether the evidence behind it is intact. A report is legal either way (D100);
+ * the precheck is advisory and the evidence problems are the blocking part.
  *
  * The page is one list: every row is a generated report (id, what it found, when,
  * validation checks), and the single primary action is "生成报告". The empty
  * state explains the generate flow instead of leaving a blank panel.
  *
- * The precheck is also the entry to the trace: 报告 → 结论行的事实 id →
- * 断言版本与原始证据. Its `unreported` / `unreadable` / `uncounted` lists are shown
- * as named rows (never folded into 0), and a precheck read that fails stops at
- * 「预检不可用」 with an explicit retry / proceed choice instead of generating.
+ * A preview renders only what a finding row carries (description, reproduction,
+ * evidence files, the assertion's review record). It never grades, ranks or
+ * invents a missing value; the report itself has no confirmed/candidate state.
  *
  * One open preview is a record too (`?report=<id>`), so the trace's way back
  * lands on the report the operator was reading, not on the bare list.
  */
 export function Reports({
-  onGoVerify,
   onOpenFact,
 }: {
-  onGoVerify?: () => void
   /** Open one fact's claim/review/evidence panel (the trace's second hop). */
   onOpenFact?: (factID: string) => void
 } = {}) {
@@ -88,9 +87,6 @@ export function Reports({
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   const location = useConsoleLocation()
-  // Non-zero means the precheck found unverified conclusions and the confirm
-  // dialog is open.
-  const [unverified, setUnverified] = useState(0)
   // The reason a precheck read failed. Kept apart from the generic poll error:
   // this one stops generation until the operator chooses retry or proceed.
   const [precheckIssue, setPrecheckIssue] = useState('')
@@ -163,10 +159,6 @@ export function Reports({
         setEvidenceIssue(problems)
         return
       }
-      if (verdict.precheck.unverified > 0 && !verdict.precheck.reviews_disabled) {
-        setUnverified(verdict.precheck.unverified)
-        return
-      }
       await queueReport()
     } finally {
       queueLock.current = false
@@ -204,6 +196,12 @@ export function Reports({
         </Button>
       }
     >
+      {/* The page never presents the current entries as a finished report
+          format: the notice is standing (not dismissible) and repeated in the
+          preview header below, so a `?report=` deep link sees it too. */}
+      <div data-testid="report-unfinished" className="mb-3">
+        <Callout tone="warning">{UNFINISHED_REPORT_NOTE}</Callout>
+      </div>
       {(generating || pendingReport) && (
         <Callout className="mb-3">
           <span role="status">{generating ? '报告生成中，完成后会自动出现在下方。' : '已排队，正在等待报告运行。'}</span>
@@ -233,7 +231,7 @@ export function Reports({
         <Callout tone="destructive" className="mb-3" data-testid="evidence-precheck">
           <div className="font-medium">证据不完整，报告不能生成</div>
           <p className="mt-1 text-[12px] leading-relaxed">
-            生成前的完整校验找到 {evidenceIssue.length} 处证据问题。最终生成会因同样原因拒绝；补回原件，或把对应事实判为不成立（review reject）后再生成。
+            生成前的完整校验找到 {evidenceIssue.length} 处证据问题。最终生成会因同样原因拒绝；补回原件，或撤回对应事实后再生成。
           </p>
           <ul className="mt-2 space-y-1.5 text-[12px] leading-5">
             {evidenceIssue.map((issue) => (
@@ -264,7 +262,7 @@ export function Reports({
         <Callout tone="warning" className="mb-3" data-testid="precheck-unavailable">
           <div className="font-medium">预检不可用</div>
           <p className="mt-1 text-[12px] leading-relaxed">
-            没读到这次的预检（{precheckIssue}）。因此不知道哪些结论未复核、哪些已复核事实还没进过报告。
+            没读到这次的预检（{precheckIssue}）。因此不知道哪些结论会进报告、证据是否完整。
             生成前可以重试；也可以明知缺这份检查继续。
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
@@ -275,7 +273,7 @@ export function Reports({
               size="xs"
               variant="outline"
               disabled={busy}
-              title="不读预检直接排队一次报告运行；未复核结论仍只能作为 candidate"
+              title="不读预检直接排队一次报告运行；证据完整性仍由生成流程自己校验"
               onClick={() => { setPrecheckIssue(''); void queueReport() }}
             >
               仍要生成
@@ -321,14 +319,6 @@ export function Reports({
                 <span className="text-ink-3">可入报告</span>
                 <b className="saker-nums font-mono font-semibold text-ink">{fmtInt(verdict.precheck.reportable)}</b>
               </span>
-              <span className="inline-flex items-baseline gap-1.5">
-                <span className="text-ink-3">{progress.data?.reviews_disabled ? '未复核（复核关闭）' : '未复核'}</span>
-                <b className="saker-nums font-mono font-semibold text-ink">{fmtInt(verdict.precheck.unverified)}</b>
-              </span>
-              <span className="inline-flex items-baseline gap-1.5">
-                <span className="text-ink-3">已否决</span>
-                <b className="saker-nums font-mono font-semibold text-ink">{fmtInt(verdict.precheck.rejected)}</b>
-              </span>
               {(verdict.precheck.withdrawn ?? 0) > 0 && (
                 <span className="inline-flex items-baseline gap-1.5">
                   <span className="text-ink-3">已撤回</span>
@@ -343,7 +333,7 @@ export function Reports({
               </p>
             ) : unreported.total === 0 ? (
               <p className="text-[12px] leading-relaxed text-ink-3" data-testid="unreported-empty">
-                已复核的结论都进过一份通过校验的报告。
+                活跃的结论都进过一份通过校验的报告。
               </p>
             ) : (
               <details className="group rounded-lg border border-hairline" data-testid="unreported-list">
@@ -417,7 +407,7 @@ export function Reports({
           <EmptyState
             icon={FileText}
             title="还没有报告"
-            description="点右上角「生成报告」：先检查未复核结论，确认后排队一次独立的报告撰写运行（不依赖指挥官或执行者），写完才出现在这里；生成前可先完成复核。"
+            description="点右上角「生成报告」：确认后排队一次独立的报告撰写运行（不依赖指挥官或执行者），写完才出现在这里。"
           />
         )}
 
@@ -525,16 +515,6 @@ export function Reports({
         onOpenChange={(o) => !o && showReport(null, true)}
         onOpenFact={onOpenFact}
       />
-
-      {unverified > 0 && (
-        <UnverifiedDialog
-          count={unverified}
-          onClose={() => setUnverified(0)}
-          onGoVerify={onGoVerify}
-          onStillGenerate={() => { setUnverified(0); void queueReport() }}
-          onOpenFact={onOpenFact}
-        />
-      )}
     </Page>
   )
 }
@@ -563,92 +543,6 @@ function FactRef({ id, onOpenFact }: { id: string; onOpenFact?: (id: string) => 
 }
 
 /**
- * The unverified gate, now with the facts it is talking about. The precheck only
- * counts them (the count is what the gate is based on); the list is read from
- * the same ledger filter the 漏洞 page uses, so a name and a fact link are
- * available without changing the precheck contract.
- */
-function UnverifiedDialog({
-  count,
-  onClose,
-  onGoVerify,
-  onStillGenerate,
-  onOpenFact,
-}: {
-  count: number
-  onClose: () => void
-  onGoVerify?: () => void
-  onStillGenerate: () => void
-  onOpenFact?: (id: string) => void
-}) {
-  const facts = useLoad<Fact[]>(async () => {
-    const [vuln, cred] = await Promise.all([
-      api.factsPage({ status: 'unverified', kind: 'vuln', limit: 200 }),
-      api.factsPage({ status: 'unverified', kind: 'cred', limit: 200 }),
-    ])
-    return [...(vuln.facts ?? []), ...(cred.facts ?? [])]
-  }, [])
-  const listed = facts.data?.length ?? 0
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-lg">
-        <DialogHeader>
-          <DialogTitle>还有 {count} 条结论未复核</DialogTitle>
-          <DialogDescription>
-            未复核的结论在报告中只能作为 candidate，写成 confirmed 会被校验拒绝。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="max-h-64 overflow-y-auto rounded-lg border border-hairline" data-testid="unverified-facts">
-          {facts.error ? (
-            <p className="px-3 py-2.5 text-[12px] leading-relaxed text-ink-3">
-              读不到未复核结论的清单：{facts.error}。下面的选择仍然可用。
-            </p>
-          ) : !facts.data ? (
-            <p className="px-3 py-2.5 text-[12px] text-ink-3" role="status">正在读取未复核结论…</p>
-          ) : listed === 0 ? (
-            <p className="px-3 py-2.5 text-[12px] leading-relaxed text-ink-3">
-              清单里没有未复核的漏洞/凭据结论（可能刚被复核）。预检计数是 {count}。
-            </p>
-          ) : (
-            <ul className="divide-y divide-hairline/70" aria-label="未复核结论">
-              {facts.data.map((fact) => (
-                <li key={fact.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-2 text-[12px] leading-5">
-                  <Badge size="sm" variant="muted">{fact.kind}</Badge>
-                  <span className="saker-break min-w-0 flex-1 text-ink">{fact.title || fact.summary || '（没有标题）'}</span>
-                  <FactRef id={fact.id} onOpenFact={onOpenFact} />
-                </li>
-              ))}
-            </ul>
-          )}
-          {listed > 0 && listed !== count && (
-            <p className="border-t border-hairline px-3 py-1.5 text-[11px] text-ink-3">
-              预检计数 {count} 条，这里列出 {listed} 条（漏洞/凭据两类，各最多 200 条）。
-            </p>
-          )}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            variant="outline"
-            disabled={!onGoVerify}
-            title={onGoVerify ? '去漏洞页复核这些结论，再回来生成' : '当前页面没有复核入口'}
-            onClick={() => {
-              onClose()
-              onGoVerify?.()
-            }}
-          >
-            先去复核
-          </Button>
-          <Button onClick={onStillGenerate}>仍然生成</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-/**
  * A report body either arrives as markdown or as the server's reason for
  * withholding it. 409 is the delivery gate (still generating, checks failed,
  * ledger moved since generation) — reading it as a transport failure would hide
@@ -671,6 +565,11 @@ function ReportSheet({
         <SheetHeader className="shrink-0 space-y-2 border-b border-hairline px-5 py-4 pr-12 text-left">
           <div className="saker-eyebrow">报告预览</div>
           <SheetTitle className="saker-break font-mono text-[15px] leading-6">{report?.id}</SheetTitle>
+          {/* The same caveat as the page header: a `?report=` deep link opens
+              straight into this sheet, so the notice has to travel with it. */}
+          <div data-testid="report-unfinished-preview" className="text-left">
+            <Callout tone="warning">{UNFINISHED_REPORT_NOTE}</Callout>
+          </div>
           {report && (
             <>
               <div className="flex flex-wrap items-center gap-2">
@@ -735,14 +634,6 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
     () => report.status === 'ready' ? api.reportFindings(report.id) : Promise.resolve([]),
     [report.id, report.status],
   )
-  const tally = useMemo(
-    () => tallyFindingSeverities(findings.data ?? []).filter((t) => t.count > 0 || t.tier !== 'unlabelled'),
-    [findings.data],
-  )
-  const gradedFindings = useMemo(
-    () => (findings.data ?? []).filter((f) => f.severity || f.verdict === 'confirmed'),
-    [findings.data],
-  )
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -791,36 +682,25 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
         {doc.data?.text && (
           <div className="space-y-4">
             {report.status === 'ready' && (findings.data?.length ?? 0) > 0 && (
-              <section className="space-y-2" aria-label="报告分级">
+              <section className="space-y-2" aria-label="报告条目">
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                  <h3 className="saker-section-title">分级</h3>
-                  {tally.map((t) => (
-                    <span key={t.tier} className="inline-flex items-baseline gap-1 text-[12px]">
-                      <span className="text-ink-3">{t.label}</span>
-                      <span className="saker-nums font-mono font-medium text-ink">{t.count}</span>
-                    </span>
-                  ))}
+                  <h3 className="saker-section-title">条目</h3>
+                  <span className="saker-nums font-mono text-[11px] text-ink-3">{findings.data?.length ?? 0} 条</span>
+                  <span className="text-[11px] text-ink-3">描述 · 复现方式 · 证据文件 · 核验记录</span>
                 </div>
-                <ul className="space-y-1">
-                  {gradedFindings.map((f, i) => (
-                    <li key={f.fact || i} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5">
-                      <Badge size="sm" variant={severityVariant(f.severity)}>
-                        {f.severity ? severityLabel(f.severity) : '未标注'}
-                      </Badge>
-                      <span className="saker-break min-w-0 flex-1 text-ink">{f.title || f.fact}</span>
-                      {/* The conclusion's own fact id: without it a finding is a
-                          title with no ledger row behind it (the trace's ①). */}
-                      {f.fact && <FactRef id={f.fact} onOpenFact={onOpenFact} />}
-                      <span className="shrink-0 font-mono text-[11px] text-ink-3">{f.verdict}</span>
-                      <span className="shrink-0 text-[11px] text-ink-3">
-                        {f.fact_claim_version ? `断言 v${f.fact_claim_version}` : '断言版本未知'}
-                      </span>
-                    </li>
+                <ul className="space-y-2">
+                  {(findings.data ?? []).map((finding, index) => (
+                    <ReportFindingItem
+                      key={finding.fact || index}
+                      finding={finding}
+                      reportID={report.id}
+                      onOpenFact={onOpenFact}
+                    />
                   ))}
                 </ul>
                 {findings.error && (
                   <p className="text-[11px] leading-relaxed text-ink-3">
-                    分级明细读取失败（{findings.error}）；正文仍按上面显示。
+                    条目明细读取失败（{findings.error}）；正文仍按上面显示。
                   </p>
                 )}
               </section>
@@ -831,4 +711,106 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
       </div>
     </ScrollArea>
   )
+}
+
+/**
+ * One report row, rendered as the narrowed deliverable: description, how to
+ * reproduce it, the evidence files the report copied, and the assertion's review
+ * record. No grade, no confirmed/candidate state, no filled-in default — a
+ * missing field says it is missing instead of inventing one.
+ */
+function ReportFindingItem({
+  finding,
+  reportID,
+  onOpenFact,
+}: {
+  finding: ReportFinding
+  reportID: string
+  onOpenFact?: (id: string) => void
+}) {
+  const evidence = finding.evidence ?? []
+  const review = finding.review
+  return (
+    <li className="rounded-lg border border-hairline px-3 py-2.5" data-testid="report-finding">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="saker-break min-w-0 flex-1 text-[12.5px] font-medium leading-5 text-ink">
+          {finding.title || finding.fact || '（没有标题）'}
+        </span>
+        {/* The conclusion's own fact id: without it a finding is a title with no
+            ledger row behind it (the trace's ①). */}
+        {finding.fact && <FactRef id={finding.fact} onOpenFact={onOpenFact} />}
+        <span className="shrink-0 text-[11px] text-ink-3">
+          {finding.fact_claim_version ? `断言 v${finding.fact_claim_version}` : '断言版本未知'}
+        </span>
+      </div>
+      <dl className="mt-1.5 space-y-1 text-[12px] leading-5">
+        <div className="flex flex-wrap gap-x-2">
+          <dt className="shrink-0 text-ink-3">描述</dt>
+          <dd className="saker-break min-w-0 flex-1 text-ink-2">{finding.description || '（未写描述）'}</dd>
+        </div>
+        <div className="flex flex-wrap gap-x-2">
+          <dt className="shrink-0 text-ink-3">复现方式</dt>
+          <dd className="saker-break min-w-0 flex-1 text-ink-2">{finding.reproduction || '（未写复现方式）'}</dd>
+        </div>
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <dt className="shrink-0 text-ink-3">证据文件</dt>
+          <dd className="min-w-0 flex-1">
+            {evidence.length === 0 ? (
+              <span className="text-ink-3">（没有引用证据文件）</span>
+            ) : (
+              <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                {evidence.map((path) => (
+                  <a
+                    key={path}
+                    className="saker-break inline-flex items-center gap-1 font-mono text-[11px] text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    href={api.reportFileURL(reportID, path)}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={path}
+                  >
+                    <FileText className="h-3 w-3" /> {evidenceFileName(path)}
+                  </a>
+                ))}
+              </span>
+            )}
+          </dd>
+        </div>
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <dt className="shrink-0 text-ink-3">核验记录</dt>
+          <dd className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1">
+            {review ? (
+              <>
+                <StatusIndicator compact status={statusKind(review.verdict)} label={reviewVerdictWord(review)} />
+                <span className="saker-nums font-mono text-[11px] text-ink-3">{fmtTime(review.at)}</span>
+                <span className="text-[11px] text-ink-3">
+                  {review.claim_version ? `断言 v${review.claim_version}` : '断言版本未记录'}
+                </span>
+                {review.verifier_run && (
+                  <span className="saker-break font-mono text-[11px] text-ink-3">运行 {review.verifier_run}</span>
+                )}
+                {review.by && <span className="text-[11px] text-ink-3">由 {review.by}</span>}
+                {review.notes && (
+                  <span className="saker-break basis-full text-[11px] leading-relaxed text-ink-3">{review.notes}</span>
+                )}
+              </>
+            ) : (
+              <span className="text-ink-3">尚无核验记录</span>
+            )}
+          </dd>
+        </div>
+      </dl>
+    </li>
+  )
+}
+
+/** The verdict stays a word (`pass` / `needs_evidence` / `reject`): the badge
+ *  adds the operator-facing translation but never replaces the recorded value. */
+function reviewVerdictWord(review: ReviewRecord): string {
+  return `${review.verdict}（${statusLabel(review.verdict)}）`
+}
+
+/** Evidence paths are report-relative (`evidence/<id>-<name>`); the link keeps
+ *  the whole path in `title` while the label shows the file name. */
+function evidenceFileName(path: string): string {
+  return path.split('/').filter(Boolean).pop() ?? path
 }

@@ -27,15 +27,14 @@ func TestCommanderRoundPromptStatesTheRoleFirst(t *testing.T) {
 	// The intent definition must survive a compacted or resumed session in
 	// either review mode, even when the earlier skill turn is gone.
 	for name, prompt := range map[string]string{
-		"round":      p,
-		"handoff":    h,
-		"reviewsOff": CommanderRoundPrompt(board.View{}, "笔记", "", ContextStatus{}, RoundContext{ReviewsOff: true}),
+		"round":   p,
+		"handoff": h,
 	} {
 		// 图谱直接展示已保存的意图，续轮也要明确正文语言。
 		if !strings.Contains(prompt, "意图标题、说明和验收标准用简体中文撰写，通过接口保存时同样适用") {
 			t.Errorf("%s prompt is missing the Simplified Chinese requirement for intent fields", name)
 		}
-		if !strings.Contains(prompt, "意图是下一步交给执行者做的事") {
+		if !strings.Contains(prompt, "意图是交给执行者的下一步") {
 			t.Fatalf("%s prompt lost the intent handoff definition:\n%s", name, prompt)
 		}
 	}
@@ -47,7 +46,8 @@ func TestCommanderDispatchFieldsDescribeNextActionAndAcceptance(t *testing.T) {
 	p := CommanderRoundPrompt(board.View{}, "笔记", "", ContextStatus{}, RoundContext{})
 	for _, want := range []string{
 		"意图标题写这一步的动作",
-		"验收标准写怎样判断这一步完成",
+		"`eval`（验收标准）可选",
+		"填了启用评估器，空则不评估、执行者自判收手",
 		"具体打法留给执行者",
 		"只有操作员明确要求某种做法时，才把它写进细节与约束",
 	} {
@@ -78,7 +78,7 @@ func TestCommanderRoundPromptBoardIsTheSummaryLayer(t *testing.T) {
 			ID: "in_x", Title: "在跑的意图", Status: "running", Summary: long,
 		}},
 		RecentFacts: []board.Item{{
-			ID: "f_x", Title: "一条事实", Status: "verified", Summary: long,
+			ID: "f_x", Title: "一条事实", Summary: long,
 		}},
 	}
 
@@ -97,28 +97,84 @@ func TestCommanderRoundPromptBoardIsTheSummaryLayer(t *testing.T) {
 	}
 }
 
-// In review-off rounds, visibility and admission remain separate. A visible
-// fact may still be ineligible, so the prompt points to its readiness result.
-func TestCommanderIdentitySeparatesReviewVisibilityFromAdmission(t *testing.T) {
-	off := commanderIdentityFor(true)
-	if strings.Contains(off, "等复核结果再派下游") || strings.Contains(off, "不会进入你的决策上下文") {
-		t.Fatalf("review-off identity still tells the commander to wait: %q", off)
+// "只更新笔记" used to be one of the round's named decisions, and a real round
+// did exactly that — 82 note rewrites in 129 rounds, 20 of them with no other
+// action. The note has two readers (the next session after a handoff, the first
+// round after a compaction); the prompt must say that instead of offering note
+// maintenance as a decision, and a decision-free round must be a normal
+// outcome. The handoff round's rewrite-everything contract is unchanged.
+func TestNonHandoffRoundDropsNoteOnlyDecision(t *testing.T) {
+	p := CommanderRoundPrompt(board.View{}, "", "", ContextStatus{}, RoundContext{})
+	if strings.Contains(p, "只更新笔记") {
+		t.Fatalf("non-handoff round still offers note-only as a decision:\n%s", p)
 	}
 	for _, want := range []string{
-		"board 的 recent_facts 展示未核验事实的标题与摘要，并保留核验状态",
-		"必要前提的准入结果与阻塞原因见 readiness",
+		"没有需要做的决定时，本轮可以不做动作",
+		"笔记是写给交接后的新会话和压缩后的第一轮的。",
+		"会话记忆还在时，账本和 board 已经承载事实与状态",
+		"每次重写的全文会留在本会话之后每一轮的上下文里",
 	} {
-		if !strings.Contains(off, want) {
-			t.Errorf("review-off identity missing %q", want)
+		if !strings.Contains(p, want) {
+			t.Fatalf("non-handoff round missing the note's purpose (%q):\n%s", want, p)
 		}
 	}
-	if strings.Contains(off, "只有 withdrawn / rejected 不可用") {
-		t.Error("review-off identity gives a narrower exclusion list than readiness")
+	// The purpose paragraph states facts and costs; it does not prescribe when
+	// to write.
+	if strings.Contains(p, "才更新笔记") {
+		t.Fatalf("note purpose paragraph is prescriptive:\n%s", p)
 	}
-	if !strings.Contains(off, "按操作员明确要求代办目标变更时，保留该条消息的出处") {
-		t.Error("review-off identity omits the operator's role in goal changes")
+	// Near the handoff line the guidance is about the judgement, not about
+	// jotting facts down as they arrive. Between the warn line (80%) and the
+	// handoff line (85%) is the only window this branch renders in.
+	near := CommanderRoundPrompt(board.View{}, "", "", ContextStatus{Used: 104860, Window: 128000}, RoundContext{Resume: true})
+	if strings.Contains(near, "随手写进笔记") {
+		t.Fatalf("pre-handoff guidance still says to jot facts into the note:\n%s", near)
 	}
-	if commanderIdentityFor(false) != commanderIdentityBase {
-		t.Fatal("review-on identity changed")
+	if !strings.Contains(near, "交接前只需保证笔记里有当前的判断") {
+		t.Fatalf("pre-handoff guidance lost the judgement-only wording:\n%s", near)
+	}
+}
+
+// The prompt must speak the recorded vocabulary only: a fact has no verification
+// state, so the identity paragraph must not offer unverified/verified/rejected as
+// something the commander should track or wait on. Visibility stays honest: the
+// board shows active fact titles and summaries, and readiness carries the current
+// recorded state (withdrawn / missing) when the commander needs it.
+func TestCommanderIdentityUsesRecordedVocabulary(t *testing.T) {
+	id := commanderIdentityBase
+	if strings.Contains(id, "等复核结果再派下游") || strings.Contains(id, "不会进入你的决策上下文") {
+		t.Fatalf("commander identity still tells the commander to wait: %q", id)
+	}
+	for _, want := range []string{
+		"board 的 recent_facts 展示事实的标题与摘要",
+		"现状见 `GET /api/intents/{id}/readiness`",
+		"已撤回的事实不能挂载",
+	} {
+		if !strings.Contains(id, want) {
+			t.Errorf("commander identity missing %q", want)
+		}
+	}
+	// The deleted status vocabulary must not leak back into the prompt: the
+	// ledger has no such state to read.
+	for _, banned := range []string{"unverified", "verified", "rejected", "未核验", "已核验", "已否定"} {
+		if strings.Contains(id, banned) {
+			t.Errorf("commander identity still names the removed review state %q: %q", banned, id)
+		}
+	}
+	if !strings.Contains(id, "按操作员明确要求代办目标变更时，保留该条消息的出处") {
+		t.Error("commander identity omits the operator's role in goal changes")
+	}
+}
+
+// continue rebuilds the task book from the intent body, so its goal and eval
+// stay the original ones; a new scope needs a new intent. The identity is the
+// one input that always arrives, including after compaction and handoff, so the
+// anchor lives there as well as in the skill.
+func TestCommanderRoundPinsContinueToTheSameIntent(t *testing.T) {
+	p := CommanderRoundPrompt(board.View{}, "", "", ContextStatus{}, RoundContext{})
+	for _, want := range []string{"continue 只续原意图", "新范围另立意图"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("commander prompt lost continue scope anchor %q:\n%s", want, p)
+		}
 	}
 }

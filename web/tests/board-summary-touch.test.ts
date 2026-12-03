@@ -1,7 +1,7 @@
 // 账本计数面板的展开路径。
 //
 // 用户环境是 Firefox + 触屏：那里一次 tap 可能不送 `click`，也可能送两次（被当成双击），
-// 所以「按下即开、随后的 click 忽略」是主要路径，CSS 的 hover/focus-within 是补充。
+// 所以触摸按下即开，随后的 click 忽略。
 // 断言：touch pointerdown 打开、紧随的两次 click 不把它关掉、鼠标 click 正常开合、
 // Esc 收起且下一次聚焦恢复、五行真数据 + sr-only「快照已载 …」常在。
 import { before, test } from 'node:test'
@@ -65,6 +65,7 @@ function mount(): ReactTestRenderer {
 const panelClass = (renderer: ReactTestRenderer) =>
   String(renderer.root.findByProps({ 'data-testid': 'board-counts-panel' }).props.className)
 const trigger = (renderer: ReactTestRenderer) => renderer.root.findByType('button')
+const wrapper = (renderer: ReactTestRenderer) => renderer.root.findByProps({ 'data-testid': 'board-counts' })
 
 test('a touch pointerdown opens the panel and the clicks that follow do not close it', () => {
   const renderer = mount()
@@ -75,7 +76,7 @@ test('a touch pointerdown opens the panel and the clicks that follow do not clos
   })
   assert.match(panelClass(renderer), /\bopacity-100\b/, 'the touch press must open the panel')
   assert.doesNotMatch(panelClass(renderer), /\bopacity-0\b/)
-  // No fabricated expanded state: the panel can also be revealed by CSS hover/focus,
+  // No fabricated expanded state: the panel can also be revealed by CSS focus,
   // so `aria-expanded` would be false while it is visibly open.
   assert.equal(trigger(renderer).props['aria-expanded'], undefined)
 
@@ -92,24 +93,34 @@ test('a touch pointerdown opens the panel and the clicks that follow do not clos
 test('a mouse click toggles the panel, and CSS focus-within is wired as a second path', () => {
   const renderer = mount()
   assert.match(panelClass(renderer), /group-focus-within:opacity-100/)
-  assert.match(panelClass(renderer), /group-hover:opacity-100/)
 
   act(() => {
     trigger(renderer).props.onClick({})
   })
   assert.match(panelClass(renderer), /\bopacity-100\b/, 'a mouse click opens it')
 
-  // Wait out the touch guard so this second click counts as a mouse click.
-  const realNow = Date.now
-  Date.now = () => realNow() + 5000
-  try {
-    act(() => {
-      trigger(renderer).props.onClick({})
-    })
-  } finally {
-    Date.now = realNow
-  }
-  assert.match(panelClass(renderer), /\bopacity-0\b/, 'a second mouse click closes it')
+  act(() => {
+    trigger(renderer).props.onClick({})
+  })
+  assert.match(panelClass(renderer), /pointer-events-none opacity-0$/, 'a second click also overrides focus')
+})
+
+test('the mouse can reveal the ledger again after clicking outside or pressing Escape', () => {
+  // Dismissal previously disabled CSS hover until the trigger received focus.
+  const renderer = mount()
+  const mouse = { pointerType: 'mouse' }
+  act(() => dispatch('pointerdown', {}))
+  act(() => wrapper(renderer).props.onPointerEnter({ pointerType: 'touch' }))
+  assert.match(panelClass(renderer), /pointer-events-none opacity-0$/, 'touch movement does not open the panel')
+  act(() => wrapper(renderer).props.onPointerEnter(mouse))
+  assert.match(panelClass(renderer), /\bopacity-100\b/)
+  act(() => dispatch('keydown', { key: 'Escape' }))
+  assert.match(panelClass(renderer), /pointer-events-none opacity-0$/)
+  act(() => wrapper(renderer).props.onPointerLeave(mouse))
+  act(() => wrapper(renderer).props.onPointerEnter(mouse))
+  assert.match(panelClass(renderer), /\bopacity-100\b/)
+  act(() => wrapper(renderer).props.onPointerLeave(mouse))
+  assert.match(panelClass(renderer), /\bopacity-0\b/)
 })
 
 test('Escape suppresses the panel and the next focus brings it back', () => {

@@ -30,7 +30,6 @@ before(async () => {
   api.children = async () => []
   api.intentUsage = async () => null
   api.intentReadiness = async () => null
-  api.premisePolicy = async () => ({ premise_policy: 'verified_only', effective: 'verified_only' })
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: { location: { pathname: '/p/fixture/', search: '', hash: '' }, setInterval, clearInterval },

@@ -8,7 +8,6 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"sort"
 	"strings"
@@ -50,12 +49,6 @@ type DB struct {
 	// restart with the rest of the project, but they are not facts: board,
 	// report, review and coverage never read this field.
 	Messages []model.Message `json:"messages,omitempty"`
-	// Proposals are executors' structured suggestions for a next intent waiting
-	// for a commander/operator decision. They are control state in the same
-	// snapshot (decisions and the intent they create must commit atomically),
-	// not observations: newsKind/reportKind/ContentHash/board/report never read
-	// this field. Version history keeps every transition.
-	Proposals []model.Proposal `json:"proposals,omitempty"`
 	// MessageSeq is the read cursor's high-water mark. It is stored instead of
 	// derived from the rows because a withdrawn or swept message is deleted: a
 	// maximum over the surviving rows would rewind and a reader's `after`
@@ -69,17 +62,18 @@ type DB struct {
 }
 
 type Store struct {
-	sqlite         *sqliteBackend
-	records        map[string]record
-	recordKinds    map[string]map[string]record
-	readCacheMu    sync.Mutex
-	readCache      map[uint64]cachedRead
-	readCacheOrder []uint64
-	readCacheBytes int
-	readEpoch      string
-	mu             sync.RWMutex
-	path           string
-	db             DB
+	liveRunObservations map[string]*model.RunObservation
+	sqlite              *sqliteBackend
+	records             map[string]record
+	recordKinds         map[string]map[string]record
+	readCacheMu         sync.Mutex
+	readCache           map[uint64]cachedRead
+	readCacheOrder      []uint64
+	readCacheBytes      int
+	readEpoch           string
+	mu                  sync.RWMutex
+	path                string
+	db                  DB
 	// rev counts durable writes. It is the decider's "the world changed" signal
 	// for edits no count can see: a fact's title/doc/summary rewritten, a ref
 	// added, a row changed while it sat outside the board's top-N (D79). Live
@@ -95,12 +89,10 @@ type Store struct {
 	// mirror vulnerabilities into the global library; the store itself stays
 	// project-scoped and knows nothing about the library.
 	onFact func(model.Fact, []string)
-	// changeReason/changeReasonIDs label the version-journal entries of one
-	// transaction: dependency propagation has to say which rows lost their
-	// backing and to which premise. They are set only across a single flush (see
-	// flushFactChangesLocked) and never survive it.
-	changeReason    string
-	changeReasonIDs map[string]bool
+	// onReview is called after a review record is appended, outside the lock.
+	// Reviews no longer change the fact, so the mirror needs its own hook to keep
+	// the library's review history current.
+	onReview func(model.Fact, model.Review)
 }
 
 // OnFact registers a mirror hook. It runs with the store unlocked, after the
@@ -108,6 +100,14 @@ type Store struct {
 func (s *Store) OnFact(fn func(model.Fact, []string)) {
 	s.mu.Lock()
 	s.onFact = fn
+	s.mu.Unlock()
+}
+
+// OnReview registers the review mirror hook. Like OnFact it runs with the store
+// unlocked, after the record is durable.
+func (s *Store) OnReview(fn func(model.Fact, model.Review)) {
+	s.mu.Lock()
+	s.onReview = fn
 	s.mu.Unlock()
 }
 
@@ -130,17 +130,14 @@ func (s *Store) evidenceURIsLocked(ids []string) []string {
 	return out
 }
 
-// schemaVersion identifies the layout this build writes once it uses the
-// proposal rows; schemaMinReadable is the oldest layout it can still read.
-//
-// 13 and 14 are the same physical ledger: the proposal feature added a row kind
-// and a JSON field, not DDL, so a project that never wrote a proposal is read by
-// either build. A newer layout is refused outright — reading rows this build does
-// not understand would be a guess, and a refusal is what stops a downgrade from
-// looking like success.
-const schemaVersion = 14
+// schemaVersion is the ledger layout this build writes; schemaMinReadable is
+// the oldest layout it accepts. From schema 18 on, the ledger no longer has
+// proposal rows: an executor's next step is a pending intent registered through
+// the intent path. Schema 17 ledgers may still contain proposal rows the new
+// code must not reinterpret, so they are refused rather than migrated.
+const schemaVersion = 18
 
-const schemaMinReadable = 13
+const schemaMinReadable = 18
 
 // CurrentSchemaVersion is the layout this build writes and accepts. It is
 // exported for fixtures that build a ledger snapshot directly: a hard-coded
@@ -221,11 +218,8 @@ func (s *Store) CreateIntent(in model.Intent) (model.Intent, error) {
 	return created, s.flush("intent")
 }
 
-// createIntentLocked is the one intent-creation path, shared by CreateIntent and
-// DecideProposal. An approval must write the pending intent and the decision in
-// a single flush: a crash between two transactions would leave "approved with
-// no intent" (or an intent nobody decided). Caller holds the write lock and is
-// responsible for flushing the kinds it touched.
+// createIntentLocked is the one intent-creation path. Caller holds the write
+// lock and is responsible for flushing the kinds it touched.
 func (s *Store) createIntentLocked(in model.Intent) (model.Intent, error) {
 	if err := s.applyInitialContextLocked(&in); err != nil {
 		return model.Intent{}, err
@@ -262,46 +256,6 @@ func (s *Store) GetIntent(id string) (model.Intent, bool) {
 	return model.Intent{}, false
 }
 
-// ClaimIntent atomically moves pending -> claimed. It is the only concurrency
-// guard in v0: no lease, no expiry, no version. A dead worker is recovered by
-// the watchdog resetting the intent to pending.
-//
-// A claim is also the end of an abort marking. Aborted describes how the run
-// that was just cancelled should settle (failed, so a parent's wait unblocks);
-// it is not a property of the direction forever. Keeping it sticky made every
-// later cancellation of that direction settle as failed+Hold, so after one
-// worker kill / subtree cancel a retried direction could never be steered
-// again: steer cancels the run and waits for pending, and the stale flag sent
-// it to failed instead. Every deliberate start path (run, retry, continue,
-// wake) goes through this claim; the scheduler skips held intents, so a
-// cancelled subtree cannot restart itself this way.
-func (s *Store) ClaimIntent(id, by string, owner ...string) (model.Intent, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.db.Intents {
-		in := &s.db.Intents[i]
-		if in.ID != id {
-			continue
-		}
-		if in.Status != model.StatusPending && in.Status != model.StatusFailed && in.Status != model.StatusReviewFailed {
-			return detachIntent(*in), false, nil
-		}
-		if !handoffOwnerMatches(in, firstOwner(owner)) {
-			return detachIntent(*in), false, ErrHandoffConflict
-		}
-		in.Status = model.StatusClaimed
-		in.ClaimedBy = by
-		in.Hold = false
-		in.HeldBy, in.HoldReason = "", ""
-		in.HandoffOperation = ""
-		in.Aborted = false
-		in.Attempts++
-		in.UpdatedAt = time.Now()
-		return detachIntent(*in), true, s.flush("intent")
-	}
-	return model.Intent{}, false, fmt.Errorf("intent %s not found", id)
-}
-
 // ReopenIntent moves a parked intent back to pending. Re-opening is explicit:
 // a park is a decision, so undoing it is one too (docs/06, D9).
 func (s *Store) ReopenIntent(id string) (model.Intent, error) {
@@ -320,8 +274,7 @@ func (s *Store) ReopenIntent(id string) (model.Intent, error) {
 		in.ParkedPremiseFactIDs = nil
 		in.ParkedPremiseClaims = nil
 		in.ParkedAt = nil
-		in.Hold = false
-		in.HeldBy, in.HoldReason = "", ""
+		in.StoppedBy, in.StoppedReason = "", ""
 		// Reopening puts the direction back on the queue: a completion that a
 		// previous turn declared is history now, not the current state.
 		in.ClearDoneDeclared()
@@ -358,13 +311,13 @@ func (s *Store) UpdateIntentIfCurrent(id, status, runID string, fn func(*model.I
 	return s.updateIntentIfCurrent(id, status, runID, nil, fn)
 }
 
-// UpdateIntentIfHeld is UpdateIntentIfCurrent plus the hold state the caller
-// inspected. A concurrent operator/commander stop changes Hold/HeldBy without
-// touching status or runID; a restart that read the old row must not overwrite
-// that decision. An unmatched hold is a lost CAS, not an error.
-func (s *Store) UpdateIntentIfHeld(id, status, runID string, hold bool, heldBy string, fn func(*model.Intent)) (model.Intent, bool, error) {
+// UpdateIntentIfStopped is UpdateIntentIfCurrent plus the stop actor the caller
+// inspected. A concurrent stop changes StoppedBy/StoppedReason without touching
+// status or runID; a settle that read the old row must not overwrite that
+// decision. Unmatched stop fields are a lost CAS, not an error.
+func (s *Store) UpdateIntentIfStopped(id, status, runID, stoppedBy string, fn func(*model.Intent)) (model.Intent, bool, error) {
 	return s.updateIntentIfCurrent(id, status, runID, func(in *model.Intent) bool {
-		return in.Hold == hold && in.HeldBy == heldBy
+		return in.StoppedBy == stoppedBy
 	}, fn)
 }
 
@@ -431,39 +384,23 @@ func (s *Store) AddFact(f model.Fact) (model.Fact, error) {
 	if f.CreatedAt.IsZero() {
 		f.CreatedAt = time.Now()
 	}
-	// A caller that only knows the declaration writes Confidence; that value is
-	// the base, not the effective label. From here on the store owns the label.
-	if f.DeclaredConfidence == "" {
-		f.DeclaredConfidence = f.Confidence
-	}
+	// DeclaredConfidence is the writer's own claim about how the observation was
+	// obtained. Unknown values normalize to observed rather than becoming a third
+	// state: a row is either observed or inferred.
 	if f.DeclaredConfidence != "inferred" {
 		f.DeclaredConfidence = "observed"
 	}
-	// A row cannot be more certain than the premises of the direction that
-	// produced it: one unverified hard premise makes the label inferred, whatever
-	// the writer declared. A direction with no premises is unaffected — a first
-	// touch rests on the authorization, not on another fact.
-	s.deriveConfidenceLocked(&f)
-	// A fact is never born verified. The verdict is the store's alone: only a
-	// passing review bound to this claim version and hash can set it (ReviewFact).
-	// A caller that hands in "verified" is asking for an endorsement nobody
-	// recorded, and the report path reads that field as proof, so it is refused
-	// here rather than discovered downstream. Imported ledgers do not pass
-	// through this path: a bundle is a whole-database copy and carries its
-	// reviews with it.
-	if f.Status == "verified" {
-		f.Status = "unverified"
-	}
-	if f.Status == "" {
-		f.Status = "unverified"
-	}
+	// Withdrawal is a state change on an existing assertion, never a birth
+	// state: a new row is active and its retraction fields are empty.
+	f.RetractedAt, f.RetractedBy, f.RetractedRunID = nil, "", ""
+	f.RetractionReason, f.RetractedClaimVersion = "", 0
 	// Unknown origin is treated as the least-trusted one: a forgotten call site
 	// must not be able to inflate the board's declared count.
 	if f.Origin == "" {
 		f.Origin = model.OriginHeuristic
 	}
 	// A new row is the first version of its assertion. The fingerprint is
-	// computed from the claim only, never from the row's review status or its
+	// computed from the claim only, never from the withdrawal bookkeeping or the
 	// display title (see claimHash).
 	f.ClaimVersion, f.ClaimHash = 1, claimHash(f)
 	s.db.Facts = append(s.db.Facts, f)
@@ -475,21 +412,8 @@ func (s *Store) AddFact(f model.Fact) (model.Fact, error) {
 	if err == nil && hook != nil {
 		hook(f, uris)
 	}
-	if err == nil {
-		s.notifyFactChange()
-	}
-	return detachFact(f), err
-}
 
-// notifyFactChange runs one association-routing pass after a committed fact
-// change. It is called without the write lock (RouteFactChanges takes it), and
-// a routing failure is only logged: the fact commit stands, the change is
-// durable in the journal, and the next pass resumes from each recipient's
-// checkpoint, so a delayed notice is never a lost one.
-func (s *Store) notifyFactChange() {
-	if err := s.RouteFactChanges(64); err != nil {
-		log.Printf("关联事实通知入队失败（事实已提交，游标未推进，下次重试）：%v", err)
-	}
+	return detachFact(f), err
 }
 
 // FindFact is gone: matching explicit observations by (intent, kind, title)
@@ -502,14 +426,13 @@ func (s *Store) notifyFactChange() {
 // a live fact that later gains evidence is the same fact, not a new one.
 //
 // Changing the claim itself (summary, doc, evidence, tags, proof, ...) starts a
-// new assertion version and returns the row to unverified: an old verdict
-// proved the old content. Bookkeeping-only writes (source run, declaration ref,
-// display title) keep the version and the review status.
+// new assertion version and clears a withdrawal: the retraction belonged to the
+// old assertion, and carrying it forward would let a correction hide under an
+// old "do not use" mark. Bookkeeping-only writes (source run, declaration ref,
+// display title) keep the version and the withdrawal exactly as written.
 func (s *Store) UpdateFact(id string, fn func(*model.Fact)) (model.Fact, error) {
 	s.mu.Lock()
 	var out model.Fact
-	var demoted []string
-	demoteReason := ""
 	found := false
 	for i := range s.db.Facts {
 		if s.db.Facts[i].ID != id {
@@ -519,52 +442,21 @@ func (s *Store) UpdateFact(id string, fn func(*model.Fact)) (model.Fact, error) 
 		previous := s.db.Facts[i]
 		fn(&s.db.Facts[i])
 		row := &s.db.Facts[i]
-		// A declaration write may carry a new base; the store derives the label
-		// from it and from the premises. A caller that writes Confidence is
-		// treated as declaring a base only when it did not name one.
+		// A declaration write may name a new base; the store only normalizes it.
 		if row.DeclaredConfidence == "" {
 			row.DeclaredConfidence = previous.DeclaredConfidence
 		}
-		if row.DeclaredConfidence == "" {
-			row.DeclaredConfidence = previous.Confidence
+		if row.DeclaredConfidence != "inferred" {
+			row.DeclaredConfidence = "observed"
 		}
-		s.deriveConfidenceLocked(row)
 		row.ClaimHash = claimHash(*row)
 		claimChanged := row.ClaimHash != previous.ClaimHash
 		if claimChanged {
 			row.ClaimVersion = previous.ClaimVersion + 1
-			// Same invariant as AddFact: a writer never hands out "verified".
-			// The new assertion has no verdict yet, so the old pass (which proved
-			// a different sentence) cannot carry over; only ReviewFact sets this
-			// back. Keep this unconditional if more fields join the claim hash.
-			row.Status = "unverified"
-			// The withdrawal belonged to the old assertion. New content needs
-			// its own review; carrying the retraction forward would let a
-			// correction hide under an old "do not use" mark.
 			row.RetractedAt, row.RetractedBy, row.RetractedRunID = nil, "", ""
 			row.RetractionReason, row.RetractedClaimVersion = "", 0
 		} else {
 			row.ClaimVersion = previous.ClaimVersion
-			// Status is not part of the claim hash, so nothing above can see it: a
-			// caller could otherwise set verified on unchanged content and keep it.
-			// Only ReviewFact introduces a verdict, so a writer asking for one gets it
-			// back as unverified. A bookkeeping write that leaves an existing verdict
-			// alone still passes through untouched.
-			if row.Status == "verified" && previous.Status != "verified" {
-				row.Status = "unverified"
-			}
-		}
-		// A changed assertion stops backing what rested on the old one: a verdict
-		// on v1 says nothing about v2. Same path as a withdrawal — the rows below
-		// lose their endorsement and keep their authorship.
-		if claimChanged || previous.Status == "verified" && row.Status != "verified" {
-			demoted = s.refreshDownstreamLocked(id, true)
-			if len(demoted) > 0 {
-				demoteReason = premiseLostReason + id
-				if claimChanged {
-					demoteReason = premiseChangedReason + id
-				}
-			}
 		}
 		s.db.Facts[i] = detachFact(s.db.Facts[i])
 		out = detachFact(s.db.Facts[i])
@@ -575,17 +467,32 @@ func (s *Store) UpdateFact(id string, fn func(*model.Fact)) (model.Fact, error) 
 		s.mu.Unlock()
 		return model.Fact{}, fmt.Errorf("fact %s not found", id)
 	}
-	err := s.flushFactChangesLocked(demoteReason, demoted, "fact")
+	err := s.flush("fact")
 	hook := s.onFact
 	uris := s.evidenceURIsLocked(out.EvidenceIDs)
 	s.mu.Unlock()
 	if err == nil && hook != nil {
 		hook(out, uris)
 	}
-	if err == nil {
-		s.notifyFactChange()
-	}
+
 	return out, err
+}
+
+// RunFactCount counts the distinct facts this run declared into the ledger
+// (Fact.SourceRunID == runID). Structured declarations commit while the run is
+// live, so this is readable before settlement; the file channel's rows carry the
+// same SourceRunID once settlement registers them, so both transports count
+// under one rule.
+func (s *Store) RunFactCount(runID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := make(map[string]bool, len(s.db.Facts))
+	for _, f := range s.db.Facts {
+		if f.SourceRunID == runID {
+			seen[f.ID] = true
+		}
+	}
+	return len(seen)
 }
 
 // WithdrawFact marks the current assertion withdrawn. It is a state change on an
@@ -609,13 +516,12 @@ func (s *Store) WithdrawFact(id, actor, runID, reason string) (model.Fact, error
 			continue
 		}
 		f := &s.db.Facts[i]
-		if f.Status == "withdrawn" {
+		if f.Withdrawn() {
 			out = detachFact(*f)
 			found = true
 			break
 		}
 		now := time.Now()
-		f.Status = "withdrawn"
 		f.RetractedAt = &now
 		f.RetractedBy = actor
 		f.RetractedRunID = runID
@@ -634,20 +540,14 @@ func (s *Store) WithdrawFact(id, actor, runID, reason string) (model.Fact, error
 		s.mu.Unlock()
 		return out, nil
 	}
-	// Withdrawal removes the backing this row gave the rows below it. They lose
-	// their endorsement, not their authorship: status goes back to unverified and
-	// the journal says which premise went away.
-	lost := s.refreshDownstreamLocked(id, true)
-	err := s.flushFactChangesLocked(premiseLostReason+id, lost, "fact")
+	err := s.flush("fact")
 	hook := s.onFact
 	uris := s.evidenceURIsLocked(out.EvidenceIDs)
 	s.mu.Unlock()
 	if err == nil && hook != nil {
 		hook(out, uris)
 	}
-	if err == nil {
-		s.notifyFactChange()
-	}
+
 	return out, err
 }
 
@@ -720,6 +620,24 @@ func (s *Store) AddRun(r model.Run) (model.Run, error) {
 // carries the tail for the rounds that need to look closer (D57, D71).
 func (s *Store) NoteEvent(id string, at time.Time, kind, tool, text string) {
 	s.NoteHarnessEvent(id, at, kind, tool, text, "")
+}
+
+// TouchRunEvent records a child session's activity without feeding the root
+// run's turn/tool state. A subagent event is part of the run's work (so it keeps
+// the idle reaper from killing a run whose parent turn is waiting), but its
+// turn_ended is not the parent's terminal and its tool ids are not the parent's
+// open calls. Only the pulse and the event counter move here.
+func (s *Store) TouchRunEvent(id string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Runs {
+		if s.db.Runs[i].ID != id {
+			continue
+		}
+		s.db.Runs[i].LastEventAt = &at
+		s.db.Runs[i].Events++
+		return
+	}
 }
 
 func (s *Store) NoteHarnessEvent(id string, at time.Time, kind, tool, text, callID string) {
@@ -919,6 +837,20 @@ func (s *Store) RecordRunHandoffDone(id string, done bool) error {
 	return fmt.Errorf("run %s not found", id)
 }
 
+// PublishRunObservation stores an immutable live snapshot outside the ledger.
+func (s *Store) PublishRunObservation(id string, observation *model.RunObservation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if observation == nil {
+		delete(s.liveRunObservations, id)
+		return
+	}
+	if s.liveRunObservations == nil {
+		s.liveRunObservations = make(map[string]*model.RunObservation)
+	}
+	s.liveRunObservations[id] = observation
+}
+
 // Runs returns detached copies, one per row, for the same reason Snapshot does:
 // a caller keeps the values after the lock is released while writers edit the
 // live rows in place (UpdateRun, and the instruction notice/ack paths write into
@@ -932,6 +864,9 @@ func (s *Store) Runs() []model.Run {
 	defer s.mu.RUnlock()
 	out := make([]model.Run, len(s.db.Runs))
 	for i, r := range s.db.Runs {
+		if r.Status == model.RunRunning {
+			r.LiveObservation = s.liveRunObservations[r.ID]
+		}
 		out[i] = detachRun(r)
 	}
 	return out
@@ -966,36 +901,19 @@ func (s *Store) Goals() []model.Goal {
 	return out
 }
 
-// PinGoal marks a goal met. It refuses to do so without an evidence row that
-// exists and a written reason: "盖章必须有实测" is enforced here, not in the
-// prompt, and a stamp nobody can explain is not a decision the page can show.
-// from is the cited fact list; it may be empty for an operator's manual pin only
-// when reviews are disabled (the console then shows the evidence row instead) —
-// with reviews on, every cited fact still needs a current proof.
-func (s *Store) PinGoal(id, evidenceID, note string, from []string, policies ...string) (model.Goal, error) {
-	return s.PinGoalByRun(id, evidenceID, note, from, "", policies...)
+// PinGoal stamps the goal on the operator's evidence. Every cited fact must
+// exist, stand (not withdrawn or rejected), be an assertion rather than a note,
+// and carry its own evidence; the byte check of those originals runs in the API
+// handlers before this is called.
+func (s *Store) PinGoal(id, evidenceID, note string, from []string) (model.Goal, error) {
+	return s.PinGoalByRun(id, evidenceID, note, from, "")
 }
 
 // PinGoalByRun is PinGoal with the stamp's author: the commander run that
 // completed the goal, or "" for the operator's manual pin (and for every stamp
 // written before MetByRun existed). ReopenGoal's caller uses this to decide
 // whether a session may withdraw the stamp at all.
-// GoalGate is the completion-side counterpart of DispatchGate: the one runtime
-// fact that changes what verified_only means. With reviews off no verdict can
-// ever arrive, so the verdict gate is dropped exactly as readiness drops it;
-// withdrawn, rejected and non-reviewable premises still refuse. Without this,
-// a project with reviews disabled could never stamp a goal: complete required a
-// proof that the same project had switched off producing.
-type GoalGate struct {
-	ReviewsOff bool
-}
-
-func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun string, policies ...string) (model.Goal, error) {
-	return s.PinGoalByRunGate(id, evidenceID, note, from, byRun, GoalGate{}, policies...)
-}
-
-// PinGoalByRunGate is PinGoalByRun with the runtime review state. See GoalGate.
-func (s *Store) PinGoalByRunGate(id, evidenceID, note string, from []string, byRun string, gate GoalGate, policies ...string) (model.Goal, error) {
+func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun string) (model.Goal, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	evidenceID = strings.TrimSpace(evidenceID)
@@ -1007,16 +925,6 @@ func (s *Store) PinGoalByRunGate(id, evidenceID, note string, from []string, byR
 		return model.Goal{}, fmt.Errorf("盖章必须写理由：说清这些证据为什么足以证明目标达成")
 	}
 	from = cleanIDs(from)
-	policy := model.PremiseVerifiedOnly
-	if len(policies) > 0 {
-		policy = policies[0]
-	}
-	if !model.ValidPremisePolicy(policy) {
-		return model.Goal{}, fmt.Errorf("unknown premise policy %q", policy)
-	}
-	if policy == model.PremiseVerifiedOnly && len(from) == 0 && !gate.ReviewsOff {
-		return model.Goal{}, fmt.Errorf("本模式完成目标必须引用已独立核验的事实")
-	}
 	claims := make(map[string]uint64, len(from))
 	knownEvidence := map[string]bool{}
 	for _, e := range s.db.Evidence {
@@ -1032,6 +940,9 @@ func (s *Store) PinGoalByRunGate(id, evidenceID, note string, from []string, byR
 		if f.Unusable() || len(f.EvidenceIDs) == 0 {
 			return model.Goal{}, fmt.Errorf("引用事实 %s 已撤回/已否定或没有证据，不能支持目标达成", fid)
 		}
+		if !model.ReviewableKind(f.Kind) {
+			return model.Goal{}, fmt.Errorf("引用事实 %s 是线索（%s），不能支持目标达成", fid, f.Kind)
+		}
 		available := false
 		for _, eid := range f.EvidenceIDs {
 			if knownEvidence[eid] {
@@ -1043,20 +954,6 @@ func (s *Store) PinGoalByRunGate(id, evidenceID, note string, from []string, byR
 		}
 		if !available {
 			return model.Goal{}, fmt.Errorf("事实 %s 引用的证据均不存在", fid)
-		}
-		if policy == model.PremiseVerifiedOnly {
-			if issue := model.PremiseIssue(f, policy); issue != "" {
-				// A reviewable, merely-unverified row is waiting on a verdict. With
-				// reviews off that verdict can never arrive, so the gate is the only
-				// thing standing between the fact and admission — drop it, like
-				// readiness does. Withdrawn/rejected/non-reviewable stays refused.
-				if !(gate.ReviewsOff && model.PremiseIssueReviewOnly(f)) {
-					return model.Goal{}, fmt.Errorf("事实 %s：%s", fid, issue)
-				}
-			}
-			if _, ok := model.CurrentProof(f, s.db.Reviews); !ok && !gate.ReviewsOff {
-				return model.Goal{}, fmt.Errorf("事实 %s 缺少当前断言的独立核验收据", fid)
-			}
 		}
 		claims[fid] = f.ClaimVersion
 	}
@@ -1090,7 +987,6 @@ func (s *Store) PinGoalByRunGate(id, evidenceID, note string, from []string, byR
 		s.db.Goals[i].From = from
 		s.db.Goals[i].FromClaimVersions = claims
 		s.db.Goals[i].CompletedAt = &now
-		s.db.Goals[i].CompletionPolicy = policy
 		s.db.Goals[i].MetByRun = strings.TrimSpace(byRun)
 		return markGoalReceipt(detachGoal(s.db.Goals[i]), s.db.Facts), s.flush("goal")
 	}
@@ -1125,7 +1021,6 @@ func (s *Store) ReopenGoal(id string) (model.Goal, error) {
 		s.db.Goals[i].From = nil
 		s.db.Goals[i].FromClaimVersions = nil
 		s.db.Goals[i].CompletedAt = nil
-		s.db.Goals[i].CompletionPolicy = ""
 		s.db.Goals[i].MetByRun = ""
 		s.db.Goals[i].ReceiptStale, s.db.Goals[i].ReceiptChanged = false, nil
 		return detachGoal(s.db.Goals[i]), s.flush("goal")
@@ -1154,27 +1049,24 @@ func cleanIDs(in []string) []string {
 
 // ---- reviews ----
 
-// ReviewFact records one verifier verdict and moves the fact's status with it.
-// A verdict nobody can reproduce must not leave the fact looking proven, so
-// "needs_evidence" keeps it unverified rather than leaving the old status.
+// ReviewFact appends one independent review record. It never changes the fact:
+// a review says who looked, at which assertion version, with what verdict and
+// notes; the row keeps its claim and its evidence. A non-zero ClaimVersion binds
+// the record to the assertion that was judged: an asynchronous verifier must
+// carry the version it started with, and a fact changed meanwhile rejects the
+// stale record (ErrReviewConflict) rather than letting a verdict on old content
+// look like a verdict on the new one. A zero version is the synchronous human
+// verdict: it is recorded under this lock, so "the assertion I judged" is
+// exactly the current row.
 //
-// A non-zero ClaimVersion binds the verdict to the assertion the verifier
-// actually proved: an asynchronous verifier must carry the version it started
-// with, and a fact changed meanwhile rejects the stale verdict
-// (ErrReviewConflict) instead of letting an old proof speak for new content. A
-// zero version is the synchronous human verdict: it is recorded under this
-// lock, so "the assertion I judged" is exactly the row being changed.
+// The record is deliberately not a news event for the decider: a review is
+// evidence about a claim, not a change to the ledger's facts, and waking the
+// commander for it would buy a round that can only reread the same rows. The
+// mirror hook (OnReview) lets the global library show the record.
 func (s *Store) ReviewFact(r model.Review) (model.Review, error) {
 	s.mu.Lock()
-
-	var status string
 	switch r.Verdict {
-	case "pass":
-		status = "verified"
-	case "reject":
-		status = "rejected"
-	case "needs_evidence":
-		status = "unverified"
+	case "pass", "reject", "needs_evidence":
 	default:
 		s.mu.Unlock()
 		return model.Review{}, fmt.Errorf("verdict 不合法：%q", r.Verdict)
@@ -1192,7 +1084,7 @@ func (s *Store) ReviewFact(r model.Review) (model.Review, error) {
 		return model.Review{}, fmt.Errorf("fact %s not found", r.FactID)
 	}
 	fact := &s.db.Facts[idx]
-	if fact.Status == "withdrawn" {
+	if fact.Withdrawn() {
 		s.mu.Unlock()
 		return model.Review{}, fmt.Errorf("事实已撤回，不能复核；需要重新采用请先更正断言或由操作员重新裁定")
 	}
@@ -1200,65 +1092,18 @@ func (s *Store) ReviewFact(r model.Review) (model.Review, error) {
 		s.mu.Unlock()
 		return model.Review{}, fmt.Errorf("%w（判定 v%d，当前 v%d）", ErrReviewConflict, r.ClaimVersion, fact.ClaimVersion)
 	}
-	// The verdict is the store's alone, so the evidence condition lives here and
-	// not in each caller: a pass on a finding with nothing preserved would make
-	// the claim "verified" on the strength of a sentence, and the report reads
-	// that field as proof. Refused before the label is touched, with the reason
-	// the operator can act on.
-	if r.Verdict == "pass" {
-		if reason := s.reviewPassBlockedLocked(*fact); reason != "" {
-			s.mu.Unlock()
-			return model.Review{}, errors.New(reason)
-		}
-	}
-	// A pass proves the assertion, not the chain above it. When the direction's
-	// premises are not verified the verdict still stands — refusing it would
-	// deadlock every downstream row behind an upstream nobody re-reviews — but the
-	// claim may not become "observed" on the strength of it, and the review says
-	// which premise is missing so the operator can see the gap. The label is
-	// derived, so a verdict never rewrites the claim version.
-	s.deriveConfidenceLocked(fact)
-	if r.Verdict == "pass" {
-		if bad, unverified := s.upstreamUnverifiedLocked(*fact); unverified {
-			if r.Notes == "" {
-				r.Notes = "premise_unverified:" + bad
-			} else {
-				r.Notes += "；premise_unverified:" + bad
-			}
-		}
-	}
 	r.ClaimVersion, r.ClaimHash = fact.ClaimVersion, fact.ClaimHash
 	r.ID = s.uniqueIDLocked("rv")
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now()
 	}
-	fact.Status = status
 	s.db.Reviews = append(s.db.Reviews, r)
-	// Anything short of a pass withdraws the backing this row gave the rows
-	// below. A rejection says the claim does not reproduce; needs_evidence says
-	// the proof was never substantiated. Neither proves a downstream conclusion
-	// false, so those rows lose the endorsement (status back to unverified) and
-	// are never rejected. Every verdict also re-reads their label: a pass lets
-	// them fall back to their own declared base, everything else keeps them at
-	// inferred.
-	lost := s.refreshDownstreamLocked(r.FactID, r.Verdict != "pass")
-	reason := ""
-	if len(lost) > 0 {
-		reason = premiseLostReason + r.FactID
-	}
-	err := s.flushFactChangesLocked(reason, lost, "fact", "review")
-	hook := s.onFact
+	err := s.flushNoRev("review")
+	hook := s.onReview
 	f := *fact
-	uris := s.evidenceURIsLocked(f.EvidenceIDs)
 	s.mu.Unlock()
-
-	// The mirror carries the verdict: an unverified finding that passes review
-	// must stop looking provisional in the library.
 	if err == nil && hook != nil {
-		hook(f, uris)
-	}
-	if err == nil {
-		s.notifyFactChange()
+		hook(f, r)
 	}
 	return r, err
 }
@@ -1419,9 +1264,9 @@ func (s *Store) UpsertPlaybook(p model.Playbook) (model.Playbook, bool, error) {
 	// recorded as confirmed because the writer used the tactic in this run. It is
 	// not the answer to "may this be called confirmed" — that is
 	// model.Playbook.Confirmed, re-derived on every read from the source facts.
-	// The writer cannot decide it here: the source facts are admitted unverified
-	// and the review runs later, so a source check at write time would freeze
-	// every legitimate tactic as a candidate with no way to promote it.
+	// The writer cannot decide it here: the source facts may still be waiting for
+	// evidence, and the review runs later, so a source check at write time would
+	// freeze every legitimate tactic as a candidate with no way to promote it.
 	if p.Status == "" {
 		if p.Origin == model.PlaybookFromExecutor {
 			p.Status = model.PlaybookConfirmed
@@ -1486,7 +1331,7 @@ func (s *Store) UpsertPlaybook(p model.Playbook) (model.Playbook, bool, error) {
 		if p.RequiredTags != nil {
 			cur.RequiredTags = append([]string(nil), p.RequiredTags...)
 		}
-		// The latest nomination wins: candidates are proposals, not decisions.
+		// The latest nomination wins: candidates are suggestions, not decisions.
 		if p.When != "" {
 			cur.When = p.When
 		}
@@ -1725,39 +1570,20 @@ func (s *Store) Snapshot() DB {
 }
 
 // ProjectSessionFacts caps a frozen read at the current visibility of each
-// assertion. A cursor can retain ordering, never access to a revoked claim.
+// assertion. A row whose current claim is unchanged and still active keeps its
+// text; withdrawn, missing or re-stated rows are redacted to placeholders.
 func (s *Store) ProjectSessionFacts(facts []model.Fact) {
-	s.projectSessionFacts(facts, false)
-}
-
-// ProjectSessionFactsVisible is ProjectSessionFacts with review off: an
-// unverified claim may keep its text (there is no verdict to wait for), but the
-// redaction of withdrawn, rejected, missing or re-stated rows still applies — a
-// stale or retracted claim must never become readable because a switch was
-// flipped.
-func (s *Store) ProjectSessionFactsVisible(facts []model.Fact) {
-	s.projectSessionFacts(facts, true)
-}
-
-func (s *Store) projectSessionFacts(facts []model.Fact, showUnverified bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i, f := range facts {
 		current, ok := s.records[recordKey("fact", f.ID)]
 		if ok {
 			live := current.value.(model.Fact)
-			if f.Status == "verified" && live.Status == "verified" &&
-				f.ClaimVersion == live.ClaimVersion && f.ClaimHash == live.ClaimHash {
-				continue
-			}
-			if showUnverified && live.Status == "unverified" &&
-				f.ClaimVersion == live.ClaimVersion && f.ClaimHash == live.ClaimHash {
+			if !live.Withdrawn() && f.ClaimVersion == live.ClaimVersion && f.ClaimHash == live.ClaimHash {
 				facts[i] = live
 				continue
 			}
-			f.Status = live.Status
-		} else {
-			f.Status = "missing"
+			f.RetractedAt = live.RetractedAt
 		}
 		facts[i] = model.FactPlaceholder(f)
 	}
@@ -1802,10 +1628,6 @@ func (db DB) clone() DB {
 	}
 	out.OperatorRequests = append([]model.OperatorRequest(nil), db.OperatorRequests...)
 	out.Messages = append([]model.Message(nil), db.Messages...)
-	out.Proposals = append([]model.Proposal(nil), db.Proposals...)
-	for i := range out.Proposals {
-		out.Proposals[i] = detachProposal(out.Proposals[i])
-	}
 	out.Documents = append([]model.Document(nil), db.Documents...)
 	return out
 }

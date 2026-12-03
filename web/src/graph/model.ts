@@ -19,19 +19,21 @@
 // Everything here is a pure function of the ledger snapshot, so the canvas can be
 // rebuilt on every poll without keeping state of its own.
 
-import type { Fact, Goal, Intent, ProjectInfo, Run } from '@/lib/types'
+import type { Fact, Goal, Intent, ProjectInfo, Run, ObservedChild } from '@/lib/types'
+import { helperActiveCount } from '../lib/session-activity.ts'
 import { intentStopped } from './status.ts'
 
-export type NodeType = 'boundary' | 'fact' | 'intent' | 'step' | 'goal' | 'project' | 'ghost'
+export type NodeType = 'boundary' | 'fact' | 'intent' | 'step' | 'goal' | 'project' | 'ghost' | 'subagent'
 
 export interface GraphNode {
+  subagent?: ObservedChild & { runID: string; mode?: 'sync' | 'async' | 'fork'; statusLabel: string; caption: string; gap?: string }
   boundary?: string
   /** Why a boundary node is not a real node (internal/retrieval/graph_page.go):
    *  `not_loaded` means the ledger has it but this page/snapshot does not, so it
    *  can be expanded; `missing` means the ledger no longer has the referenced id;
-   *  `rejected` means it exists but was explicitly negated. The three must stay
-   *  distinguishable on the map: expanding a missing reference would promise
-   *  content that does not exist. */
+   *  `withdrawn` means its author/operator retracted the fact. The states must
+   *  stay distinguishable on the map: expanding a missing reference would
+   *  promise content that does not exist. */
   boundaryState?: string
   id: string
   type: NodeType
@@ -39,9 +41,12 @@ export interface GraphNode {
   sub?: string
   kind?: string // fact kind
   status?: string // intent status / goal met|open
-  /** The ledger's sticky stop (`intent.hold`): an explicit stop, not a verdict.
-   *  The map paints it with `INTENT_COLORS.stopped` and the panel says 已停止,
-   *  so a policy stop is never read as a failed attempt. */
+  /** Fact node only: the author/operator withdrew the record. It is the only
+   *  state a fact has; independent review records are not drawn as a badge. */
+  withdrawn?: boolean
+  /** Pending direction carrying stop fields (`stopped_by` / `stopped_reason`):
+   *  someone stopped it, or its last run failed. Painted with
+   *  `INTENT_COLORS.stopped` so it stands apart from plain queued work. */
   stopped?: boolean
   /** Fact triage label (critical|high|medium|low, absent = unlabelled), read straight from
    *  the server page. Shown in the inspector; never used to rank or recolour. */
@@ -162,6 +167,7 @@ export type EdgeKind =
   | 'brief'
   | 'host'
   | 'goal'
+  | 'delegation'
 
 /**
  * The Chinese name of a node's kind for text surfaces (node panel, list rows).
@@ -181,6 +187,8 @@ export function nodeTypeLabel(type: NodeType, factKind?: string): string {
       return '目标'
     case 'project':
       return '项目'
+    case 'subagent':
+      return 'Subagent'
     case 'boundary':
       return '引用'
     default:
@@ -205,6 +213,8 @@ export function edgeKindLabel(kind: EdgeKind): string {
       return '宿主机'
     case 'goal':
       return '目标证据'
+    case 'delegation':
+      return '委派'
     default:
       return ''
   }
@@ -220,10 +230,10 @@ export interface GraphEdge {
   /** Optional display label; ledger graph edges do not set one today. */
   label?: string
   status?: string
-  /** The direction behind this edge was explicitly stopped (intent.hold). */
+  /** The direction behind this edge is pending with stop fields. */
   stopped?: boolean
   /** The premise is not a gate admission can accept: its source fact is an
-   *  unreviewable kind or not verified, or the snapshot cannot open the source
+   *  unreviewable kind or withdrawn, or the snapshot cannot open the source
    *  reference at all. Drawn as a dashed blocked gate instead of the normal
    *  hard-gate blue. */
   blocked?: boolean
@@ -231,9 +241,9 @@ export interface GraphEdge {
 
 /** Fact kinds an independent review can re-prove, so admission may accept them
  *  as necessary premises (model.ReviewableKind). A note, a clue or an unknown
- *  kind is reference material: it can never satisfy a `from_fact_ids` gate,
- *  whatever its status says. Kept as a copy of the Go rule on purpose: the
- *  graph must not learn a second, looser admission rule. */
+ *  kind is reference material: it can never satisfy a `from_fact_ids` gate.
+ *  Kept as a copy of the Go rule on purpose: the graph must not learn a second,
+ *  looser admission rule. */
 export const REVIEWABLE_FACT_KINDS: ReadonlySet<string> = new Set([
   'host',
   'service',
@@ -324,6 +334,8 @@ export function buildGraph(
   sourceEdges: {source:string;target:string;kind:string}[] = [],
   details: {id:string;omitted:string[]}[] = [],
   factMeta: FactMeta[] = [],
+  showSubagents = true,
+  onlyIds?: ReadonlySet<string> | null,
 ): GraphModel {
   const nodes: GraphNode[] = []
   const edges: GraphEdge[] = []
@@ -361,13 +373,15 @@ export function buildGraph(
     // "This turn used helpers": the newest executor run that reports any call.
     // A newer zero-call run does not erase the last turn's aggregate; the badge
     // is about what was recorded, not about the latest empty run.
-    if (r.purpose || (r.native_subagent_calls ?? 0) <= 0) continue
+    if (r.purpose || (r.native_subagent_calls ?? 0) <= 0 || r.observation?.children || r.live_observation?.children) continue
     const at = r.started_at ?? ''
     if (helperRunAt.has(r.intent_id) && at <= (helperRunAt.get(r.intent_id) ?? '')) continue
     helperRunAt.set(r.intent_id, at)
     helpersByIntent.set(r.intent_id, {
       calls: r.native_subagent_calls ?? 0,
-      active: r.native_subagent_active ?? 0,
+      // The observed child state wins; the legacy counter only covers rows
+      // written before the backend read real sessions.
+      active: helperActiveCount(r),
       durationMs: r.native_subagent_duration_ms ?? 0,
     })
   }
@@ -457,7 +471,7 @@ export function buildGraph(
       label: f.title,
       sub: f.summary,
       kind: f.kind,
-      status: f.status,
+      withdrawn: Boolean(f.withdrawn),
       severity: f.severity,
       x: 0,
       y: 0,
@@ -497,7 +511,7 @@ export function buildGraph(
       label: it.title,
       sub: it.description,
       status: it.status,
-      stopped: intentStopped(it.hold),
+      stopped: intentStopped(it),
       x: 0,
       y: 0,
       vx: 0,
@@ -524,7 +538,7 @@ export function buildGraph(
         label: it.title,
         sub: it.description,
         status: it.status,
-        stopped: intentStopped(it.hold),
+        stopped: intentStopped(it),
         x: 0,
         y: 0,
         vx: 0,
@@ -578,14 +592,12 @@ export function buildGraph(
   // so loaded rows are never turned into boundary leaves.
   //
   // The four states are the backend's graph_page.go contract: not_loaded,
-  // missing, rejected, withdrawn. The short label is what the node pill and the
-  // find list read; the hover inspector carries the full sentence.
+  // missing, withdrawn. The short label is what the node pill and the find list
+  // read; the hover inspector carries the full sentence.
   const boundaryWhy = (state: string | undefined): string => {
     switch (state) {
       case 'missing':
         return '引用缺失'
-      case 'rejected':
-        return '已否定'
       case 'withdrawn':
         return '已撤回'
       case 'not_loaded':
@@ -619,14 +631,14 @@ export function buildGraph(
   // ---- edges ----
   // A premise is a hard gate, and the graph must draw it as gate admission
   // actually answers — not as "an edge exists". Admission refuses a premise
-  // that is an unreviewable kind or not verified at its current claim, and a
-  // ledger reference the snapshot cannot open (missing / not loaded) is not a
-  // proven premise either. Everything else (a reviewable kind verified at its
-  // current assertion) is a gate admission may accept.
+  // that is an unreviewable kind or withdrawn, and a ledger reference the
+  // snapshot cannot open (missing / not loaded) is not a proven premise either.
+  // Everything else (a reviewable kind still in the ledger) is a gate admission
+  // may accept.
   const premiseSourceBlocked = (a: GraphNode): boolean => {
     if (a.type === 'boundary') return true
     if (a.type !== 'fact') return false
-    return !REVIEWABLE_FACT_KINDS.has(a.kind ?? '') || a.meta?.fact?.status !== 'verified'
+    return !REVIEWABLE_FACT_KINDS.has(a.kind ?? '') || Boolean(a.meta?.fact?.withdrawn)
   }
   const link = (
     source: string,
@@ -652,7 +664,7 @@ export function buildGraph(
       intent,
       label,
       status: intent?.status,
-      stopped: intentStopped(intent?.hold),
+      stopped: intentStopped(intent),
       blocked,
     })
     if (!countDegree) return
@@ -747,6 +759,36 @@ export function buildGraph(
     }
   }
 
+  if (showSubagents) {
+    for (const run of runs) {
+      const observation = run.live_observation ?? run.observation
+      const parent = run.intent_id ? stepByIntent.get(run.intent_id) : byId.get(projectID)
+      if (!parent || !observation?.children) continue
+      const children = Object.values(observation.children).sort((a, b) => a.session_id.localeCompare(b.session_id))
+      for (const child of children) {
+        const id = `subagent:${JSON.stringify([run.id, child.session_id])}`
+        if (onlyIds?.size && !onlyIds.has(id)) continue
+        const mode = child.context_mode === 'fork' ? 'fork'
+          : child.run_mode === 'background' && child.context_mode === 'fresh' ? 'async'
+            : child.run_mode === 'foreground' && child.context_mode === 'fresh' ? 'sync' : undefined
+        const status = child.closed ? 'closed'
+          : observation.stopped ? 'unknown'
+            : child.ended ? 'idle'
+              : child.turns?.some(turn => !turn.ended) ? 'active' : 'started'
+        const statusLabel = { closed: '会话已结束', unknown: '状态未知', idle: '本轮已结束', active: '运行中', started: '已启动' }[status]
+        const tokens = child.usage.usage_known ? (child.usage.tokens ?? 0).toLocaleString('zh-CN') : '—'
+        addNode({
+          id, type: 'subagent', label: `Subagent · ${mode ?? '模式未知'}`, status,
+          subagent: { ...child, runID: run.id, mode, statusLabel, caption: `${statusLabel} · ${tokens} tok`, gap: observation.stopped },
+          orderTime: run.started_at, depth: parent.depth + 1,
+          x: 0, y: 0, vx: 0, vy: 0,
+          w: 80, h: 22, degree: 0,
+        })
+        link(parent.id, id, 'delegation')
+      }
+    }
+  }
+
   // Force-mode initial placement; the layered layout overrides these positions.
   const factsN = nodes.filter((n) => n.type === 'fact')
   const goalsN = nodes.filter((n) => n.type === 'goal')
@@ -756,6 +798,16 @@ export function buildGraph(
   goalsN.forEach((n, i) => place(n, i, goalsN.length))
   ghostsN.forEach((n, i) => place(n, i, ghostsN.length))
   stepsN.forEach((n, i) => place(n, i, stepsN.length))
+  const childCounts = new Map<string, number>()
+  for (const edge of edges) {
+    if (edge.kind !== 'delegation') continue
+    const parent = byId.get(edge.source)!
+    const child = byId.get(edge.target)!
+    const index = childCounts.get(parent.id) ?? 0
+    childCounts.set(parent.id, index + 1)
+    child.x = parent.x + 170
+    child.y = parent.y + 58 * (index + 1)
+  }
 
   let maxDepth = 0
   for (const n of nodes) maxDepth = Math.max(maxDepth, n.depth)

@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kksty/saker/internal/aopexec"
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 )
@@ -29,37 +28,24 @@ func writeSayMarker(t *testing.T, workDir string) {
 func TestSayIntentDeliversIntoLiveRun(t *testing.T) {
 	s, _, in := newSteerServer(t)
 	writeSayMarker(t, filepath.Join(s.CaseRoot, in.ID))
-
-	var got model.Intent
-	var gotSess aopexec.SessionInfo
-	var gotText string
-	var gotInterrupt bool
-	s.Say = func(_ context.Context, intent model.Intent, sess aopexec.SessionInfo, text string, interrupt bool) (string, error) {
-		got, gotSess, gotText, gotInterrupt = intent, sess, text, interrupt
-		return "msg-1", nil
-	}
+	posts := installPostRecorder(s)
 
 	id, err := s.SayIntent(context.Background(), in.ID, "收窄到登录口", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !gotInterrupt || gotSess.Session != "sess-1" {
-		t.Fatalf("id=%q got=%+v text=%q interrupt=%v", id, got, gotText, gotInterrupt)
+	post := posts.last()
+	if post.ToParticipantID != collab.ParticipantID(in.ID) || post.From != collab.OperatorID ||
+		post.Kind != "say" || !post.Interrupt || !strings.Contains(post.Text, "收窄到登录口") {
+		t.Fatalf("IOA say = %+v", post)
 	}
-	if !strings.Contains(gotText, "收窄到登录口") || !strings.Contains(gotText, "from=operator") {
-		t.Fatalf("text = %q", gotText)
+	if post.EventID != id {
+		t.Fatalf("say id = %q, IOA application id = %q", id, post.EventID)
 	}
-	// The say is one message row now (D86): the caller gets the message id, the
-	// IOA receipt is the delivery id, and interrupt is a message property. The
-	// intent only keeps the counter — interjections stopped being a second copy
-	// of the same history.
-	msg, ok := s.Store.MessageByID(id)
-	if !ok {
-		t.Fatalf("say message %q not recorded", id)
-	}
-	if msg.FromParticipantID != "operator" || msg.ToParticipantID != collab.ParticipantID(in.ID) ||
-		msg.Kind != "say" || !msg.Interrupt || msg.Status != model.MessageAccepted || msg.DeliveryID != "msg-1" {
-		t.Fatalf("message = %+v", msg)
+	// The say is one IOA record: there is no ledger message row and no second
+	// copy of the history in the intent. The intent only keeps the counter.
+	if _, ok := s.Store.MessageByID(id); ok {
+		t.Fatalf("say message %q was written to the ledger", id)
 	}
 	after, _ := s.Store.GetIntent(in.ID)
 	if after.SayCount != 1 || len(after.Interjections) != 0 {
@@ -74,9 +60,7 @@ func TestSayIntentDeliversIntoLiveRun(t *testing.T) {
 func TestSayIntentHasNoHardCapAndMissingSession(t *testing.T) {
 	s, _, in := newSteerServer(t)
 	writeSayMarker(t, filepath.Join(s.CaseRoot, in.ID))
-	s.Say = func(context.Context, model.Intent, aopexec.SessionInfo, string, bool) (string, error) {
-		return "msg", nil
-	}
+	installPostRecorder(s)
 	for i := 0; i < 6; i++ {
 		if _, err := s.SayIntent(context.Background(), in.ID, "补充信息", "", false); err != nil {
 			t.Fatalf("say %d: %v", i, err)

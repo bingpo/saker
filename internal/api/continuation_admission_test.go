@@ -7,7 +7,7 @@ import (
 )
 
 func TestConcurrentRetriesCannotResetAnAlreadyClaimedDirection(t *testing.T) {
-	s, ex, in, _ := finishedServer(t, model.StatusFailed, model.RunFailed, true)
+	s, ex, in, _ := finishedServer(t, fixtureFailed, model.RunFailed, true)
 	errs := make(chan error, 8)
 	for range 8 {
 		go func() { _, _, err := s.retryIntentRun(in.ID, "parallel", true); errs <- err }()
@@ -23,7 +23,7 @@ func TestConcurrentRetriesCannotResetAnAlreadyClaimedDirection(t *testing.T) {
 	}
 	waitFor(t, time.Second, func() bool { return len(ex.requests()) == 1 })
 	current, _ := s.Store.GetIntent(in.ID)
-	if current.Hold || (current.Status != model.StatusRunning && current.Status != model.StatusClaimed) {
+	if current.Status != model.StatusRunning {
 		t.Fatal("losing retry corrupted live claim")
 	}
 }

@@ -4,12 +4,22 @@ import { DOCK_DEFAULT_WIDTH } from '@/components/graph/dock-width'
 import { intentStatusDot, intentStopped, INTENT_STOPPED_LABEL } from '@/graph/status'
 import { edgeKindLabel, intentOrigin, originLabel, type GraphEdge, type GraphNode } from '@/graph/model'
 import { DoneDeclaredBadge } from '@/components/DoneDeclaredBadge'
-import { fmtInt, fmtTime, kindVariant, severityLabel, statusKind, statusLabel } from '@/lib/format'
-import type { RunPulse } from '@/lib/types'
+import {
+  fmtInt,
+  fmtTime,
+  intentStopDetail,
+  intentStopLabel,
+  isIntentStopped,
+  kindVariant,
+  severityLabel,
+  statusKind,
+  statusLabel,
+} from '@/lib/format'
+import type { Intent, RunPulse } from '@/lib/types'
 
-function statusText(status?: string, stopped?: boolean): string {
+function statusText(status?: string, stopped?: boolean, intent?: Intent): string {
   if (!status) return ''
-  if (stopped) return INTENT_STOPPED_LABEL
+  if (stopped) return intentStopLabel(intent) || INTENT_STOPPED_LABEL
   if (status === 'met') return '已达成'
   if (status === 'open') return '未达成'
   return statusLabel(status)
@@ -22,8 +32,6 @@ function boundaryText(state?: string): string {
       return '当前快照没有载入这条引用指向的记录（账本里仍然存在）。它不是孤立事实，也不代表数据缺失：在图谱里点这个小节点，会沿引用加载它的邻域。'
     case 'missing':
       return '账本里也没有这个 id：引用已经缺失，点开不会变出内容。'
-    case 'rejected':
-      return '这条引用指向的事实已被明确否定：记录还在账本里，但不应作为当前依据。'
     case 'withdrawn':
       return '这条引用指向的事实已被作者或操作员撤回：记录与证据仍在账本里，但不作为结论或前提。'
     default:
@@ -38,8 +46,6 @@ function boundaryTitle(state?: string): string {
       return '未载入的引用'
     case 'missing':
       return '引用缺失'
-    case 'rejected':
-      return '已否定的引用'
     case 'withdrawn':
       return '已撤回的引用'
     default:
@@ -53,8 +59,6 @@ function boundaryBadge(state?: string): { label: string; variant: 'info' | 'warn
       return { label: '未载入', variant: 'info' }
     case 'missing':
       return { label: '缺失', variant: 'warning' }
-    case 'rejected':
-      return { label: '已否定', variant: 'warning' }
     case 'withdrawn':
       return { label: '已撤回', variant: 'warning' }
     default:
@@ -163,12 +167,11 @@ export function GraphInspector({
   const intent = node?.meta?.intent ?? edge?.intent
   const edgeInfo = edge ? edgeBadge(edge.kind) : null
   const status = node?.status ?? edge?.status ?? intent?.status
-  // A held direction is an explicit stop, not a failed attempt: say 已停止 and
-  // use the stopped dot instead of the failed one.
-  const stopped = Boolean(node?.stopped ?? edge?.stopped ?? intentStopped(intent?.hold))
+  // A pending direction carrying stop fields shows its actor or last-run failure.
+  const stopped = Boolean(node?.stopped ?? edge?.stopped ?? intentStopped(intent))
   // Intent statuses use the themed graph status vocabulary (running red,
-  // reviewing teal, pending amber, …); a fact's verified/unverified status
-  // keeps the shared success/error/idle chip palette.
+  // pending amber, …); a goal's met/open keeps the shared chip palette. A fact
+  // has no verdict state, so a fact node carries no status chip at all.
   const intentDot = status ? intentStatusDot(status, stopped) : undefined
   // A boundary leaf is a reference marker, not a fact/intent row: it gets its
   // own title, badge and explanation instead of the generic node metadata.
@@ -216,12 +219,17 @@ export function GraphInspector({
             {boundaryInfo.label}
           </Badge>
         )}
-        {status && statusText(status, stopped) && (
+        {fact?.withdrawn && (
+          <Badge size="sm" variant="warning">
+            已撤回
+          </Badge>
+        )}
+        {status && statusText(status, stopped, intent) && (
           <span className="inline-flex items-center gap-1 text-[11px] text-ink-3">
             <span
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                 intentDot
-                  ? `${intentDot} ${status === 'running' || status === 'reviewing' ? 'motion-safe:animate-pulse' : ''}`
+                  ? `${intentDot} ${status === 'running' ? 'motion-safe:animate-pulse' : ''}`
                   : statusKind(status) === 'success'
                     ? 'bg-success'
                     : statusKind(status) === 'error'
@@ -233,7 +241,7 @@ export function GraphInspector({
                           : 'bg-ink-3'
               }`}
             />
-            {statusText(status, stopped)}
+            {statusText(status, stopped, intent)}
           </span>
         )}
         {warnings.length > 0 && (
@@ -246,7 +254,7 @@ export function GraphInspector({
           <Badge
             size="sm"
             variant="warning"
-            title={`当前断言 v${currentClaimVersion}，最新复核只到 v${reviewedClaimVersion}（0 = 从未复核）：复核的是旧断言`}
+            title={`当前断言 v${currentClaimVersion}，最新核验只到 v${reviewedClaimVersion}（0 = 无核验记录）：核验的是旧断言`}
           >
             复核的是旧断言
           </Badge>
@@ -295,7 +303,7 @@ export function GraphInspector({
           <div className="space-y-2.5">
             {fact && (
               <Section title="事实">
-                <Meta label="置信" value={fact.confidence || '—'} />
+                <Meta label="置信" value={fact.declared_confidence || '—'} />
                 {fact.severity && <Meta label="等级" value={severityLabel(fact.severity)} />}
                 <Meta label="证明" value={fact.proof ?? 'dynamic'} />
                 <Meta label="证据" value={`${fmtInt(evidenceCount)}`} />
@@ -331,6 +339,7 @@ export function GraphInspector({
                 {intent.steer_count ? <Meta label="续话" value={`${intent.steer_count}`} /> : null}
                 {intent.say_count ? <Meta label="插话" value={`${intent.say_count}`} /> : null}
                 {intent.notes?.length ? <Meta label="备注" value={`${intent.notes.length}`} /> : null}
+                {isIntentStopped(intent) && <Meta label="停止" value={intentStopDetail(intent)} mono={false} />}
                 {intent.park_reason && <Meta label="停放" value={intent.park_reason} mono={false} />}
               </Section>
             )}
@@ -341,7 +350,7 @@ export function GraphInspector({
                 {pulse.context_tokens ? (
                   <Meta
                     label="上下文"
-                    value={`${fmtInt(pulse.context_tokens)} / ${fmtInt(pulse.context_window ?? 0)}`}
+                    value={`${fmtInt(pulse.context_tokens)} / ${pulse.context_window ? fmtInt(pulse.context_window) : '未知'}`}
                   />
                 ) : null}
                 {pulse.state && <Meta label="状态" value={pulse.state} />}

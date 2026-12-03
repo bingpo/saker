@@ -169,10 +169,11 @@ func resetAutoResumeBudget(intentID string) {
 }
 
 // autoResumeAfterFailure continues a direction whose run died on the transport.
-// It is called from finish, after settlement, so the intent is already in its
-// terminal state for this attempt; the restart goes through the same explicit
-// retry entry the operator uses (CAS to pending, hold, message redelivery), not
-// through a fresh dispatch the pump could race with.
+// It is called from finish, after settlement, so the intent already carries
+// this attempt's outcome (pending with the failure reason); the restart goes
+// through the same explicit retry entry the operator uses (in-memory
+// reservation, message redelivery), not through a fresh dispatch the pump
+// could race with.
 func (s *Server) autoResumeAfterFailure(runID, intentID, status string, res executor.Result) {
 	if status != model.RunFailed {
 		return
@@ -184,7 +185,9 @@ func (s *Server) autoResumeAfterFailure(runID, intentID, status string, res exec
 		return
 	}
 	in, ok := s.Store.GetIntent(intentID)
-	if !ok || in.Status != model.StatusFailed || in.Aborted || in.Hold {
+	// Only a bare failure continues on its own: a stopped direction (someone
+	// decided, or a watchdog owns the row) stays where settlement put it.
+	if !ok || in.Status != model.StatusPending || in.StoppedBy != "" || in.StoppedReason == "" || s.intentReserved(intentID) {
 		return
 	}
 	if in.RunID != "" && in.RunID != runID {
@@ -239,7 +242,7 @@ func (s *Server) autoResumeFire(runID, intentID string, slot *brake.Slot) {
 		return
 	}
 	cur, ok := s.Store.GetIntent(intentID)
-	if !ok || cur.Aborted || cur.Hold || cur.Status != model.StatusFailed {
+	if !ok || cur.Status != model.StatusPending || cur.StoppedBy != "" || cur.StoppedReason == "" || s.intentReserved(intentID) {
 		return
 	}
 	// The budget is spent when a retry actually starts, not when the timer is

@@ -180,7 +180,7 @@ type Importer struct {
 // fact per host that the ledger does not already know.
 //
 // The capture is attached to a synthetic intent: facts must be traceable to a
-// dispatch (docs/02 invariant 2), and inventing a hidden owner would be worse
+// dispatch, and inventing a hidden owner would be worse
 // than showing an honest "流量导入" row in the queue.
 func (im *Importer) Import(path string) (Result, error) {
 	// A relative path is resolved against the case root, so the caller never has
@@ -250,14 +250,14 @@ func (im *Importer) Import(path string) (Result, error) {
 			continue
 		}
 		if _, err := im.Store.AddFact(model.Fact{
-			IntentID:    in.ID,
-			Kind:        "service",
-			Title:       host.Key,
-			Summary:     summariseHost(host),
-			Doc:         docForHost(host),
-			Confidence:  "observed",
-			Origin:      model.OriginDerived,
-			EvidenceIDs: []string{ev.ID},
+			IntentID:           in.ID,
+			Kind:               "service",
+			Title:              host.Key,
+			Summary:            summariseHost(host),
+			Doc:                docForHost(host),
+			DeclaredConfidence: "observed",
+			Origin:             model.OriginDerived,
+			EvidenceIDs:        []string{ev.ID},
 		}); err != nil {
 			return res, err
 		}
@@ -266,14 +266,14 @@ func (im *Importer) Import(path string) (Result, error) {
 	}
 
 	if _, err := im.Store.AddFact(model.Fact{
-		IntentID:    in.ID,
-		Kind:        "note",
-		Title:       "流量导入",
-		Summary:     fmt.Sprintf("%d 条请求 / %d 个主机", res.Entries, res.Hosts),
-		Doc:         docForImport(hosts),
-		Confidence:  "observed",
-		Origin:      model.OriginDerived,
-		EvidenceIDs: []string{ev.ID},
+		IntentID:           in.ID,
+		Kind:               "note",
+		Title:              "流量导入",
+		Summary:            fmt.Sprintf("%d 条请求 / %d 个主机", res.Entries, res.Hosts),
+		Doc:                docForImport(hosts),
+		DeclaredConfidence: "observed",
+		Origin:             model.OriginDerived,
+		EvidenceIDs:        []string{ev.ID},
 	}); err != nil {
 		return res, err
 	}

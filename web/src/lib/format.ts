@@ -8,25 +8,19 @@ type BadgeVariant = NonNullable<BadgeProps['variant']>
 export function statusKind(status?: string): StatusKind {
   switch (status) {
     case 'running':
-    case 'claimed':
     case 'draft':
       return 'running'
     case 'pending':
     case 'waiting':
       return 'pending'
-    case 'reviewing':
-      return 'running'
     case 'done':
     case 'ready':
     case 'pass':
-    case 'verified':
       return 'success'
     case 'failed':
     case 'error':
     case 'incomplete':
     case 'reject':
-    case 'rejected':
-    case 'review_failed':
       return 'error'
     case 'canceled':
     case 'stale':
@@ -34,7 +28,6 @@ export function statusKind(status?: string): StatusKind {
     case 'needs_evidence':
       return 'warning'
     case 'parked':
-    case 'unverified':
       return 'idle'
     default:
       return 'info'
@@ -43,22 +36,16 @@ export function statusKind(status?: string): StatusKind {
 
 const statusLabels: Record<string, string> = {
   pending: '待办',
-  claimed: '认领',
   running: '运行中',
   waiting: '等待意图',
-  reviewing: '复核中',
   done: '完成',
   failed: '失败',
-  review_failed: '复核未通过',
   parked: '停放',
   canceled: '已取消',
   ready: '可用',
   stale: '已过期',
   draft: '生成中',
   incomplete: '校验未通过',
-  unverified: '未复核',
-  verified: '已复核',
-  rejected: '已否决',
   withdrawn: '已撤回',
   pass: '通过',
   needs_evidence: '缺证据',
@@ -119,8 +106,8 @@ export function runStatusLabel(run?: { status?: string; cancel_cause?: string })
     switch (run.cancel_cause) {
       case 'steer':
         return '转续话'
-      case 'stop_loss':
-        return '止损取消'
+      case 'park':
+        return '停放'
       case 'handoff':
         return '交接取消'
       case 'restart':
@@ -137,11 +124,8 @@ export function runStatusLabel(run?: { status?: string; cancel_cause?: string })
         return '等待人工'
       case 'action_wait':
         return '等待外部结果'
-
       case 'pause':
         return '项目暂停'
-      case 'review_pause':
-        return '复核暂停'
       case 'model_stall':
         return '模型停滞'
       case 'round_timeout':
@@ -155,8 +139,8 @@ export function runStatusLabel(run?: { status?: string; cancel_cause?: string })
 
 /**
  * One sentence for *why* a canceled run was stopped, for the tooltip behind the
- * short label. The label is the same table runStatusLabel uses; this adds the
- * mechanism (who decides, what happens next), not a second vocabulary.
+ * short label. Matches model.CancelCause* in internal/model/model.go and
+ * action.go.
  */
 export function cancelCauseText(cause?: string): string {
   switch (cause) {
@@ -164,8 +148,8 @@ export function cancelCauseText(cause?: string): string {
       return '指挥官取消当前 turn、带轨迹续一轮：会话与已写证据保留'
     case 'retry':
       return '重派：本次 run 让位给同意图的新一次执行'
-    case 'stop_loss':
-      return '止损：显式取消意图后结束本次运行'
+    case 'park':
+      return '停放：由决定而结束（不再做、被取代或等前提），控制面先停运行再停放'
     case 'handoff':
       return '新执行者接班：旧 run 先停，新执行者从同一意图继续（同一统一模型连接）'
     case 'restart':
@@ -175,15 +159,13 @@ export function cancelCauseText(cause?: string): string {
     case 'operator':
       return '操作员在控制台人工取消（或重派前取消旧 run）'
     case 'worker_kill':
-      return '执行者被终止：由执行者或操作员主动终止，意图不再自动重派'
+      return '执行者被终止：由操作员主动终止，意图结算为停放，不再自动重派'
     case 'operator_wait':
       return '人工交接：保留现场并释放执行槽，操作员完成后继续'
     case 'action_wait':
       return '等待外部动作：保留会话并释放执行槽，只在匹配结果或超时后继续'
     case 'pause':
       return '项目暂停：停止指挥官与所有执行者'
-    case 'review_pause':
-      return '复核暂停：取消正在跑的复核，不动指挥官与执行者（项目与复核是两个开关）'
     case 'project_stop':
       return '项目停止/删除：操作员终止整个项目，保留账本与证据'
     case 'model_stall':
@@ -199,11 +181,11 @@ export function cancelCauseText(cause?: string): string {
 }
 
 /**
- * Who set a direction's sticky stop (`intent.held_by`), in operator language.
- * A parent executor is recorded as its participant id (`pt_<intent>`); an
- * unknown/legacy value stays verbatim instead of being guessed into a role.
+ * Who stopped a direction (`intent.stopped_by`), in operator language.
+ * Matches model.StopActor* (`operator` / `commander` / `watchdog`); an unknown
+ * value stays verbatim instead of being guessed into a role.
  */
-export function holdActorLabel(actor?: string): string {
+export function stopActorLabel(actor?: string): string {
   if (!actor) return ''
   switch (actor) {
     case 'operator':
@@ -212,22 +194,59 @@ export function holdActorLabel(actor?: string): string {
       return '指挥官'
     case 'watchdog':
       return '看门狗'
-    case 'worker':
-      return '执行者'
-    case 'unknown':
-      return '未记录'
     default:
-      return actor.startsWith('pt_') ? '发起执行者' : actor
+      return actor
   }
 }
 
 /**
+ * True when a pending direction carries stop fields: someone stopped it, or its
+ * last run failed. The scheduler skips it until an explicit run / retry /
+ * continue clears the fields. A parked direction is not in this state — its
+ * own status is `parked`.
+ */
+export function isIntentStopped(
+  intent?: Pick<Intent, 'status' | 'stopped_by' | 'stopped_reason'>,
+): boolean {
+  return intent?.status === 'pending' && Boolean(intent.stopped_by || intent.stopped_reason)
+}
+
+/**
+ * True when a pending direction has a recorded failure reason and no stop
+ * actor: its previous run failed, and it waits for a decision.
+ */
+export function isLastRunFailed(
+  intent?: Pick<Intent, 'status' | 'stopped_by' | 'stopped_reason'>,
+): boolean {
+  return intent?.status === 'pending' && !intent.stopped_by && Boolean(intent.stopped_reason)
+}
+
+/** Short label for a stopped pending direction ("已停止（操作员）" / "上一轮运行失败"). */
+export function intentStopLabel(
+  intent?: Pick<Intent, 'status' | 'stopped_by' | 'stopped_reason'>,
+): string {
+  if (!isIntentStopped(intent)) return ''
+  if (intent?.stopped_by) return `已停止（${stopActorLabel(intent.stopped_by)}）`
+  return '上一轮运行失败'
+}
+
+/** One-line stop summary with actor/failure label plus recorded reason. */
+export function intentStopDetail(
+  intent?: Pick<Intent, 'status' | 'stopped_by' | 'stopped_reason'>,
+): string {
+  if (!isIntentStopped(intent)) return ''
+  const reason = (intent?.stopped_reason ?? '').trim()
+  if (intent?.stopped_by) {
+    const who = stopActorLabel(intent.stopped_by)
+    return reason ? `${who}停止：${reason}` : `${who}停止`
+  }
+  return reason ? `上一轮运行失败：${reason}` : '上一轮运行失败'
+}
+
+/**
  * exit_reason often opens by naming the same category the label already says
- * ("止损：操作员指令：…"), so the card read "止损取消 · 止损：…". Drop only that
- * repeated head; the rest is the canceller's own words and stays verbatim —
- * a criterion like "连续多轮没有新事实或派发" must survive. The test is the
- * data itself: the token before the colon and the label are prefixes of each
- * other ("止损" / "止损取消"), so no second vocabulary is needed.
+ * ("停放：…"), so the card would read "停放 · 停放：…". Drop only that repeated
+ * head; the rest is the canceller's own words and stays verbatim.
  */
 function withoutRepeatedCause(raw: string, label: string): string {
   if (!label) return raw
@@ -496,14 +515,32 @@ export function shortID(id?: string): string {
 }
 
 /**
- * True only when the direction cites premise facts that are gone or rejected.
- * `frontier.ready` is also false for failed/held directions (they cannot be
- * dispatched either), so readiness alone is not a premise signal — the blocked
- * list is. The badge must not call every non-dispatchable direction a broken
- * premise.
+ * True only when the direction cites premise facts that are gone or withdrawn.
+ * `frontier.ready` is also false for stopped pending directions (they wait for
+ * an explicit run/retry/continue), so readiness alone is not a premise signal —
+ * the blocked list is. The badge must not call every non-dispatchable direction
+ * a broken premise.
  */
 export function hasBrokenPremise(frontier?: FrontierItem): boolean {
   return (frontier?.blocked_on?.length ?? 0) > 0
+}
+
+/** One-word integrity reading of a mounted fact's registered originals. */
+export function integrityLabel(integrity?: string): string {
+  switch (integrity) {
+    case 'none':
+      return '无'
+    case 'not_checked':
+      return '未校验'
+    case 'intact':
+      return '完好'
+    case 'missing':
+      return '缺失'
+    case 'invalid':
+      return '不符'
+    default:
+      return '未知'
+  }
 }
 
 /** One badge-sized marker on a frontier row; `detail` is the full tooltip. */
@@ -537,15 +574,15 @@ export function frontierMarkers(frontier?: FrontierItem): FrontierMarker[] {
     out.push({
       key: 'premise_changed',
       label: `前提已变 ${changed.length}`,
-      detail: `意图创建后，这些前提事实的断言被修改过：${frontierFactList(changed, 4)}。旧断言上的复核不能证明新内容；派发前请核对前提或重做复核。`,
+      detail: `意图创建后，这些挂载事实的断言被修改过：${frontierFactList(changed, 4)}。旧断言上的复核不能证明新内容；按 id 重读后再依赖。`,
       tone: 'warning',
     })
   }
   if (typeof frontier.prerequisites === 'number' && frontier.prerequisites > 0) {
     out.push({
       key: 'prerequisites',
-      label: `前提 ${frontier.prerequisites}`,
-      detail: `该意图依赖 ${frontier.prerequisites} 条硬前提（from_fact_ids）；缺一条或前提被否决都不能派发。`,
+      label: `挂载事实 ${frontier.prerequisites}`,
+      detail: `该意图挂载 ${frontier.prerequisites} 条事实（from_fact_ids）。`,
       tone: 'muted',
     })
   }
@@ -554,7 +591,7 @@ export function frontierMarkers(frontier?: FrontierItem): FrontierMarker[] {
       key: 'no_premise',
       label: '无前提',
       detail:
-        '该意图没有登记硬前提（from_fact_ids 为空）。引用/固定只是阅读上下文，不是前提。',
+        '该意图没有挂载事实（from_fact_ids 为空）。引用/固定只是阅读参考。',
       tone: 'info',
     })
   }
@@ -565,19 +602,6 @@ export function frontierMarkers(frontier?: FrontierItem): FrontierMarker[] {
 export function frontierPremiseChangedText(frontier?: FrontierItem): string {
   const changed = frontier?.premise_changed ?? []
   return changed.length > 0 ? `前提已变：${frontierFactList(changed)}` : ''
-}
-
-/** Human label for the only project premise policy. */
-export function premisePolicyLabel(policy?: string): string {
-  return policy === 'verified_only' || !policy ? '证明优先' : policy
-}
-
-/** What the fixed policy actually enforces, in the operator's words. */
-export function premisePolicyHint(policy?: string): string {
-  if (!policy || policy === 'verified_only') {
-    return '全部必要前提必须是可复核类型，且当前断言已独立复核、核验收据绑定当前断言、原件完整；待核验依赖可先登记，核验前不能派发。成功意图的 vuln/cred 结论会先进入复核。'
-  }
-  return ''
 }
 
 /**

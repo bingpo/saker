@@ -51,7 +51,7 @@ func TestFocusIndexAndAPIExposeTheSameContract(t *testing.T) {
 	pinned := make([]string, 0, 500)
 	for i := 0; i < 500; i++ {
 		long := strings.Repeat("证", 240)
-		f := verifiedFixture(t, st, model.Fact{IntentID: producer.ID, Kind: "host", Title: strings.Repeat("钉", 160), Summary: long})
+		f := proofFixture(t, st, model.Fact{IntentID: producer.ID, Kind: "host", Title: strings.Repeat("钉", 160), Summary: long})
 		pinned = append(pinned, f.ID)
 	}
 	if _, err := st.UpdateIntent(in.ID, func(cur *model.Intent) {
@@ -272,22 +272,22 @@ func TestFocusIndexIsDeterministicAndSurvivesHistoryLoss(t *testing.T) {
 // The worker prompt names the same bounded index and the same complete premise
 // catalogue in a fresh dispatch and in a continuation, so a model switch or a
 // harness compaction does not change the contract it sees. The catalogue itself
-// is the complete premise list: IDs, versions and missing/rejected states, paged
-// without a silent cut.
+// is the complete premise list: IDs, versions and recorded/withdrawn/missing
+// states, paged without a silent cut.
 func TestDispatchContextContractIsSessionIndependentForOldPremise(t *testing.T) {
 	_, st, producer, _ := manyFactLedger(t, 10)
 	old, err := st.AddFact(model.Fact{IntentID: producer.ID, Kind: "cred", Title: "first-hour credential"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rejected, err := st.AddFact(model.Fact{IntentID: producer.ID, Kind: "vuln", Title: "rejected claim"})
+	withdrawn, err := st.AddFact(model.Fact{IntentID: producer.ID, Kind: "vuln", Title: "withdrawn claim"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ReviewFact(model.Review{FactID: rejected.ID, Verdict: "reject", Notes: "fixture"}); err != nil {
+	if _, err := st.WithdrawFact(withdrawn.ID, "operator", "", "fixture"); err != nil {
 		t.Fatal(err)
 	}
-	premises := []string{old.ID, rejected.ID}
+	premises := []string{old.ID, withdrawn.ID}
 	for i := 0; i < 140; i++ {
 		f, err := st.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: fmt.Sprintf("premise %03d", i)})
 		if err != nil {
@@ -329,8 +329,13 @@ func TestDispatchContextContractIsSessionIndependentForOldPremise(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(graph), old.Title) || strings.Contains(string(graph), rejected.Title) {
-		t.Fatal("the graph exposed a non-verified premise title")
+	// The catalogue is the complete premise list: IDs, versions and
+	// recorded/withdrawn/missing states, paged without a silent cut.
+	if strings.Contains(string(graph), withdrawn.Title) {
+		t.Fatal("the graph exposed a withdrawn premise title")
+	}
+	if !strings.Contains(string(graph), old.Title) {
+		t.Fatal("the graph dropped a live premise title")
 	}
 	var catalog struct {
 		IntentID      string   `json:"intent_id"`
@@ -375,14 +380,13 @@ func TestDispatchContextContractIsSessionIndependentForOldPremise(t *testing.T) 
 	if len(seen) != len(premises) {
 		t.Fatalf("catalogue enumerated %d premises, want %d", len(seen), len(premises))
 	}
-	// The catalogue is a decision surface: a premise nobody verified must read
-	// as unverified, not as "recorded" (which means usable). Heat and page order
-	// never change this.
-	if got := seen[old.ID]; got.State != "unverified" || got.Version == 0 {
-		t.Fatalf("old premise in catalogue = %+v, want unverified", got)
+	// The catalogue is a decision surface: a live premise is usable and reads as
+	// "recorded". Heat and page order never change this.
+	if got := seen[old.ID]; got.State != "recorded" || got.Version == 0 {
+		t.Fatalf("old premise in catalogue = %+v, want recorded", got)
 	}
-	if got := seen[rejected.ID]; got.State != "rejected" {
-		t.Fatalf("rejected premise state = %+v, want rejected (heat/order never upgrades trust)", got)
+	if got := seen[withdrawn.ID]; got.State != premiseWithdrawn {
+		t.Fatalf("withdrawn premise state = %+v, want withdrawn (heat/order never upgrades trust)", got)
 	}
 }
 

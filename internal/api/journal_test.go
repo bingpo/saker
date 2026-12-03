@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
 )
@@ -98,8 +96,9 @@ func TestJournalSerializesConcurrentWriters(t *testing.T) {
 	}
 }
 
-// Delivering into a live run must be visible from that run's event stream (and
-// from the console's runEvents reader), not just in the message table.
+// A sent message is visible from the sender's run event stream: messaging is
+// IOA-only, so the run journal is the one durable place the control plane can
+// say "this run said this, to whom".
 func TestCollabMessageIsVisibleInRunEvents(t *testing.T) {
 	f := newAgentFixture(t)
 	run := f.makeLive(t)
@@ -123,33 +122,15 @@ func TestCollabMessageIsVisibleInRunEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	incoming := readJournalFileLines(t, f.srv.DataDir, run.ID)
-	found := false
-	for _, obj := range incoming {
-		if obj["kind"] != "collab_message" {
-			continue
-		}
-		if obj["message_id"] != sent.Message.ID || obj["direction"] != "in" ||
-			obj["delivery"] != model.MessageAccepted {
-			t.Fatalf("in event = %v", obj)
-		}
-		if obj["from"] != f.srcID.ParticipantID || obj["to"] != f.tgtID.ParticipantID {
-			t.Fatalf("in event addressing = %v", obj)
-		}
-		found = true
-	}
-	if !found {
-		t.Fatalf("no collab_message in recipient journal: %v", incoming)
-	}
-
 	outgoing := readJournalFileLines(t, f.srv.DataDir, f.srcID.RunID)
-	if len(outgoing) != 1 || outgoing[0]["direction"] != "out" || outgoing[0]["message_id"] != sent.Message.ID {
+	if len(outgoing) != 1 || outgoing[0]["kind"] != "collab_message" ||
+		outgoing[0]["direction"] != "out" || outgoing[0]["message_id"] != sent.Message.ID {
 		t.Fatalf("sender journal = %v", outgoing)
 	}
 
-	// The console route reads the same file, so the delivery is visible there
-	// too — no second event source, no read-side merge.
-	rec = call(t, f.srv, http.MethodGet, "/api/runs/"+run.ID+"/events?limit=20", nil)
+	// The console route reads the same file, so the send is visible there too —
+	// no second event source, no read-side merge.
+	rec = call(t, f.srv, http.MethodGet, "/api/runs/"+f.srcID.RunID+"/events?limit=20", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"kind":"collab_message"`) {
 		t.Fatalf("runEvents: %d %s", rec.Code, rec.Body.String())
 	}
@@ -206,47 +187,6 @@ func TestMessageToFinishedRunIsNotJournaled(t *testing.T) {
 	}
 }
 
-// A delivery into the commander's live turn is journalled on the commander run
-// as well: "who interrupted the commander" is part of the same audit surface as
-// an executor run.
-func TestCommanderMessageDeliveryIsJournaled(t *testing.T) {
-	f := newAgentFixture(t)
-	run, err := f.p.Store.AddRun(model.Run{Purpose: "commander", Node: "local"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(f.srv.CommanderDir(), ".saker")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	marker := `{"url":"http://127.0.0.1:18766","agent":"local","session":"s_commander"}`
-	if err := os.WriteFile(filepath.Join(dir, "aop-session.json"), []byte(marker), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	openTestJournal(t, f.srv, run.ID)
-	defer f.srv.closeJournal(run.ID)
-
-	msg, isNew, err := f.p.Store.AddMessage(model.Message{
-		ProjectID: f.p.ID, FromParticipantID: f.srcID.ParticipantID,
-		ToParticipantID: collab.CommanderID, Kind: "question", Text: "指挥官，看下这条",
-		IdempotencyKey: "k-commander", Status: model.MessageQueued,
-	})
-	if err != nil || !isNew {
-		t.Fatalf("AddMessage: new=%v err=%v", isNew, err)
-	}
-	delivered := f.srv.deliverToCommander(context.Background(), msg)
-	if delivered.Status != model.MessageAccepted {
-		t.Fatalf("delivery = %+v", delivered)
-	}
-
-	lines := readJournalFileLines(t, f.srv.DataDir, run.ID)
-	if len(lines) != 1 || lines[0]["kind"] != "collab_message" ||
-		lines[0]["message_id"] != msg.ID || lines[0]["direction"] != "in" ||
-		lines[0]["delivery"] != model.MessageAccepted {
-		t.Fatalf("commander journal = %v", lines)
-	}
-}
-
 // A queued message injected into a run's prompt is auditable from the run log:
 // the prompt itself lives only in the harness session, so without this event
 // "was it injected, and how big was it" would be unanswerable afterwards.
@@ -258,12 +198,18 @@ func TestInjectionRecordedInRunEvents(t *testing.T) {
 	}
 	f.srv.LocalNode = "local"
 
-	// Queue a message while the target is not running, then dispatch it: the
-	// dispatch prompt carries the message and must journal the injection.
-	rec := f.call(t, f.srcID, http.MethodPost, "/api/messages",
-		sendBody(f.tgtID.ParticipantID, "k-inject", "派发时带上的那句话"))
-	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"delivery":"queued"`) {
-		t.Fatalf("queue: %d %s", rec.Code, rec.Body.String())
+	// A saved IOA message for the target rides the dispatch prompt and must
+	// journal the injection: the prompt itself lives only in the harness
+	// session, so without this event "was it injected, and how big was it" would
+	// be unanswerable afterwards.
+	f.srv.NativeInbox = func(participant, after string) ([]NativeMessage, error) {
+		if participant != f.tgtID.ParticipantID {
+			return nil, nil
+		}
+		return []NativeMessage{{
+			IOAMessageID: "m-native-1", EventID: "evt-native-1", From: "pt_peer",
+			To: participant, Text: "派发时带上的那句话", Status: "saved",
+		}}, nil
 	}
 	runID, err := f.srv.StartRun(f.target.ID)
 	if err != nil {
@@ -285,7 +231,7 @@ func TestInjectionRecordedInRunEvents(t *testing.T) {
 	if injected == nil {
 		t.Fatalf("no injected event in run journal: %v", lines)
 	}
-	if injected["source"] != "message" || injected["prompt_section"] != "inbox" ||
+	if injected["source"] != "message" || injected["prompt_section"] != "native_inbox" ||
 		injected["run_id"] != runID {
 		t.Fatalf("injected event = %v", injected)
 	}

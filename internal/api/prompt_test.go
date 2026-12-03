@@ -24,20 +24,21 @@ func testDB() store.DB {
 				Doc:         "用 uid=2 的 cookie 请求 GET /admin",
 				FromFactIDs: []string{"f_1"},
 			},
-			{ID: "in_old", Title: "扫端口", Status: model.StatusFailed},
+			// A last-round failure: a pending row with the failure recorded.
+			{ID: "in_old", Title: "扫端口", Status: model.StatusPending, StoppedReason: "运行失败：测试"},
 			{ID: "in_park", Title: "测 SSRF", Status: model.StatusParked, ParkReason: "需要内网出口"},
 			{ID: "in_run", Title: "测登录限速", Status: model.StatusRunning},
 		},
 		Facts: []model.Fact{{
-			ID:         "f_1",
-			Kind:       "host",
-			Title:      "10.0.0.5 开放 8080",
-			Summary:    "tomcat 9.0.31",
-			Doc:        "curl -s http://10.0.0.5:8080/ → Server: Apache-Coyote/1.1",
-			Confidence: "observed",
-			Origin:     model.OriginDeclared,
+			ID:                 "f_1",
+			Kind:               "host",
+			Title:              "10.0.0.5 开放 8080",
+			Summary:            "tomcat 9.0.31",
+			Doc:                "curl -s http://10.0.0.5:8080/ → Server: Apache-Coyote/1.1",
+			DeclaredConfidence: "observed",
+			Origin:             model.OriginDeclared,
 		}},
-		Goals: []model.Goal{{Statement: "拿到管理员权限", QuantifiedTarget: "至少一条 verified 的 vault fact"}},
+		Goals: []model.Goal{{Statement: "拿到管理员权限", QuantifiedTarget: "至少一条可复现的 vault 事实"}},
 	}
 }
 
@@ -48,7 +49,7 @@ func TestMissingSourceFactIsNotSilentlyIgnorable(t *testing.T) {
 	db := testDB()
 	db.Intents[0].FromFactIDs = []string{"f_missing"}
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
-	for _, want := range []string{"前提无法核对", "按未成立处理", "不得当已确认前提"} {
+	for _, want := range []string{"挂载的事实无法核对", "按未成立处理", "在交接里写明缺失"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("missing premise is not stated plainly (%q):\n%s", want, p)
 		}
@@ -63,7 +64,6 @@ const expectedExecutorOpening = "你是执行者。下面的意图是发起者�
 
 func TestBuildPromptSections(t *testing.T) {
 	db := testDB()
-	db.Facts[0].Status = "verified"
 	p := BuildPrompt(db, db.Intents[0], "10.0.0.0/24", "", "", 0, true)
 
 	for _, want := range []string{
@@ -82,10 +82,10 @@ func TestBuildPromptSections(t *testing.T) {
 		"10.0.0.5 开放 8080",
 		"tomcat 9.0.31",
 		"## 简报",
-		"已停放（明确不再走）",
+		"已停放（不是待办，可显式重开）",
 		"测 SSRF",
 		"需要内网出口",
-		"上次失败（只是历史，是否重走自己判断）",
+		"上一轮运行失败（历史记录，不是结论；是否重走由本轮判断）",
 		"扫端口",
 		"没有记录原因",
 		"在跑的其他意图",
@@ -97,9 +97,9 @@ func TestBuildPromptSections(t *testing.T) {
 		"## 本轮输入文件（只读）",
 		runInputFile,
 		"不要把整份文件读进上下文",
-		"## 交接（必做）",
-		".saker/facts.jsonl",
-		"跑完没结论也要写一条 `note`",
+		"## 事实写入",
+		`"$SAKER_BIN" declare`,
+		"发现的事实写入账本",
 		// The evidence example must be a path the model can copy: the old
 		// placeholder ("本目录真实文件") said nothing about where to put it, and
 		// the false rule "`.saker/` 里的不算" contradicted the ledger (any real
@@ -156,7 +156,7 @@ func TestBuildPromptSections(t *testing.T) {
 	}
 
 	// A failed run is history, not a verdict: it must not be listed as parked.
-	if strings.Contains(p, "已停放（明确不再走）：\n- 扫端口") {
+	if strings.Contains(p, "已停放（不是待办，可显式重开）：\n- 扫端口") {
 		t.Error("failed intent listed as parked")
 	}
 	if strings.Contains(p, "上次执行失败") {
@@ -164,7 +164,7 @@ func TestBuildPromptSections(t *testing.T) {
 	}
 
 	// The intent itself must never be excluded from the brief by budget.
-	if strings.Contains(p, "已停放（明确不再走）：\n- 验证 /admin 越权") {
+	if strings.Contains(p, "已停放（不是待办，可显式重开）：\n- 验证 /admin 越权") {
 		t.Error("intent listed as its own exclusion")
 	}
 	if strings.Contains(p, "- 测登录限速\n- 测登录限速") {
@@ -181,11 +181,82 @@ func TestBuildPromptSections(t *testing.T) {
 
 func TestHandoffAllowsProgressiveDeclarations(t *testing.T) {
 	var b strings.Builder
-	writeHandoff(&b)
-	for _, want := range []string{"运行中确认一条结论即可追加", "不必等本轮结束", "每行一个完整 JSON"} {
+	writeHandoff(&b, "")
+	for _, want := range []string{"发现的事实写入账本", "共享事实实时可见", "声明体："} {
 		if !strings.Contains(b.String(), want) {
 			t.Fatalf("missing progressive contract: %s", want)
 		}
+	}
+}
+
+// The fact-writing section says how a discovered fact is written into the
+// ledger: it carries no mandatory/optional framing, and the retired
+// "no declaration = no handoff" sentence stays gone (operator, 2026-12-03).
+// Other brief sections keep their own "（可选）" labels (subtasks, playbooks), so
+// that check is scoped to the fact-writing section itself.
+func TestHandoffSectionDescribesWritesWithoutRequirementFraming(t *testing.T) {
+	db := testDB()
+	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
+	for _, want := range []string{"## 事实写入", "发现的事实写入账本"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("brief missing the fact-writing description %q:\n%s", want, p)
+		}
+	}
+	for _, banned := range []string{"（必做）", "没有声明 = 这一轮没有交接", "不是每轮的产出要求", "什么都不写", "跑完没结论也要写一条"} {
+		if strings.Contains(p, banned) {
+			t.Errorf("brief states whether declarations are required (%q):\n%s", banned, p)
+		}
+	}
+
+	var b strings.Builder
+	writeHandoff(&b, "")
+	section := b.String()
+	for _, banned := range []string{"（必做）", "（可选）"} {
+		if strings.Contains(section, banned) {
+			t.Errorf("fact-writing section labels itself %q:\n%s", banned, section)
+		}
+	}
+	for _, want := range []string{"**身份**", "**断言类型**", "**结论可复核**", "**证据**", "**更正、撤回与死后打捞**", "**收口**"} {
+		if !strings.Contains(section, want) {
+			t.Errorf("fact-writing section lost declaration rule %q", want)
+		}
+	}
+}
+
+// The handoff contract is a task book, not a manual: every extra rule costs
+// evidence budget and repeats what the skill or the harness tool description
+// already says. It is compressed to six statements (identity, claim type,
+// reproducibility, evidence, correction/withdrawal/salvage, closure) plus the
+// conditional evaluator note. This pins the shape so a later edit cannot grow it
+// back into a numbered manual without a deliberate review; the failing case is a
+// seventh top-level rule, which is what the pre-narrowing section had.
+func TestHandoffContractStaysCompact(t *testing.T) {
+	var plain strings.Builder
+	writeHandoff(&plain, "")
+	rules := 0
+	for _, line := range strings.Split(plain.String(), "\n") {
+		if strings.HasPrefix(line, "- ") {
+			rules++
+		}
+	}
+	if rules != 6 {
+		t.Fatalf("handoff has %d top-level rules, want 6:\n%s", rules, plain.String())
+	}
+	for _, want := range []string{"**身份**", "**断言类型**", "**结论可复核**", "**证据**", "**更正、撤回与死后打捞**", "**收口**"} {
+		if !strings.Contains(plain.String(), want) {
+			t.Fatalf("handoff lost rule %q:\n%s", want, plain.String())
+		}
+	}
+
+	// The evaluator note is conditional: only an evaluated run can be reopened
+	// after the stop, so a plain run must not be told it will be evaluated.
+	if strings.Contains(plain.String(), "你停手后本轮还要过验收评估") {
+		t.Fatal("plain run was told it will be evaluated")
+	}
+	var evaluated strings.Builder
+	writeHandoff(&evaluated, "必须拿到 admin 200")
+	if !strings.Contains(evaluated.String(), "你停手后本轮还要过验收评估") {
+		t.Fatal("evaluated run lost the post-stop evaluation note")
 	}
 }
 
@@ -206,7 +277,7 @@ func TestBuildPromptEvidenceBaseIsUnified(t *testing.T) {
 		"图和接口里显示的是 cases 根相对（带 `in_xxx/` 前缀）",
 		"声明路径必须和文件实际位置一致",
 		"解析结果必须落在项目 cases 目录内的某个 case",
-		"`../../x` 会让整行 JSON 被跳过",
+		"`../../x` 会让整条声明被拒绝",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt missing the unified evidence rule %q\n---\n%s", want, p)
@@ -239,7 +310,8 @@ func TestBuildPromptDefinesUsefulEvidence(t *testing.T) {
 		"它们跑出来的原始输出才算",
 		"每条结论附可复核的原始证据",
 		"只登记为线索（confidence=inferred）",
-		"不写成已验证结论",
+		"核验只是可选的独立记录",
+		"结论是否成立以证据为准",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("prompt missing evidence standard %q:\n%s", want, p)
@@ -247,16 +319,16 @@ func TestBuildPromptDefinesUsefulEvidence(t *testing.T) {
 	}
 
 	// The standard belongs to the deliverable, stated before the declaration
-	// mechanics: read after the handoff header, it is just an afterthought.
-	if strings.Index(p, "## 证据") > strings.Index(p, "## 交接") {
-		t.Fatalf("evidence contract placed after handoff:\n%s", p)
+	// mechanics: read after the fact-writing header, it is just an afterthought.
+	if strings.Index(p, "## 证据") > strings.Index(p, "## 事实写入") {
+		t.Fatalf("evidence contract placed after fact writing:\n%s", p)
 	}
 }
 
 func TestEvidenceContractRemainsWithoutProjectConstraints(t *testing.T) {
 	db := testDB()
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
-	if !strings.Contains(p, "每条结论附可复核的原始证据") || !strings.Contains(p, "不写成已验证结论") {
+	if !strings.Contains(p, "每条结论附可复核的原始证据") || !strings.Contains(p, "核验只是可选的独立记录") {
 		t.Fatal("disabling project constraints removed the executor evidence contract")
 	}
 }
@@ -317,7 +389,6 @@ func TestBuildPromptLeavesToolUseToTheHarness(t *testing.T) {
 		"grep",
 		"glob",
 		"read/",
-		"subagent",
 		"/dev/null",
 		"curl -o",
 		"neutron -u",
@@ -331,14 +402,27 @@ func TestBuildPromptLeavesToolUseToTheHarness(t *testing.T) {
 		}
 	}
 
-	// The task contract must survive the cleanup.
+	// The 4.1 subtask section is the one exception that names a harness tool on
+	// purpose: the native `subagent` modes (sync/fork/async) are a capability the
+	// executor would otherwise not know it has, and the section only says what
+	// the tool buys plus the "material must be refined into a fact/lead/evidence"
+	// rule — it does not teach how to call any tool, and the mode mechanics stay
+	// in the harness tool description.
+	if !strings.Contains(p, "本轮工具面有 harness 原生 `subagent` 时") {
+		t.Errorf("prompt lost the native subagent capability line")
+	}
+
+	// The task contract must survive the cleanup. Playbook recording moved out
+	// of the mandatory handoff into its own optional section; its two anchors
+	// moved with it.
 	for _, want := range []string{
 		"## 纪律",
-		"## 交接（必做）",
+		"## 事实写入",
 		"证据放 case 根目录",
-		"写进 `.saker/facts.jsonl`",
-		"项目打法库",
-		"是否记录和复用由你判断",
+		`"$SAKER_BIN" declare`,
+		"写入账本",
+		"## 打法（可选）",
+		"是否记录由你判断",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt lost task contract %q", want)
@@ -369,7 +453,7 @@ func TestPromptCarriesNoToolCommandLines(t *testing.T) {
 		{"full dispatch", BuildPromptWithFocus(db, in, "10.0.0.0/24", "/data/pocs", "/data/kb",
 			time.Minute, true, true, "上一轮接班笔记：先核 /admin 的读权限。")},
 		{"no optional summaries", buildPromptWithoutOptionalSummaries(db, in, "10.0.0.0/24", "/data/pocs", "/data/kb",
-			time.Minute, true, true, "", false)},
+			time.Minute, true, true, "")},
 		{"bare dispatch", BuildPrompt(db, in, "", "/data/pocs", "", 0, false)},
 		{"commander turn input", (&Server{APIBase: "http://127.0.0.1:8080"}).CommanderHeader() + "\n\n" +
 			decider.CommanderRoundPrompt(board.View{}, "## 笔记正文\n固定夹具。\n",
@@ -472,9 +556,10 @@ func TestBuildPromptCarriesEvalAndPlaybooks(t *testing.T) {
 		}},
 		Facts: []model.Fact{
 			{ID: "f_note", Kind: "note", Title: "普通事实", Summary: "不是打法"},
-			// A confirmed playbook needs sources that a verifier proved and that
-			// carry bytes; otherwise the brief labels it a candidate.
-			{ID: "f_src", Kind: "vuln", Title: "已核验来源", Status: "verified", ClaimVersion: 1, EvidenceIDs: []string{"ev_1"}},
+			// A confirmed playbook needs sources that carry bytes and match the
+			// claim version the confirmation bound; otherwise the brief labels it
+			// a candidate.
+			{ID: "f_src", Kind: "vuln", Title: "有证据来源", ClaimVersion: 1, EvidenceIDs: []string{"ev_1"}},
 		},
 		Playbooks: []model.Playbook{
 			{ID: "pb_old", Title: "旧打法", When: "旧", Status: model.PlaybookConfirmed, Origin: model.PlaybookFromExecutor, FromFactIDs: []string{"f_src"}, FromFactClaims: map[string]uint64{"f_src": 1}},
@@ -521,10 +606,10 @@ func TestPlaybookRecallKeepsRelevantAndOmitsUnrelatedEntries(t *testing.T) {
 }
 
 // Only three confirmed entries fit in the brief, and the slots go to entries
-// whose sources actually back them: a writer's declaration with an unverified
-// source is a candidate line, never a fourth "[确认]" and never a displaced
-// qualified entry.
-func TestUnverifiedDeclarationDoesNotTakeAConfirmedSlot(t *testing.T) {
+// whose sources actually back them: a writer's declaration with a source that
+// carries no evidence is a candidate line, never a fourth "[确认]" and never a
+// displaced qualified entry.
+func TestUnevidencedDeclarationDoesNotTakeAConfirmedSlot(t *testing.T) {
 	qualified := func(id, title string) model.Playbook {
 		return model.Playbook{ID: id, Title: title, When: "thinkphp 5.0", Status: model.PlaybookConfirmed,
 			FromFactIDs: []string{"f_good"}, FromFactClaims: map[string]uint64{"f_good": 1}}
@@ -532,14 +617,14 @@ func TestUnverifiedDeclarationDoesNotTakeAConfirmedSlot(t *testing.T) {
 	db := store.DB{
 		Intents: []model.Intent{{ID: "in_x", Title: "打 ThinkPHP", Description: "thinkphp 5.0"}},
 		Facts: []model.Fact{
-			{ID: "f_good", Kind: "vuln", Title: "已核验来源", Status: "verified", ClaimVersion: 1, EvidenceIDs: []string{"ev_1"}},
-			{ID: "f_bad", Kind: "vuln", Title: "未核验来源", ClaimVersion: 1},
+			{ID: "f_good", Kind: "vuln", Title: "有证据来源", ClaimVersion: 1, EvidenceIDs: []string{"ev_1"}},
+			{ID: "f_bad", Kind: "vuln", Title: "无证据来源", ClaimVersion: 1},
 		},
 		Playbooks: []model.Playbook{
 			qualified("pb_a", "ThinkPHP 打法 A"),
 			qualified("pb_b", "ThinkPHP 打法 B"),
 			qualified("pb_c", "ThinkPHP 打法 C"),
-			{ID: "pb_bad", Title: "ThinkPHP 未核验打法", When: "thinkphp 5.0",
+			{ID: "pb_bad", Title: "ThinkPHP 无证据打法", When: "thinkphp 5.0",
 				Status: model.PlaybookConfirmed, FromFactIDs: []string{"f_bad"}},
 		},
 	}
@@ -552,11 +637,11 @@ func TestUnverifiedDeclarationDoesNotTakeAConfirmedSlot(t *testing.T) {
 	if got := strings.Count(p, "[确认]"); got != 3 {
 		t.Fatalf("confirmed lines = %d, want the 3 qualified entries:\n%s", got, p)
 	}
-	if !strings.Contains(p, "[候选·未验证] ThinkPHP 未核验打法") {
+	if !strings.Contains(p, "[候选·来源待补] ThinkPHP 无证据打法") {
 		t.Fatalf("unqualified declaration is not a candidate line:\n%s", p)
 	}
-	if strings.Contains(p, "[确认] ThinkPHP 未核验打法") {
-		t.Fatalf("an unverified source was labelled confirmed:\n%s", p)
+	if strings.Contains(p, "[确认] ThinkPHP 无证据打法") {
+		t.Fatalf("an unevidenced source was labelled confirmed:\n%s", p)
 	}
 }
 
@@ -581,7 +666,7 @@ func TestPlaybookCandidatesAreLabelledAndRankedBelowConfirmed(t *testing.T) {
 	db := store.DB{
 		Intents: []model.Intent{{ID: "in_x", Title: "打 ThinkPHP", Description: "thinkphp 5.0"}},
 		Facts: []model.Fact{
-			{ID: "f_src", Kind: "vuln", Title: "已核验来源", Status: "verified", EvidenceIDs: []string{"ev_1"}},
+			{ID: "f_src", Kind: "vuln", Title: "有证据来源", EvidenceIDs: []string{"ev_1"}},
 		},
 		Playbooks: []model.Playbook{
 			{ID: "pb_confirmed", Title: "ThinkPHP RCE", When: "5.0.x 可用", Status: model.PlaybookConfirmed, FromFactIDs: []string{"f_src"}},
@@ -593,7 +678,7 @@ func TestPlaybookCandidatesAreLabelledAndRankedBelowConfirmed(t *testing.T) {
 		},
 	}
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
-	if !strings.Contains(p, "[候选·未验证] ThinkPHP 反序列化") {
+	if !strings.Contains(p, "[候选·来源待补] ThinkPHP 反序列化") {
 		t.Fatalf("candidate missing or unlabelled:\n%s", p)
 	}
 	if strings.Contains(p, "Redis 未授权") {
@@ -677,7 +762,7 @@ func TestBuildPromptTruncatesSourceFacts(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		id := "f_" + string(rune('a'+i%26)) + string(rune('a'+i/26))
 		ids = append(ids, id)
-		facts = append(facts, model.Fact{ID: id, Kind: "host", Status: "verified", Title: "事实 " + id, Summary: big})
+		facts = append(facts, model.Fact{ID: id, Kind: "host", Title: "事实 " + id, Summary: big})
 	}
 	db := store.DB{
 		Intents: []model.Intent{{ID: "in_x", Title: "大清单", FromFactIDs: ids}},
@@ -687,20 +772,24 @@ func TestBuildPromptTruncatesSourceFacts(t *testing.T) {
 	if !strings.Contains(p, "（已截断，其余事实未列出；需要时按 fact id 取）") {
 		t.Fatalf("expected truncation marker, got:\n%s", p)
 	}
-	if n := len([]rune(p)); n > factsBudget+5000 {
+	// The bound is the facts budget plus the fixed sections (identity, subtasks,
+	// discipline, evidence, handoff, playbook pointers). The slack covers those,
+	// not extra facts: the 40 big summaries would be ~16000 runes on their own.
+	if n := len([]rune(p)); n > factsBudget+6000 {
 		t.Fatalf("prompt not bounded: %d runes", n)
 	}
 }
 
-// The dispatch brief carries the summary layer: id/kind/status/title, a clipped
-// summary and the evidence state. Commands and raw output (the doc) stay in the
-// ledger and are read by id (docs/17 §3.1).
+// The dispatch brief carries the summary layer: id/kind/title, a clipped summary
+// and the evidence state. Commands and raw output (the doc) stay in the ledger
+// and are read by id (docs/17 §3.1). There is no review-state column: a fact row
+// has no verdict, and the only state marker is withdrawal.
 func TestBuildPromptFactRowsAreTheSummaryLayer(t *testing.T) {
 	summary := strings.Repeat("可复现的注入点。", 100) // 800 runes
 	db := store.DB{
 		Intents: []model.Intent{{ID: "in_x", Title: "看一条事实", FromFactIDs: []string{"f_1"}}},
 		Facts: []model.Fact{{
-			ID: "f_1", Kind: "vuln", Title: "SQL 注入", Status: "verified",
+			ID: "f_1", Kind: "vuln", Title: "SQL 注入",
 			Summary:     summary,
 			Doc:         "curl -s 'http://t/?id=1' --data ...\n原始响应正文",
 			EvidenceIDs: []string{"e_1"},
@@ -709,7 +798,7 @@ func TestBuildPromptFactRowsAreTheSummaryLayer(t *testing.T) {
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
 
 	for _, want := range []string{
-		"### f_1 · vuln · verified · SQL 注入",
+		"### f_1 · vuln · SQL 注入",
 		"可复现的注入点。",
 		"证据：1 条",
 		"（摘要层；正文与证据按 fact id 取）",
@@ -931,90 +1020,79 @@ func TestTaskSourceLine(t *testing.T) {
 // titles may carry newlines, and a title is only a label, so it is folded to one
 // line and clipped at 40 runes. An empty title omits the「title」part instead of
 // producing empty quotes.
-// TestFactStatusMarkers pins the one-line status label of a fact row. The old
-// blanket "待复核假设" label treated a note, a rejected fact and an unverified
-// fact as the same thing; each now says what it may be used for.
-func TestFactStatusMarkers(t *testing.T) {
+// TestFactMarkers pins the one-line label in front of a fact row. A fact has no
+// verification state, so there are only three shapes: a live record (no label),
+// a note (reference material, not a conclusion) and a withdrawn record. The old
+// blanket "待复核假设" label and the verified/unverified/rejected wording are gone.
+func TestFactMarkers(t *testing.T) {
+	withdrawnAt := time.Now()
 	cases := []struct {
 		name   string
 		fact   model.Fact
 		marker string
 	}{
-		{"verified", model.Fact{ID: "f_ok", Kind: "host", Status: "verified", Title: "已核验"}, ""},
-		{"note", model.Fact{ID: "f_note", Kind: "note", Status: "unverified", Title: "线索"},
-			"【未核验线索：note 永不复核，不能当作前提；只能用于验证或反证】\n"},
-		{"note with legacy status", model.Fact{ID: "f_note2", Kind: "note", Title: "旧线索"},
-			"【未核验线索：note 永不复核，不能当作前提；只能用于验证或反证】\n"},
-		{"rejected", model.Fact{ID: "f_rej", Kind: "vuln", Status: "rejected", Title: "已否定"},
-			"【已否定：不能作为前提】\n"},
-		{"withdrawn", model.Fact{ID: "f_wd", Kind: "note", Status: "withdrawn", Title: "已撤回"},
-			"【已撤回：不构成结论，不得作为前提；仅可按 id 查阅历史】\n"},
-		{"unverified", model.Fact{ID: "f_unv", Kind: "host", Status: "unverified", Title: "未核验"},
-			"【未核验·待复核：不是已确认前提；只能用于验证或反证，不能代替 from_fact_ids 的准入】\n"},
-		{"empty status", model.Fact{ID: "f_empty", Kind: "host", Title: "旧数据"},
-			"【状态未知：按未核验对待】\n"},
+		{"live", model.Fact{ID: "f_ok", Kind: "host", Title: "活跃事实"}, ""},
+		{"note", model.Fact{ID: "f_note", Kind: "note", Title: "线索"},
+			"【线索：note 只用于验证或反证】\n"},
+		{"withdrawn", model.Fact{ID: "f_wd", Kind: "note", Title: "已撤回", RetractedAt: &withdrawnAt},
+			"【已撤回：不构成结论；仅可按 id 查阅历史】\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := renderFact(tc.fact, false)
+			got := renderFact(tc.fact)
 			if tc.marker == "" {
 				if strings.HasPrefix(got, "【") {
-					t.Fatalf("verified fact carries a status label: %q", got)
+					t.Fatalf("fact carries an unexpected state label: %q", got)
 				}
 				return
 			}
 			if !strings.HasPrefix(got, tc.marker) {
-				t.Fatalf("status label = %q, want prefix %q", got, tc.marker)
+				t.Fatalf("state label = %q, want prefix %q", got, tc.marker)
 			}
 		})
 	}
 
-	// Integration: source-facts rows use the same renderer, and the old blanket
-	// label is gone from the prompt entirely.
+	// Integration: source-facts rows use the same renderer, and no retired
+	// review-state word survives in the prompt.
 	db := testDB()
-	db.Intents[0].FromFactIDs = []string{"f_note", "f_rej", "f_unv", "f_empty"}
+	db.Intents[0].FromFactIDs = []string{"f_note", "f_live", "f_wd"}
 	db.Facts = []model.Fact{
-		{ID: "f_note", Kind: "note", Status: "unverified", Title: "线索"},
-		{ID: "f_rej", Kind: "vuln", Status: "rejected", Title: "已否定"},
-		{ID: "f_unv", Kind: "host", Status: "unverified", Title: "未核验"},
-		{ID: "f_empty", Kind: "host", Title: "旧数据"},
+		{ID: "f_note", Kind: "note", Title: "线索"},
+		{ID: "f_live", Kind: "host", Title: "活跃事实"},
+		{ID: "f_wd", Kind: "vuln", Title: "已撤回", RetractedAt: &withdrawnAt},
 	}
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
 	for _, want := range []string{
-		"【未核验线索：note 永不复核",
-		"【已否定：不能作为前提】",
-		"【未核验·待复核：不是已确认前提",
-		"【状态未知：按未核验对待】",
+		"【线索：note 只用于验证或反证】",
+		"【已撤回：不构成结论；仅可按 id 查阅历史】",
 		"### f_note · note",
-		"### f_rej · vuln",
+		"### f_live · host",
+		"### f_wd · vuln",
 	} {
 		if !strings.Contains(p, want) {
-			t.Fatalf("prompt missing fact status label %q:\n%s", want, p)
+			t.Fatalf("prompt missing fact marker %q:\n%s", want, p)
 		}
 	}
-	if strings.Contains(p, "【待复核假设：仅供核对") {
-		t.Fatalf("prompt still carries the old blanket assumption label:\n%s", p)
+	for _, retired := range []string{"【待复核假设：仅供核对", "【已否定：不构成结论】", "【状态未知：按未核验对待】", "· verified", "· unverified", "· rejected"} {
+		if strings.Contains(p, retired) {
+			t.Fatalf("prompt resurrected the retired review-state wording %q:\n%s", retired, p)
+		}
 	}
 }
 
-// TestContextFactsAreReadingChoicesNotPremises pins the context-facts section:
-// it is a reading selection, not a premise admission, and its heading names the
-// unverified lead role instead of calling every row a pending assumption.
 func TestContextFactsAreReadingChoicesNotPremises(t *testing.T) {
 	db := testDB()
 	db.Intents[0].ContextFactIDs = []string{"f_ctx", "f_note"}
 	db.Facts = append(db.Facts,
-		model.Fact{ID: "f_ctx", Kind: "host", Status: "unverified", Title: "UNVERIFIED-TITLE", Summary: "UNVERIFIED-SUMMARY"},
+		model.Fact{ID: "f_ctx", Kind: "host", Title: "LIVE-TITLE", Summary: "LIVE-SUMMARY"},
 		model.Fact{ID: "f_note", Kind: "note", Title: "一条线索"},
 	)
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
 
 	for _, want := range []string{
-		"## 参考事实与未核验线索",
-		"这些是阅读选择，不是必要前提。",
-		"未核验条目只用于验证或反证，不得在叙述中当作已确认结论，也不能代替 from_fact_ids 的准入；note 永不进入复核。",
-		"【未核验·待复核：不是已确认前提",
-		"【未核验线索：note 永不复核",
+		"## 参考事实",
+		"这些是阅读选择，不是本意图挂载的事实；正文照录，是否采信结合证据自行判断，记录状态见账本。",
+		"【线索：note 只用于验证或反证】",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("context-facts section missing %q:\n%s", want, p)
@@ -1023,12 +1101,13 @@ func TestContextFactsAreReadingChoicesNotPremises(t *testing.T) {
 	if strings.Contains(p, "## 参考事实与待复核假设") {
 		t.Fatalf("context-facts section still uses the old heading:\n%s", p)
 	}
-	if !strings.Contains(p, "### f_ctx · host · unverified") || strings.Contains(p, "UNVERIFIED-") {
-		t.Fatal("unverified context fact must appear as a placeholder")
+	if !strings.Contains(p, "### f_ctx · host · LIVE-TITLE") || !strings.Contains(p, "LIVE-SUMMARY") {
+		t.Fatal("a live context fact must show its title and summary")
 	}
-	// The premise section (source facts by from_fact_ids) and the context
-	// section are different admission channels, in that order.
-	premises, context := strings.Index(p, "## 派生自这些事实"), strings.Index(p, "## 参考事实与未核验线索")
+	if strings.Contains(p, "unverified") || strings.Contains(p, "未核验") {
+		t.Fatalf("context-facts section resurrected the retired review-state wording:\n%s", p)
+	}
+	premises, context := strings.Index(p, "## 派生自这些事实"), strings.Index(p, "## 参考事实")
 	if premises < 0 || context < 0 || premises > context {
 		t.Fatalf("premise/context order: premises=%d context=%d\n%s", premises, context, p)
 	}
@@ -1045,32 +1124,27 @@ func TestParkedReasonSurvivesTheBriefClip(t *testing.T) {
 	}
 }
 
-// With review off there is no verdict to wait for: an unverified fact keeps its
-// status and its warning, but its text is shown instead of being replaced by an
-// id-only placeholder. Visibility is not promotion.
-func TestRenderFactShowsTextWhenReviewIsOff(t *testing.T) {
-	f := model.Fact{ID: "f_x", Kind: "host", Status: "unverified", Title: "TITLE-X", Summary: "SUMMARY-X"}
-	hidden := renderFact(f, false)
-	if strings.Contains(hidden, "TITLE-X") || strings.Contains(hidden, "SUMMARY-X") {
-		t.Fatalf("review-on rendering leaked the text: %q", hidden)
-	}
-	shown := renderFact(f, true)
-	for _, want := range []string{"TITLE-X", "SUMMARY-X", "unverified"} {
+// A live fact renders its title and summary with no caveat: the row has no
+// review state, and the evidence line is the reader's material.
+func TestRenderFactShowsLiveText(t *testing.T) {
+	f := model.Fact{ID: "f_x", Kind: "host", Title: "TITLE-X", Summary: "SUMMARY-X"}
+	shown := renderFact(f)
+	for _, want := range []string{"TITLE-X", "SUMMARY-X", "（无证据）"} {
 		if !strings.Contains(shown, want) {
-			t.Fatalf("review-off rendering missing %q: %q", want, shown)
+			t.Fatalf("rendering missing %q: %q", want, shown)
 		}
 	}
-	// No review-mode caveat: with the review switched off the row must read
-	// like a reviewed fact — the status field is the only difference.
-	for _, unwanted := range []string{"复核已关闭", "待复核", "不能代替"} {
+	for _, unwanted := range []string{"unverified", "verified", "rejected", "复核已关闭", "待复核", "不能代替"} {
 		if strings.Contains(shown, unwanted) {
-			t.Fatalf("review-off rendering still carries %q: %q", unwanted, shown)
+			t.Fatalf("live rendering carries retired wording %q: %q", unwanted, shown)
 		}
 	}
-	// A verified fact renders the same either way: the flag only changes what an
-	// unverified row shows.
-	verified := model.Fact{ID: "f_v", Kind: "host", Status: "verified", Title: "V", Summary: "S"}
-	if renderFact(verified, false) != renderFact(verified, true) {
-		t.Fatal("verified rendering changed with review visibility")
+	// Withdrawal is the only state that changes the rendering: the text is
+	// withheld and the row says why it cannot be used.
+	retractedAt := time.Now()
+	withdrawn := f
+	withdrawn.RetractedAt = &retractedAt
+	if got := renderFact(withdrawn); strings.Contains(got, "TITLE-X") || strings.Contains(got, "SUMMARY-X") {
+		t.Fatalf("withdrawn rendering exposed the text: %q", got)
 	}
 }

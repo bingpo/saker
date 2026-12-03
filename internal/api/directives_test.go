@@ -10,11 +10,12 @@ import (
 	"github.com/kksty/saker/internal/model"
 )
 
-// A one-shot hint to the commander is a message that wakes a round; it must not
-// create an instruction row, or "test this weak password" would ride every
-// future dispatch.
+// A one-shot hint to the commander is one IOA message; it must not create an
+// instruction row, or "test this weak password" would ride every future
+// dispatch.
 func TestOneShotCommanderDirectiveIsAMessageNotAnInstruction(t *testing.T) {
 	s, p := newBindingServer(t)
+	posts := installPostRecorder(s)
 	rec := call(t, s, http.MethodPost, "/api/directives", map[string]any{
 		"text": "顺手测一下这个弱口令", "target": "commander", "idempotency_key": "hint-1",
 	})
@@ -29,21 +30,30 @@ func TestOneShotCommanderDirectiveIsAMessageNotAnInstruction(t *testing.T) {
 		t.Fatalf("one-shot commander result = %+v", out)
 	}
 	db := p.Store.Snapshot()
-	if len(db.Instructions) != 0 {
-		t.Fatalf("one-shot created an instruction: %+v", db.Instructions)
+	if len(db.Instructions) != 0 || len(db.Messages) != 0 {
+		t.Fatalf("one-shot wrote a ledger row: instructions=%+v messages=%+v", db.Instructions, db.Messages)
 	}
-	if len(db.Messages) != 1 || db.Messages[0].FromParticipantID != collab.OperatorID || !db.Messages[0].Durable {
-		t.Fatalf("directive message = %+v", db.Messages)
+	first := posts.last()
+	if first.ToParticipantID != collab.CommanderID || first.From != collab.OperatorID || first.Text != "顺手测一下这个弱口令" {
+		t.Fatalf("IOA directive = %+v", first)
 	}
-	// A retry with the same key and text is the same row, not a second one.
+	// A retry with the same key and text is the same IOA event, not a second
+	// record; the projection answers it once the first write is observable.
+	s.NativeMessageLookup = func(id string) (NativeMessage, bool) {
+		if id != first.EventID {
+			return NativeMessage{}, false
+		}
+		return NativeMessage{IOAMessageID: "ioa-" + id, EventID: id, From: first.From,
+			To: first.ToParticipantID, Kind: first.Kind, Text: first.Text}, true
+	}
 	again := call(t, s, http.MethodPost, "/api/directives", map[string]any{
 		"text": "顺手测一下这个弱口令", "target": "commander", "idempotency_key": "hint-1",
 	})
-	if again.Code != http.StatusAccepted || !strings.Contains(again.Body.String(), `"created":false`) {
+	if again.Code != http.StatusAccepted {
 		t.Fatalf("idempotent retry = %d %s", again.Code, again.Body.String())
 	}
-	if len(p.Store.Snapshot().Messages) != 1 {
-		t.Fatal("idempotent retry created a second message")
+	if got := len(posts.all()); got != 1 {
+		t.Fatalf("retry wrote IOA again: %d writes", got)
 	}
 	// A different payload under the same key is a conflict.
 	diff := call(t, s, http.MethodPost, "/api/directives", map[string]any{
@@ -54,23 +64,34 @@ func TestOneShotCommanderDirectiveIsAMessageNotAnInstruction(t *testing.T) {
 	}
 }
 
-// A one-shot target direction gets exactly one message for that direction; it
+// A one-shot target direction gets exactly one IOA record for that direction; it
 // is not broadcast and it does not become a fact/intent/instruction.
 func TestOneShotIntentDirectiveTargetsOnlyThatDirection(t *testing.T) {
 	s, p := newBindingServer(t)
+	posts := installPostRecorder(s)
 	a, _ := p.Store.CreateIntent(model.Intent{Title: "A"})
 	b, _ := p.Store.CreateIntent(model.Intent{Title: "B"})
 	rec := call(t, s, http.MethodPost, "/api/directives", map[string]any{
 		"text": "只在这一条上试弱口令", "target": "intent", "intent_id": a.ID, "idempotency_key": "hint-a",
 	})
-	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"delivery":"queued"`) {
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"delivery":"accepted"`) {
 		t.Fatalf("intent directive = %d %s", rec.Code, rec.Body.String())
 	}
-	if got := len(p.Store.PendingFor(collab.ParticipantID(a.ID))); got != 1 {
-		t.Fatalf("target pending = %d", got)
+	all := posts.all()
+	// One to the direction and one escalation to the commander.
+	if len(all) != 2 {
+		t.Fatalf("IOA writes = %d, want direction + escalation: %+v", len(all), all)
 	}
-	if got := len(p.Store.PendingFor(collab.ParticipantID(b.ID))); got != 0 {
-		t.Fatalf("unrelated direction received the hint: %d", got)
+	if all[0].ToParticipantID != collab.ParticipantID(a.ID) || all[0].Kind != "directive" {
+		t.Fatalf("direction write = %+v", all[0])
+	}
+	if all[1].ToParticipantID != collab.CommanderID || all[1].Kind != "escalation" {
+		t.Fatalf("escalation write = %+v", all[1])
+	}
+	for _, post := range all {
+		if post.ToParticipantID == collab.ParticipantID(b.ID) {
+			t.Fatalf("unrelated direction received the hint: %+v", post)
+		}
 	}
 	if len(p.Store.Snapshot().Instructions) != 0 || len(p.Store.Runs()) != 0 || len(p.Store.Snapshot().Facts) != 0 {
 		t.Fatal("one-shot hint created an instruction/run/fact")

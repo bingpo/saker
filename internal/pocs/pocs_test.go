@@ -1,8 +1,10 @@
 package pocs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,10 +15,7 @@ info:
   severity: critical
   tags: cve,log4j,rce
 
-http:
-  - method: GET
-    path:
-      - "{{BaseURL}}/api"
+extra: catalog-test-marker
 `
 
 func write(t *testing.T, dir, name, body string) string {
@@ -76,7 +75,7 @@ func TestImportFileAndDirectory(t *testing.T) {
 	write(t, src, "x/noid.yaml", "info:\n  name: NoId\n")
 	write(t, src, "x/notes.md", "# not a template")
 
-	dst := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "pocs")
 	s := New(dst)
 	res, err := s.Import(src)
 	if err != nil {
@@ -85,19 +84,26 @@ func TestImportFileAndDirectory(t *testing.T) {
 	if res.Imported != 2 || res.Skipped != 1 {
 		t.Fatalf("result = %+v", res)
 	}
-	if _, err := os.Stat(filepath.Join(dst, "CVE-2021-44228.yaml")); err != nil {
-		t.Fatalf("template not copied: %v", err)
+	// These records are for the console; the dispatch file inventory must stay empty.
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) || len(s.List()) != 0 {
+		t.Fatalf("import created a template directory: %v, files = %+v", err, s.List())
 	}
-	if list := s.List(); len(list) != 2 {
-		t.Fatalf("stored = %+v", list)
+	list, err := New(dst).Catalog()
+	if err != nil || len(list) != 2 || !list[0].MetadataOnly || !list[1].MetadataOnly {
+		t.Fatalf("stored = %+v, err = %v", list, err)
+	}
+	contents, err := os.ReadFile(s.catalogPath())
+	if err != nil || strings.Contains(string(contents), "catalog-test-marker") {
+		t.Fatalf("catalog did not save metadata alone: %v", err)
 	}
 }
 
 func TestImportOverwritesSameID(t *testing.T) {
 	src := t.TempDir()
 	f := write(t, src, "log4j.yaml", sample)
-	dst := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "pocs")
 	s := New(dst)
+	write(t, dst, "original.yaml", sample)
 
 	if _, err := s.Import(f); err != nil {
 		t.Fatal(err)
@@ -106,12 +112,17 @@ func TestImportOverwritesSameID(t *testing.T) {
 	if err := os.WriteFile(f, []byte(updated), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Import(f); err != nil {
-		t.Fatal(err)
+	res, err := s.Import(f)
+	if err != nil || res.Imported != 1 || res.Updated != 1 {
+		t.Fatalf("update result = %+v, err = %v", res, err)
 	}
-	list := s.List()
-	if len(list) != 1 || list[0].Name != "Log4Shell v2" || list[0].Severity != "high" {
-		t.Fatalf("update did not replace: %+v", list)
+	// Re-import can update a catalog record with the same ID as an existing file.
+	list, err := s.Catalog()
+	if err != nil || len(list) != 2 || list[0].MetadataOnly || list[0].Name != "Log4Shell" || list[1].Name != "Log4Shell v2" || list[1].Severity != "high" {
+		t.Fatalf("update did not replace the catalog row: %+v, err = %v", list, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dst, "original.yaml")); err != nil || string(raw) != sample {
+		t.Fatalf("existing file was changed: %v", err)
 	}
 }
 
@@ -210,11 +221,50 @@ func TestPageFiltersAndPaginates(t *testing.T) {
 		{"negative offset and limit", "", -5, -1, 3, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			page, matched := Page(all, tc.q, tc.offset, tc.limit)
+			page, matched, _ := Page(all, tc.q, "", tc.offset, tc.limit)
 			if len(page) != tc.wantLen || matched != tc.wantMatched {
 				t.Fatalf("len=%d matched=%d, want len=%d matched=%d (page=%+v)",
 					len(page), matched, tc.wantLen, tc.wantMatched, page)
 			}
 		})
+	}
+}
+
+func TestPageAppliesSeverityBeforePagination(t *testing.T) {
+	// The previous page-local filter hid matches beyond the first page.
+	all := []Poc{
+		{ID: "first", Tags: "tls", Severity: "low"},
+		{ID: "second", Tags: "tls", Severity: "High"},
+		{ID: "third", Tags: "tls", Severity: "high"},
+		{ID: "fourth", Tags: "http", Severity: "high"},
+	}
+	rows, matched, counts := Page(all, "tls", "high", 0, 1)
+	if len(rows) != 1 || rows[0].ID != "second" || matched != 2 || counts["high"] != 2 || counts["low"] != 1 {
+		t.Fatalf("rows = %+v, matched = %d, counts = %v", rows, matched, counts)
+	}
+}
+
+func TestImportParsesYAMLAndReportsSkippedFiles(t *testing.T) {
+	// Inline mappings, quotes, lists and comments are legal YAML. A second
+	// document and a repeated ID must be reported with their source file.
+	src := t.TempDir()
+	write(t, src, "a/one.YML", "---\nid: 'tls-detect' # comment\ninfo: {name: 'TLS: version', severity: info, tags: [tls, discovery], author: [Alice, Bob]}\n")
+	write(t, src, "b/two.yaml", "id: tls-detect\ninfo: {name: Duplicate}\n")
+	write(t, src, "c/multi.yaml", "id: multi\ninfo: {name: First}\n---\nid: second\n")
+	write(t, src, "d/malformed.yaml", "id: malformed\ninfo: [broken\n")
+	write(t, src, "e/config.yaml", "id: config\nsettings: {}\n")
+	s := New(filepath.Join(t.TempDir(), "pocs"))
+	res, err := s.Import(src)
+	if err != nil || res.Imported != 1 || res.Skipped != 4 || len(res.Errors) != 4 {
+		t.Fatalf("imported = %+v, err = %v", res, err)
+	}
+	for i, filename := range []string{"two.yaml", "multi.yaml", "malformed.yaml", "config.yaml"} {
+		if !strings.Contains(res.Errors[i], filename) {
+			t.Fatalf("skipped %s without a source: %+v", filename, res.Errors)
+		}
+	}
+	list, err := s.Catalog()
+	if err != nil || len(list) != 1 || list[0].Name != "TLS: version" || list[0].Author != "Alice, Bob" || list[0].Tags != "tls,discovery" {
+		t.Fatalf("catalog = %+v, err = %v", list, err)
 	}
 }

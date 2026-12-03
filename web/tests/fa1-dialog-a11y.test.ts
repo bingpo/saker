@@ -192,14 +192,14 @@ test('the new-project form opens with no scenario chosen and empty fields', asyn
   assert.ok(String(areas[2].props.value).includes('不要删除或修改真实数据'), '内置约束 defaults to on')
 })
 
-test('scenario and review buttons have group labels with no click forwarding', async () => {
+test('scenario buttons have group labels with no click forwarding', async () => {
   await act(async () => {
     renderer = create(React.createElement(NewProjectDialog, { open: true, onOpenChange() {} }))
   })
   // An enclosing HTML label forwards clicks on its caption, hint, and blank
   // space to the first labelable descendant, even if that descendant is a button.
   for (const button of renderer!.root.findAll((node) =>
-    node.type === 'button' && (node.props['data-project-scenario'] || node.props['data-review-choice']))) {
+    node.type === 'button' && node.props['data-project-scenario'])) {
     let ancestor = button.parent
     let fieldset = null
     while (ancestor) {
@@ -324,13 +324,12 @@ test('project options are sent with creation, before the first round', async () 
   const textareas = renderer!.root.findAllByType('textarea')
   await act(async () => { textareas[0].props.onChange({ target: { value: '起点文本' } }) })
   await act(async () => { textareas[1].props.onChange({ target: { value: '终点文本' } }) })
-  // Reviews pinned off, own concurrency, own round clock.
-  await act(async () => { renderer!.root.findByProps({ 'data-review-choice': 'off' }).props.onClick() })
+  // Own concurrency, own round clock.
   await act(async () => { renderer!.root.findByProps({ 'aria-label': '新项目的执行者并发' }).props.onChange({ target: { value: '8' } }) })
   await act(async () => { renderer!.root.findByProps({ 'aria-label': '新项目的指挥官单轮时限' }).props.onChange({ target: { value: ' 15m ' } }) })
   await click('只创建')
   assert.equal(created.length, 1)
-  assert.deepEqual(created[0][4], { start: false, reviews_disabled: true, max_runs: 8, round_timeout: '15m' })
+  assert.deepEqual(created[0][4], { start: false, max_runs: 8, round_timeout: '15m' })
 })
 
 test('an empty option field inherits the instance instead of sending a value', async () => {
@@ -348,21 +347,6 @@ test('an empty option field inherits the instance instead of sending a value', a
   // exactly "inherit" on the server, and reviews keep following later changes.
   // `start` is not an option: it is the create/start choice, always explicit.
   assert.deepEqual(created[0][4], { start: false })
-})
-
-test('pinning reviews open is sent as false, not as a follow-the-instance default', async () => {
-  const created: unknown[][] = []
-  api.createProject = async (...args: unknown[]) => { created.push(args); return { id: 'p_new' } }
-  await act(async () => {
-    renderer = create(React.createElement(NewProjectDialog, { open: true, onOpenChange() {} }))
-  })
-  await act(async () => { renderer!.root.findByProps({ 'aria-label': '项目名称' }).props.onChange({ target: { value: '钉住开启' } }) })
-  const textareas = renderer!.root.findAllByType('textarea')
-  await act(async () => { textareas[0].props.onChange({ target: { value: '起点' } }) })
-  await act(async () => { textareas[1].props.onChange({ target: { value: '终点' } }) })
-  await act(async () => { renderer!.root.findByProps({ 'data-review-choice': 'on' }).props.onClick() })
-  await click('只创建')
-  assert.deepEqual(created[0][4], { start: false, reviews_disabled: false })
 })
 
 test('an invalid concurrency blocks creation and marks the field', async () => {

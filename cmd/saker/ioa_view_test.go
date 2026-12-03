@@ -227,6 +227,62 @@ func TestDirectedNativeCommanderMailUsesPausedTrackedScheduler(t *testing.T) {
 	}
 }
 
+// commanderMailTarget decides which native records may schedule this project's
+// commander round. The sentinel is project-scoped: both the commander and the
+// operator participant exist in every project, so an unscoped placeholder would
+// let one project's mail schedule another project's round (and, on the read
+// side, inject it into that project's prompt).
+func TestCommanderMailTargetAcceptsOnlyThisProjectsAddressing(t *testing.T) {
+	root := t.TempDir()
+	mgr, err := project.Open(filepath.Join(root, "projects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, err := mgr.Create("own", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = own.Store.Close() })
+	other, err := mgr.Create("other", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Store.Close() })
+	srv := api.New(own.Store, nil, root, own.CaseDir)
+	dir := filepath.Join(srv.CommanderDir(), ".saker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "aop-session.json"), []byte(`{"session":"cmd-own"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k := &kit{proj: own, srv: srv}
+
+	cases := []struct {
+		name   string
+		target ioa.Address
+		want   bool
+	}{
+		{"own live session", ioa.Address{SessionID: "cmd-own"}, true},
+		{"own commander sentinel", ioa.Address{SessionID: commanderSentinel(own.ID)}, true},
+		{"other project's commander sentinel", ioa.Address{SessionID: commanderSentinel(other.ID)}, false},
+		{"unscoped commander sentinel", ioa.Address{SessionID: "saker:commander"}, false},
+		{"operator sentinel", ioa.Address{SessionID: operatorSentinel(own.ID)}, false},
+		{"intent sentinel", ioa.Address{SessionID: intentSentinelPrefix + "in_1", TaskID: "in_1"}, false},
+		{"unknown session", ioa.Address{SessionID: "sess-other"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := commanderMailTarget(k, tc.target); got != tc.want {
+				t.Fatalf("commanderMailTarget(%+v) = %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+	if commanderMailTarget(nil, ioa.Address{SessionID: commanderSentinel(own.ID)}) {
+		t.Fatal("a missing kit scheduled a commander round")
+	}
+}
+
 func TestInstanceIOAViewLabelsEveryProjectsSessions(t *testing.T) {
 	root := t.TempDir()
 	mgr, err := project.Open(filepath.Join(root, "projects"))

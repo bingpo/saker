@@ -20,8 +20,8 @@ import { useLoad } from '@/lib/hooks'
 import type { RetryResult } from '@/lib/types'
 
 /**
- * Retry one failed/parked direction. The two shapes differ in what happens to
- * the harness session, not in what the ledger records: resume continues the
+ * Retry one pending or parked direction. The two shapes differ in what happens
+ * to the harness session, not in what the ledger records: resume continues the
  * recorded session (memory kept), a new session drops it. Both re-inject the
  * unconfirmed messages; the preview numbers say how many.
  */
@@ -118,7 +118,7 @@ export function RetryIntentDialog({
         <DialogHeader>
           <DialogTitle>重试意图</DialogTitle>
           <DialogDescription>
-            {title ? `「${title}」` : '这条意图'}失败/挂起后有两种重试方式：续跑会保留原会话的记忆，
+            {title ? `「${title}」` : '这条意图'}有两种重试方式：续跑会保留原会话的记忆，
             重派会丢弃会话记忆重新开始；两种都会重投尚未确认的消息。
           </DialogDescription>
         </DialogHeader>
@@ -230,6 +230,9 @@ export function RetryIntentDialog({
                 )}
                 {errorCode === 'retry_refused' && (
                   <div className="text-[11px]">后端拒绝重试（状态不允许）：先重开或处理上一个 run。</div>
+                )}
+                {errorCode === 'stopped_by_operator' && (
+                  <div className="text-[11px]">这条意图由操作员停止：需由操作员决定是否重试。</div>
                 )}
               </div>
             </Callout>

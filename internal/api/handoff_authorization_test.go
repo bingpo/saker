@@ -27,7 +27,7 @@ func TestHandoffSectionPutsVerbatimAuthorizationBeforeTheNote(t *testing.T) {
 		SourceRun:   "r_old",
 		SourceBrief: ".saker/briefs/r_old.md",
 	}
-	got := handoffSection(store.DB{}, in, h, auth, false)
+	got := handoffSection(store.DB{}, in, h, auth)
 
 	authAt := strings.Index(got, auth.Briefing)
 	noteAt := strings.Index(got, "### 交接说明")
@@ -56,7 +56,7 @@ func TestHandoffSectionPutsVerbatimAuthorizationBeforeTheNote(t *testing.T) {
 // above is what the previous run saw, when it is only what this task book says.
 func TestHandoffSectionNamesTheMissingArchive(t *testing.T) {
 	got := handoffSection(store.DB{}, model.Intent{ID: "in_1"}, model.Handoff{FromRun: "r_gone", Note: "旧的"},
-		handoffAuthorization{Briefing: "10.0.0.0/24", SourceRun: "r_gone"}, false)
+		handoffAuthorization{Briefing: "10.0.0.0/24", SourceRun: "r_gone"})
 	if !strings.Contains(got, "没有下发归档") {
 		t.Fatalf("a missing archive is not named:\n%s", got)
 	}
@@ -150,15 +150,13 @@ func TestHandoffNamesArchiveState(t *testing.T) {
 		Briefing: "范围", SourceRun: "r_old", SourceBrief: ".saker/briefs/r_old.md",
 		SourceArchiveStatus: model.BriefArchivePending,
 	}
-	got := handoffSection(store.DB{}, model.Intent{ID: "in_1"}, model.Handoff{FromRun: "r_old"},
-		base, false)
+	got := handoffSection(store.DB{}, model.Intent{ID: "in_1"}, model.Handoff{FromRun: "r_old"}, base)
 	if !strings.Contains(got, "账本路径未写回") {
 		t.Fatalf("a pending archive was presented as readable:\n%s", got)
 	}
 	base.SourceArchiveStatus = model.BriefArchiveWriteFailed
 	base.SourceArchiveError = "磁盘只读"
-	got = handoffSection(store.DB{}, model.Intent{ID: "in_1"}, model.Handoff{FromRun: "r_old"},
-		base, false)
+	got = handoffSection(store.DB{}, model.Intent{ID: "in_1"}, model.Handoff{FromRun: "r_old"}, base)
 	if !strings.Contains(got, "写入失败") || !strings.Contains(got, "磁盘只读") {
 		t.Fatalf("a failed archive did not name its reason:\n%s", got)
 	}
@@ -201,7 +199,7 @@ func TestRefusedHandoffLeavesTheDirectionRunnable(t *testing.T) {
 		t.Fatalf("refusal body = %s", rec.Body.String())
 	}
 	cur, _ := p.Store.GetIntent(in.ID)
-	if cur.Handoff != nil || cur.HandoffOperation != "" || cur.Hold ||
+	if cur.Handoff != nil || cur.HandoffOperation != "" ||
 		cur.Status != model.StatusPending || cur.RunID != src.ID {
 		t.Fatalf("the refusal changed the direction: %+v", cur)
 	}
@@ -242,7 +240,7 @@ func TestHandoffVersionConflictCarriesCode(t *testing.T) {
 		t.Fatalf("stale handoff = %d %s", rec.Code, rec.Body.String())
 	}
 	cur, _ := p.Store.GetIntent(in.ID)
-	if cur.Handoff != nil || cur.HandoffOperation != "" || cur.Hold {
+	if cur.Handoff != nil || cur.HandoffOperation != "" {
 		t.Fatalf("a refused stale handoff changed the direction: %+v", cur)
 	}
 }

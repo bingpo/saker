@@ -19,6 +19,7 @@ type editIntentRequest struct {
 	Title       *string `json:"title"`
 	Description *string `json:"description"`
 	Eval        *string `json:"eval"`
+	EvalRounds  *string `json:"eval_rounds"`
 }
 
 // editIntent changes a direction's plan text before it is dispatched. It is
@@ -36,8 +37,8 @@ func (s *Server) editIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "缺少 version：请先 GET 意图，带上读到的 edit_version")
 		return
 	}
-	if req.Title == nil && req.Description == nil && req.Eval == nil {
-		writeErr(w, http.StatusBadRequest, "没有可修改的字段（title / description / eval）")
+	if req.Title == nil && req.Description == nil && req.Eval == nil && req.EvalRounds == nil {
+		writeErr(w, http.StatusBadRequest, "没有可修改的字段（title / description / eval / eval_rounds）")
 		return
 	}
 	if req.Title != nil {
@@ -56,11 +57,20 @@ func (s *Server) editIntent(w http.ResponseWriter, r *http.Request) {
 		eval := strings.TrimSpace(*req.Eval)
 		req.Eval = &eval
 	}
+	if req.EvalRounds != nil {
+		rounds, ok := checkEvalRounds(*req.EvalRounds)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("eval_rounds 超过 %d 个字符：它是给评估器的节奏口径，不是第二份说明", maxEvalRoundsRunes))
+			return
+		}
+		req.EvalRounds = &rounds
+	}
 
 	in, err := s.Store.EditIntentPlan(r.PathValue("id"), *req.Version, actorOf(r), store.IntentPlanEdit{
 		Title:       req.Title,
 		Description: req.Description,
 		Eval:        req.Eval,
+		EvalRounds:  req.EvalRounds,
 	})
 	if err != nil {
 		switch {
@@ -82,7 +92,7 @@ func (s *Server) editIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fields := make([]string, 0, 3)
+	fields := make([]string, 0, 4)
 	if req.Title != nil {
 		fields = append(fields, "标题")
 	}
@@ -91,6 +101,9 @@ func (s *Server) editIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Eval != nil {
 		fields = append(fields, "验收标准")
+	}
+	if req.EvalRounds != nil {
+		fields = append(fields, "评估节奏")
 	}
 	s.recordAction("intent_edit", in.ID, fmt.Sprintf("改%s（v%d）", strings.Join(fields, "、"), in.EditVersion))
 	writeJSON(w, http.StatusOK, in)

@@ -20,7 +20,7 @@ type taskContextRequest struct {
 
 // updateTaskContext lets the operator (no run) or the current participant run
 // change what an existing direction explicitly reads. It does not touch the
-// intent's hard premises (from_fact_ids), the project scope or its state.
+// intent's mounted facts (from_fact_ids), the project scope or its state.
 func (s *Server) updateTaskContext(w http.ResponseWriter, r *http.Request) {
 	var req taskContextRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {

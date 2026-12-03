@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // connectRPC is one fake Connect unary route: the method path and its JSON
@@ -50,7 +51,9 @@ func fakeConnectServer(t *testing.T, routes []*connectRPC) (*httptest.Server, *C
 
 func TestConnectEventsReadsCanonicalHistory(t *testing.T) {
 	var request map[string]any
-	body := `{"events":[{"cursor":"c1","event":{"id":"ev-1","sessionId":"sess-1","payload":{"message":{"role":"assistant"}}}},{"cursor":"c2","event":{"id":"ev-2"}}],"nextCursor":"c2"}`
+	// The event payload is the harness's own protojson: a oneof payload is a
+	// top-level field ("message"), which is what the generated Event decodes.
+	body := `{"events":[{"cursor":"c1","event":{"id":"ev-1","sessionId":"sess-1","message":{"role":"assistant"}}},{"cursor":"c2","event":{"id":"ev-2"}}],"nextCursor":"c2"}`
 	srv, client := fakeConnectServer(t, []*connectRPC{{method: "ListEvents", in: &request, status: 200, body: body}})
 	defer srv.Close()
 
@@ -67,11 +70,42 @@ func TestConnectEventsReadsCanonicalHistory(t *testing.T) {
 	if got := request["limit"]; got != float64(50) {
 		t.Fatalf("limit = %v", got)
 	}
-	if len(page.Events) != 2 || page.Events[0].Cursor != "c1" || !strings.Contains(string(page.Events[0].Event), `"ev-1"`) {
+	if len(page.Events) != 2 || page.Events[0].Cursor != "c1" {
 		t.Fatalf("events = %+v", page.Events)
+	}
+	if event := string(page.Events[0].Event); !strings.Contains(event, `"ev-1"`) || !strings.Contains(event, `"message"`) {
+		t.Fatalf("event payload was not re-encoded from the generated message: %s", event)
 	}
 	if page.NextCursor != "c2" {
 		t.Fatalf("next cursor = %q", page.NextCursor)
+	}
+}
+
+// GetSession is the one management read that names the session's creation time;
+// the generated response carries a timestamp, not a hand-parsed RFC3339 field.
+func TestConnectSessionCreatedAt(t *testing.T) {
+	var request map[string]any
+	_, client := fakeConnectServer(t, []*connectRPC{{
+		method: "GetSession", in: &request, status: 200,
+		body: `{"session":{"session":{"id":"sess-1"},"createdAt":"2026-12-03T02:00:00Z"}}`,
+	}})
+	at, err := client.SessionCreatedAt(context.Background(), "sess-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request["sessionId"] != "sess-1" {
+		t.Fatalf("request = %v", request)
+	}
+	if want := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC); !at.Equal(want) {
+		t.Fatalf("createdAt = %s, want %s", at, want)
+	}
+
+	_, mismatched := fakeConnectServer(t, []*connectRPC{{
+		method: "GetSession", status: 200,
+		body: `{"session":{"session":{"id":"other"},"createdAt":"2026-12-03T02:00:00Z"}}`,
+	}})
+	if _, err := mismatched.SessionCreatedAt(context.Background(), "sess-1"); err == nil {
+		t.Fatal("a mismatched session id was accepted")
 	}
 }
 
@@ -162,10 +196,14 @@ func TestConnectProbeAndModels(t *testing.T) {
 	}
 }
 
+// The probe answer is decoded with the generated cyber.config.LLMProbeResult
+// through protojson (the codec behind the host's Connect JSON): an int64
+// latency arrives as a decimal string and must decode, and a hand-built answer
+// may use a number. Anything that is not protojson at all is a decode error
+// naming the field — the probe no longer invents a verdict out of a document it
+// cannot read (the old hand-written decoder silently turned a cosmetic
+// latencyMs into "the host did not answer").
 func TestConnectProbeReadsProtoJSONIntegers(t *testing.T) {
-	// protojson (the codec behind the host's Connect JSON) writes int64 as a
-	// decimal string. A hand-written answer may use a number. Both must decode,
-	// and an unreadable latency must not discard the rest of the answer.
 	cases := []struct {
 		name string
 		body string
@@ -181,16 +219,6 @@ func TestConnectProbeReadsProtoJSONIntegers(t *testing.T) {
 			body: `{"ok":true,"model":"served","latencyMs":42}`,
 			want: LLMProbeResult{OK: true, Model: "served", LatencyMS: 42},
 		},
-		{
-			name: "unit suffix is ignored, answer is kept",
-			body: `{"ok":false,"model":"served","latencyMs":"1608ms","error":"API error (401): invalid key"}`,
-			want: LLMProbeResult{OK: false, Model: "served", LatencyMS: 1608, Error: "API error (401): invalid key"},
-		},
-		{
-			name: "unreadable latency is zero, not an error",
-			body: `{"ok":true,"model":"served","latencyMs":"unknown","reply":"pong"}`,
-			want: LLMProbeResult{OK: true, Model: "served", Reply: "pong"},
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,6 +231,12 @@ func TestConnectProbeReadsProtoJSONIntegers(t *testing.T) {
 				t.Fatalf("probe = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+
+	_, client := fakeConnectServer(t, []*connectRPC{{method: "TestLLM", status: 200,
+		body: `{"ok":false,"model":"served","latencyMs":"1608ms","error":"API error (401): invalid key"}`}})
+	if _, err := client.ProbeLLM(context.Background(), LLMProbe{Model: "draft"}); err == nil || !strings.Contains(err.Error(), "latencyMs") {
+		t.Fatalf("unreadable answer = %v, want a decode error naming latencyMs", err)
 	}
 }
 

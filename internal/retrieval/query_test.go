@@ -2,10 +2,12 @@ package retrieval
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
-	"path/filepath"
-	"testing"
 )
 
 func ledger(t *testing.T) *store.Store {
@@ -17,15 +19,15 @@ func ledger(t *testing.T) *store.Store {
 	return s
 }
 
-func TestSessionFactCursorMasksWithdrawnRowInPlace(t *testing.T) {
+// A session read is a frozen page over live visibility: a row withdrawn (or
+// re-stated) after the page's snapshot still appears in its old position, but as
+// an identity-only placeholder so its text cannot leak through the frozen cursor.
+func TestSessionFactCursorMasksWithdrawnAndRevisedRowsInPlace(t *testing.T) {
 	s := ledger(t)
 	var facts []model.Fact
-	for _, title := range []string{"first fixture", "second fixture"} {
+	for _, title := range []string{"first fixture", "second fixture", "third fixture"} {
 		f, err := s.AddFact(model.Fact{Title: title})
 		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.ReviewFact(model.Review{FactID: f.ID, Verdict: "pass"}); err != nil {
 			t.Fatal(err)
 		}
 		facts = append(facts, f)
@@ -35,13 +37,71 @@ func TestSessionFactCursorMasksWithdrawnRowInPlace(t *testing.T) {
 	if err != nil || len(first.Facts) != 1 || first.Facts[0].ID != facts[0].ID || first.NextCursor == "" {
 		t.Fatalf("first page = %+v (%v)", first, err)
 	}
+	if first.Facts[0].Withdrawn() {
+		t.Fatalf("active row was projected as withdrawn: %+v", first.Facts[0])
+	}
+	// Withdraw one row and rewrite another after the cursor's snapshot.
 	if _, err := s.WithdrawFact(facts[1].ID, "test", "", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateFact(facts[2].ID, func(f *model.Fact) { f.Summary = "revised after the snapshot" }); err != nil {
 		t.Fatal(err)
 	}
 	q.Cursor = first.NextCursor
 	second, err := Facts(s, q)
-	if err != nil || len(second.Facts) != 1 || second.Facts[0].ID != facts[1].ID || second.Facts[0].Title != "" || second.Facts[0].Status != "withdrawn" {
+	if err != nil || len(second.Facts) != 1 || second.Facts[0].ID != facts[1].ID {
 		t.Fatalf("second page = %+v (%v)", second, err)
+	}
+	if got := second.Facts[0]; got.Title != "" || !got.Withdrawn() {
+		t.Fatalf("withdrawn row was not masked as an identity placeholder: %+v", got)
+	}
+	q.Cursor = second.NextCursor
+	third, err := Facts(s, q)
+	if err != nil || len(third.Facts) != 1 || third.Facts[0].ID != facts[2].ID {
+		t.Fatalf("third page = %+v (%v)", third, err)
+	}
+	if got := third.Facts[0]; got.Title != "" || got.Summary != "" || got.ClaimVersion != 0 {
+		t.Fatalf("re-stated row was not masked as an identity placeholder: %+v", got)
+	}
+}
+
+// The fact filter has exactly two recorded states: active (not withdrawn) and
+// withdrawn. A typo must be a request error, not an empty page, so the caller
+// cannot read "no such status" as "the ledger holds nothing".
+func TestFactStatusFilterSelectsActiveAndWithdrawn(t *testing.T) {
+	s := ledger(t)
+	keep, err := s.AddFact(model.Fact{Kind: "vuln", Title: "active finding"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, err := s.AddFact(model.Fact{Kind: "vuln", Title: "withdrawn finding"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WithdrawFact(gone.ID, "operator", "", "fixture 撤回"); err != nil {
+		t.Fatal(err)
+	}
+
+	withdrawn, err := Facts(s, FactQuery{Status: FactStatusWithdrawn, Ascending: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withdrawn.Facts) != 1 || withdrawn.Facts[0].ID != gone.ID || !withdrawn.Facts[0].Withdrawn() {
+		t.Fatalf("status=withdrawn page = %+v", withdrawn.Facts)
+	}
+
+	active, err := Facts(s, FactQuery{Status: FactStatusActive, Ascending: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active.Facts) != 1 || active.Facts[0].ID != keep.ID || active.Facts[0].Withdrawn() {
+		t.Fatalf("status=active page = %+v", active.Facts)
+	}
+
+	for _, bad := range []string{"verified", "unverified", "rejected"} {
+		if _, err := Facts(s, FactQuery{Status: bad}); err == nil || !strings.Contains(err.Error(), "unknown status") {
+			t.Fatalf("status=%q = %v, want the unknown-status error", bad, err)
+		}
 	}
 }
 func TestFactPagesKeepSnapshotAndAllFilters(t *testing.T) {
@@ -265,5 +325,26 @@ func TestFactsSortBySeverityIsServerSide(t *testing.T) {
 	}
 	if _, err := Facts(s, FactQuery{Sort: "cvss"}); err == nil {
 		t.Fatal("an unknown sort must be refused, not silently ignored")
+	}
+}
+
+// Fact IDs are lexical matches even though SQLite indexes title, summary and
+// document text. Pruning before copying must retain ID matches and return
+// detached rows for callers that decorate or mask the page.
+func TestFactsRetainsIDMatchesOutsideFullTextIndex(t *testing.T) {
+	s := ledger(t)
+	f, err := s.AddFact(model.Fact{ID: "f_fixture_identifier", Title: "plain text", Tags: []string{"original"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := FactQuery{Q: f.ID + " plain"}
+	page, err := Facts(s, query)
+	if err != nil || len(page.Facts) != 1 || page.Facts[0].ID != f.ID {
+		t.Fatalf("ID search: %+v, %v", page, err)
+	}
+	page.Facts[0].Tags[0] = "modified"
+	page, err = Facts(s, query)
+	if err != nil || len(page.Facts) != 1 || len(page.Facts[0].Tags) != 1 || page.Facts[0].Tags[0] != "original" {
+		t.Fatalf("caller modified the ledger: %+v, %v", page, err)
 	}
 }

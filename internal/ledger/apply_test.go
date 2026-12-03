@@ -60,8 +60,61 @@ func TestApplyDeclarationCreatesByWriterIdentity(t *testing.T) {
 	if f.DeclarationID != "obs-1" || f.Summary != "第一次" || f.Origin != model.OriginDeclared || f.SourceRunID != run.ID {
 		t.Fatalf("stored fact = %+v", f)
 	}
-	if f.ClaimVersion != 1 || f.Status != "unverified" {
-		t.Fatalf("new fact version/status = v%d %q", f.ClaimVersion, f.Status)
+	if f.ClaimVersion != 1 || f.Withdrawn() {
+		t.Fatalf("new fact version/state = v%d withdrawn=%v", f.ClaimVersion, f.Withdrawn())
+	}
+	if f.DeclaredConfidence != "observed" {
+		t.Fatalf("input confidence did not map to the declared base: %q", f.DeclaredConfidence)
+	}
+}
+
+// The input channel still says "confidence"; the model field is the writer's
+// declared base. The mapping is one-way (no derived label exists any more), an
+// unknown value is observed rather than a third state, and the base is part of
+// the claim: re-declaring a different base starts a new assertion version.
+func TestApplyDeclarationMapsInputConfidenceToTheDeclaredBase(t *testing.T) {
+	st := openApplyLedger(t)
+	run := applyRun(t, st, 0)
+	cases := []struct{ in, want string }{
+		{"", "observed"},
+		{"observed", "observed"},
+		{"inferred", "inferred"},
+		{"guess", "observed"},
+	}
+	for _, tc := range cases {
+		line := applyLine("obs-"+tc.in, "base "+tc.in, 0)
+		line.Confidence = tc.in
+		res, err := ApplyDeclaration(st, "in_1", run.ID, line, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, ok := st.FactByID(res.FactID)
+		if !ok {
+			t.Fatalf("%q: fact not stored", tc.in)
+		}
+		if f.DeclaredConfidence != tc.want {
+			t.Fatalf("input %q stored base %q, want %q", tc.in, f.DeclaredConfidence, tc.want)
+		}
+	}
+
+	moved := applyLine("obs-base", "same wording", 0)
+	moved.Confidence = "observed"
+	first, err := ApplyDeclaration(st, "in_1", run.ID, moved, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := st.FactByID(first.FactID)
+	moved.Confidence = "inferred"
+	second, err := ApplyDeclaration(st, "in_1", run.ID, moved, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := st.FactByID(second.FactID)
+	if second.FactID != first.FactID || !second.Changed {
+		t.Fatalf("base correction did not continue the row: %+v", second)
+	}
+	if after.DeclaredConfidence != "inferred" || after.ClaimVersion != before.ClaimVersion+1 {
+		t.Fatalf("a changed base did not start a new assertion: base %q v%d → v%d", after.DeclaredConfidence, before.ClaimVersion, after.ClaimVersion)
 	}
 }
 

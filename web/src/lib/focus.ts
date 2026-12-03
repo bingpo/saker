@@ -13,8 +13,11 @@ export interface FocusFact {
   kind?: string
   title?: string
   summary?: string
-  /** recorded fact status, or "missing"/"rejected" for an absent/rejected premise */
-  status: string
+  /** The author/operator withdrew the record; it stays readable for audit. */
+  withdrawn?: boolean
+  /** The projection has no ledger row for this reference: it is absent from the
+   *  snapshot, not a verdict about the claim. */
+  missing?: boolean
   temperature: FocusTemperature
   /** recorded reasons; one row can carry several */
   reasons: string[]
@@ -69,9 +72,7 @@ const REASON_LABELS: Record<string, string> = {
 }
 
 const STATUS_LABELS: Record<string, string> = {
-  unverified: '未复核',
-  verified: '已复核',
-  rejected: '已否定',
+  recorded: '已记录',
   withdrawn: '已撤回',
   missing: '缺失',
 }
@@ -81,7 +82,17 @@ export function focusReasonLabel(reason: string): string {
   return REASON_LABELS[reason] ?? reason
 }
 
-/** Human label for a fact/premise state; "missing" and "rejected" stay distinct. */
+/**
+ * The three states a projection row can carry: present (recorded), withdrawn,
+ * missing. There is no verification state to label.
+ */
+export function focusFactState(fact: Pick<FocusFact, 'withdrawn' | 'missing'>): string {
+  if (fact.missing) return 'missing'
+  if (fact.withdrawn) return 'withdrawn'
+  return 'recorded'
+}
+
+/** Human label for a fact/premise state; "missing" and "withdrawn" stay distinct. */
 export function focusStatusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status
 }

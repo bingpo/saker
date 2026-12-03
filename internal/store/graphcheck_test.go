@@ -61,7 +61,9 @@ func TestUpdateIntentAcceptsValidStructureEdits(t *testing.T) {
 	if updated.FromFactClaims[premise.ID] != premise.ClaimVersion {
 		t.Fatalf("premise snapshot after edit = %v", updated.FromFactClaims)
 	}
-	if _, err := s.UpdateIntent(consumer.ID, func(i *model.Intent) { i.Hold = true }); err != nil {
+	if _, err := s.UpdateIntent(consumer.ID, func(i *model.Intent) {
+		i.StoppedBy, i.StoppedReason = model.StopActorOperator, "测试停止"
+	}); err != nil {
 		t.Fatal(err)
 	}
 }

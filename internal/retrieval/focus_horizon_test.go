@@ -55,13 +55,13 @@ func focusHorizonFixture(t testing.TB, nFacts int) (*store.Store, model.Intent, 
 	facts := make([]model.Fact, 0, nFacts)
 	// The old key fact: a verified credential, produced by the root direction.
 	early := model.Fact{
-		ID:           "f_early",
-		IntentID:     root.ID,
-		Kind:         "cred",
-		Title:        "early admin credential",
-		Summary:      "found in the first hour and never repeated",
-		Doc:          "original proof bytes",
-		Status:       "verified",
+		ID:       "f_early",
+		IntentID: root.ID,
+		Kind:     "cred",
+		Title:    "early admin credential",
+		Summary:  "found in the first hour and never repeated",
+		Doc:      "original proof bytes",
+
 		ClaimVersion: 1,
 		CreatedAt:    at,
 	}
@@ -70,19 +70,19 @@ func focusHorizonFixture(t testing.TB, nFacts int) (*store.Store, model.Intent, 
 	// not by age.
 	pinned := model.Fact{
 		ID: "f_pinned", IntentID: chainLast[0], Kind: "service",
-		Title: "pinned service", EntityRef: "host:web", Status: "unverified",
+		Title: "pinned service", EntityRef: "host:web",
 		ClaimVersion: 1, CreatedAt: at.Add(time.Second),
 	}
 	referenced := model.Fact{
 		ID: "f_referenced", IntentID: chainLast[1], Kind: "host",
-		Title: "explicit reference", Status: "unverified",
+		Title:        "explicit reference",
 		ClaimVersion: 1, CreatedAt: at.Add(2 * time.Second),
 	}
 	// Provenance row: root derived from it, and the target derives from the
 	// root's old fact, so the recorded source chain has to reach it.
 	provenance := model.Fact{
 		ID: "f_provenance", IntentID: root.ID, Kind: "note",
-		Title: "root provenance", Status: "unverified",
+		Title:        "root provenance",
 		ClaimVersion: 1, CreatedAt: at.Add(3 * time.Second),
 	}
 	facts = append(facts, pinned, referenced, provenance)
@@ -100,7 +100,7 @@ func focusHorizonFixture(t testing.TB, nFacts int) (*store.Store, model.Intent, 
 			Kind:      "host",
 			Title:     fmt.Sprintf("same recorded host %03d", i),
 			EntityRef: "host:web",
-			Status:    "unverified",
+
 			CreatedAt: at.Add(time.Duration(10+i) * time.Second),
 		})
 	}
@@ -115,7 +115,6 @@ func focusHorizonFixture(t testing.TB, nFacts int) (*store.Store, model.Intent, 
 			Kind:         "note",
 			Title:        fmt.Sprintf("later unrelated observation %06d", i),
 			Summary:      "newer information on a different branch",
-			Status:       "unverified",
 			ClaimVersion: 1,
 			CreatedAt:    at.Add(time.Duration(1+i) * time.Minute),
 		})
@@ -203,7 +202,7 @@ func TestOldRequiredPremiseSurvivesThousandsOfNewerFacts(t *testing.T) {
 	if got.Temperature != FocusHot || !hasReason(*got, FocusReasonRequired) {
 		t.Fatalf("old premise row = %+v, want hot/required", *got)
 	}
-	if got.Status != "verified" || got.RecordVersion == nil {
+	if got.Withdrawn || got.Missing || got.RecordVersion == nil {
 		t.Fatalf("old premise lost its recorded state: %+v", *got)
 	}
 	if got.Query != "/api/facts/"+early.ID {
@@ -313,7 +312,7 @@ func TestFocusProjectionIsLedgerDerivedNotSessionDerived(t *testing.T) {
 // version, and an explicit "missing" state. A provenance-only missing id is
 // warm, not hot — provenance is a recorded source, not a hard dependency.
 func TestMissingProvenanceIsWarmAndMissingHotPremiseIsExplicit(t *testing.T) {
-	producer := model.Fact{ID: "f_producer", IntentID: "in_producer", Kind: "vuln", Title: "producer", Status: "unverified"}
+	producer := model.Fact{ID: "f_producer", IntentID: "in_producer", Kind: "vuln", Title: "producer"}
 	db := store.DB{
 		Facts: []model.Fact{producer},
 		Intents: []model.Intent{
@@ -343,14 +342,15 @@ func TestMissingProvenanceIsWarmAndMissingHotPremiseIsExplicit(t *testing.T) {
 	if !ok {
 		t.Fatal("missing hot premise row was silently dropped")
 	}
-	if missing.Temperature != FocusHot || !hasReason(missing, FocusReasonReference) || missing.RecordVersion != nil || missing.Status != "missing" {
+	if missing.Temperature != FocusHot || !hasReason(missing, FocusReasonReference) || missing.RecordVersion != nil || !missing.Missing {
 		t.Fatalf("missing hot premise row = %+v", missing)
 	}
 }
 
-// Heat is task reference, not trust: a rejected fact that the task still lists
-// as a required premise stays hot and stays visibly rejected. The page carries
-// the contract text so a reader cannot mistake heat for verification.
+// Heat is task reference, not trust: a withdrawn fact that the task still lists
+// as a required premise stays hot and stays visibly withdrawn. The page carries
+// the contract text so a reader cannot mistake heat for a judgement about the
+// assertion.
 func TestHeatIsNotTrustAndStatesStayDistinct(t *testing.T) {
 	s := ledger(t)
 	t.Cleanup(func() { _ = s.Close() })
@@ -358,27 +358,21 @@ func TestHeatIsNotTrustAndStatesStayDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := s.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "verified"})
+	active, err := s.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "active"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReviewFact(model.Review{FactID: verified.ID, Verdict: "pass", Notes: "fixture"}); err != nil {
-		t.Fatal(err)
-	}
-	rejected, err := s.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "rejected"})
+	withdrawn, err := s.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "withdrawn"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReviewFact(model.Review{FactID: rejected.ID, Verdict: "reject", Notes: "fixture"}); err != nil {
+	if _, err := s.WithdrawFact(withdrawn.ID, "operator", "", "fixture 撤回"); err != nil {
 		t.Fatal(err)
 	}
-	unverified, err := s.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "unverified"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	missingID := "f_missing"
 	task, err := s.CreateIntent(model.Intent{
 		Title:       "states",
-		FromFactIDs: []string{verified.ID, rejected.ID, unverified.ID},
+		FromFactIDs: []string{active.ID, withdrawn.ID, missingID},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -388,10 +382,14 @@ func TestHeatIsNotTrustAndStatesStayDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	byID := focusRowsByID(page.Facts)
-	for _, c := range []struct{ id, status string }{
-		{verified.ID, "verified"},
-		{rejected.ID, "rejected"},
-		{unverified.ID, "unverified"},
+	for _, c := range []struct {
+		id        string
+		withdrawn bool
+		missing   bool
+	}{
+		{active.ID, false, false},
+		{withdrawn.ID, true, false},
+		{missingID, false, true},
 	} {
 		row, ok := byID[c.id]
 		if !ok {
@@ -400,10 +398,11 @@ func TestHeatIsNotTrustAndStatesStayDistinct(t *testing.T) {
 		if row.Temperature != FocusHot {
 			t.Fatalf("required row %s temperature = %s, want hot", c.id, row.Temperature)
 		}
-		// Same temperature, different recorded trust: heat did not rewrite the
+		// Same temperature, different recorded state: heat did not rewrite the
 		// fact's state.
-		if row.Status != c.status {
-			t.Fatalf("row %s status = %q, want %q", c.id, row.Status, c.status)
+		if row.Withdrawn != c.withdrawn || row.Missing != c.missing {
+			t.Fatalf("row %s state = withdrawn:%v missing:%v, want withdrawn:%v missing:%v",
+				c.id, row.Withdrawn, row.Missing, c.withdrawn, c.missing)
 		}
 	}
 	// The contract travels with the page: heat is a reference reason, and a
@@ -411,8 +410,8 @@ func TestHeatIsNotTrustAndStatesStayDistinct(t *testing.T) {
 	if !strings.Contains(page.Contract.Heat, "不代表") || !strings.Contains(page.Contract.Heat, "为真") {
 		t.Fatalf("heat contract does not disclaim truth: %q", page.Contract.Heat)
 	}
-	if !strings.Contains(page.Contract.Status, "missing") || !strings.Contains(page.Contract.Status, "rejected") {
-		t.Fatalf("status contract does not distinguish missing/rejected: %q", page.Contract.Status)
+	if !strings.Contains(page.Contract.Status, "missing") || !strings.Contains(page.Contract.Status, "withdrawn") {
+		t.Fatalf("status contract does not distinguish missing/withdrawn: %q", page.Contract.Status)
 	}
 }
 

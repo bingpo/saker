@@ -4,6 +4,7 @@ import { Skeleton, SkeletonList } from '@cyber/ui'
 import { api, gotoProject, projectID } from '@/lib/api'
 import { equalIgnoring } from '@/lib/equal'
 import { useLoad, usePoll } from '@/lib/hooks'
+import { IOAStreamProvider } from '@/lib/ioa-stream'
 import { pageTitle } from '@/lib/page-title'
 import type { BoardResponse } from '@/lib/types'
 
@@ -98,7 +99,7 @@ function ProjectApp({ pid }: { pid: string }) {
   }, [pid, projects.data])
 
   return (
-    <>
+    <IOAStreamProvider key={pid}>
     <OperatorAlerts key={pid} projectID={pid} />
     <GraphView
       current={pid}
@@ -111,6 +112,6 @@ function ProjectApp({ pid }: { pid: string }) {
         board.reload()
       }}
     />
-    </>
+    </IOAStreamProvider>
   )
 }

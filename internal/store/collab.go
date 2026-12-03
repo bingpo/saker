@@ -11,6 +11,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kksty/saker/internal/model"
@@ -29,7 +30,33 @@ type SettleOutcome struct {
 
 // SettleIntentForRun applies one run's terminal status to its intent under the
 // lock. It is the only place that turns "turn ended" into "done / waiting /
-// pending / failed", so the child results and the parent state cannot disagree.
+// pending / parked", so the child results and the parent state cannot disagree.
+//
+// The mapping, one row per outcome:
+//
+//	RunDone, every registered wait satisfied -> pending, wake pending.
+//	RunDone, a wait still open               -> waiting.
+//	RunDone, no wait                         -> done; the stop fields clear.
+//	RunCanceled, stamped by anyone but the watchdog -> parked, whatever the
+//	    run's cause says: somebody decided to stop the direction before it
+//	    ended. The stamp decides the outcome; the cause is only consulted
+//	    when there is no stamp.
+//	RunCanceled, stamped by the watchdog    -> pending with the fields as
+//	    written (timeout / idle reap): a liveness stop is not a decision to
+//	    park, whatever cause the run carries.
+//	RunCanceled, unstopped, cause operator / park / worker_kill -> parked,
+//	    with the actor derived from the cause (only the operator can be
+//	    behind all three).
+//	RunCanceled, unstopped, cause model_stall -> pending, stopped by the
+//	    watchdog: nobody decided against the work, it only stopped answering.
+//	RunCanceled, unstopped, any other cause -> pending, untouched.
+//	RunFailed                                -> pending with the failure on
+//	    StoppedReason and StoppedBy empty: nobody decided to stop it.
+//	Unknown run status                       -> pending with a recorded warning.
+//
+// Every canceled settlement refunds the attempt; a failure does not. An intent
+// with a handoff in progress settles to pending either way — the replacement
+// owner, not this run, decides the next state.
 //
 // A stale finish (the intent has moved to a newer run) changes nothing: a steered
 // direction must not be marked done by the turn it already replaced.
@@ -48,7 +75,7 @@ func (s *Store) SettleIntentForRun(intentID, runID, runStatus string, cancelCaus
 	if in.HandoffOperation != "" {
 		// Only the replacement owner may consume the old wait. The old run can
 		// finish normally or be canceled while BeginHandoff is stopping it.
-		in.Status, in.ClaimedBy, in.Hold = model.StatusPending, "", true
+		in.Status, in.ClaimedBy = model.StatusPending, ""
 		if runStatus == model.RunCanceled && in.Attempts > 0 {
 			in.Attempts--
 		}
@@ -59,7 +86,7 @@ func (s *Store) SettleIntentForRun(intentID, runID, runStatus string, cancelCaus
 	}
 	if runStatus == model.RunCanceled && len(cancelCause) > 0 &&
 		(cancelCause[0] == model.CancelCauseOperatorWait || cancelCause[0] == model.CancelCauseActionWait) &&
-		in.Wait != nil && in.Wait.RegisteredByRun == runID && !in.Hold &&
+		in.Wait != nil && in.Wait.RegisteredByRun == runID && in.StoppedBy == "" && in.StoppedReason == "" &&
 		((cancelCause[0] == model.CancelCauseOperatorWait) == (in.Wait.Operator != nil)) &&
 		((cancelCause[0] == model.CancelCauseActionWait) == (len(in.Wait.Actions) > 0)) {
 		// The actual run stays canceled; only its business settlement follows
@@ -73,7 +100,6 @@ func (s *Store) SettleIntentForRun(intentID, runID, runStatus string, cancelCaus
 			ready, results, _, reason := s.evaluateWaitLocked(in.Wait, now)
 			if ready {
 				in.Status = model.StatusPending
-				in.Hold = false
 				in.Wait.WakePending = true
 				in.Wait.WakeReason = reason
 				in.Wait.Results = results
@@ -89,38 +115,49 @@ func (s *Store) SettleIntentForRun(intentID, runID, runStatus string, cancelCaus
 			return SettleOutcome{Status: in.Status, Wait: detachWait(in.Wait)}, nil
 		}
 		in.Status = model.StatusDone
-		in.Hold = false
-		in.HeldBy, in.HoldReason = "", ""
+		in.StoppedBy, in.StoppedReason = "", ""
 		in.Wait = nil
 	case model.RunCanceled:
 		in.Wait = nil
-		hold := in.Aborted || len(cancelCause) > 0 && model.CancelHoldsIntent(cancelCause[0])
 		cause := ""
 		if len(cancelCause) > 0 {
 			cause = cancelCause[0]
 		}
-		// Publish an explicit stop and its Hold together. A separate follow-up
-		// write would expose pending work to the scheduler between commits.
-		if hold {
-			// The actor is normally stamped before the run is cancelled (intent
-			// stop / worker kill). A run-level cancel has no such stamp: derive
-			// the two causes that can only come from one actor.
-			if in.HeldBy == "" {
-				switch cause {
-				case model.CancelCauseOperator:
-					in.HeldBy = model.HoldActorOperator
-				case model.CancelCauseModelStall:
-					in.HeldBy = model.HoldActorWatchdog
-				}
-			}
-			in.Status = model.StatusFailed
-			in.Hold = true
+		park := func() {
+			in.Status = model.StatusParked
+			in.ParkReason = in.StoppedReason
+			in.ParkedAt = &now
 			in.ClaimedBy = ""
-		} else {
-			// A non-holding cancellation leaves Hold alone: the timeout path
-			// sets Hold deliberately before settling (watchdog cause), and only
-			// an explicit retry/run may clear it. Clearing here would turn a
-			// timed-out direction back into an auto-redispatch loop.
+		}
+		switch {
+		case in.StoppedBy != "" && in.StoppedBy != model.StopActorWatchdog:
+			// Somebody decided to stop the direction before the run ended
+			// (operator stop, kill worker): park it whatever cancelled the run.
+			park()
+		case in.StoppedBy != "":
+			// A watchdog stamp (timeout / idle reap) is a liveness stop, not a
+			// decision to park: keep it pending with the fields as written,
+			// whatever cause the run carries. Only an explicit retry clears it.
+			in.Status = model.StatusPending
+			in.ClaimedBy = ""
+		case model.CancelStopsIntent(cause):
+			// A run-level cancel carrying an explicit stop cause with no
+			// earlier stamp: derive the actor the cause can only come from.
+			if in.StoppedBy == "" {
+				in.StoppedBy = model.StopActorOperator
+			}
+			park()
+		case cause == model.CancelCauseModelStall:
+			// A liveness stop, not a decision: the direction waits in pending
+			// for an explicit retry, and the watchdog owns the stamp.
+			in.Status = model.StatusPending
+			in.StoppedBy = model.StopActorWatchdog
+			if in.StoppedReason == "" {
+				in.StoppedReason = "模型空转：没有调用工具也没有结束本轮"
+			}
+		default:
+			// Steer / pause / restart / handoff / action_wait and the rest
+			// leave the row pending and untouched.
 			in.Status = model.StatusPending
 			in.ClaimedBy = ""
 		}
@@ -128,12 +165,21 @@ func (s *Store) SettleIntentForRun(intentID, runID, runStatus string, cancelCaus
 			in.Attempts--
 		}
 	case model.RunFailed:
-		in.Status = model.StatusFailed
-		in.Hold = false
-		in.HeldBy, in.HoldReason = "", ""
+		in.Status = model.StatusPending
+		in.StoppedBy = ""
+		exitReason := ""
+		if r, ok := s.runLocked(runID); ok {
+			exitReason = strings.TrimSpace(r.ExitReason)
+		}
+		if exitReason == "" {
+			exitReason = runStatus
+		}
+		in.StoppedReason = "运行失败：" + exitReason
 		in.Wait = nil
 	default:
-		in.Status = model.StatusFailed
+		in.Status = model.StatusPending
+		in.StoppedBy = ""
+		in.StoppedReason = "运行状态未知：" + runStatus
 		in.Wait = nil
 	}
 	if err := s.flush("intent"); err != nil {
@@ -169,7 +215,7 @@ func (s *Store) RegisterWait(intentID, runID string, wait model.Wait) (WaitState
 		return WaitState{}, fmt.Errorf("%w：执行轮次已更换", ErrWaitInvalid)
 	}
 	switch in.Status {
-	case model.StatusDone, model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+	case model.StatusDone, model.StatusParked:
 		return WaitState{}, fmt.Errorf("意图 %s 是 %s：不再等待", intentID, in.Status)
 	}
 	if len(wait.Actions) == 0 {
@@ -207,9 +253,8 @@ func (s *Store) RegisterWait(intentID, runID string, wait model.Wait) (WaitState
 		// later see it, wake the direction a second time, and duplicate the run.
 		changed := in.Wait != nil
 		in.Wait = nil
-		if in.Status == model.StatusWaiting || in.Status == model.StatusPending {
+		if in.Status == model.StatusWaiting {
 			in.Status = model.StatusPending
-			in.Hold = false
 			changed = true
 		}
 		if changed {

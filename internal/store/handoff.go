@@ -20,10 +20,12 @@ var ErrHandoffUnarchived = errors.New("交接缺少下发归档")
 // A stale expectedVersion returns ErrHandoffConflict without touching any field,
 // so a retried/raced request never cancels a run or clears a wait first.
 //
-// Hold is set here and owned by the caller until StartIntentRun commits the new
-// run or the handoff aborts (ReleaseHandoffHold). Between
-// those points pump must not restart the direction: the old run is being stopped
-// and a "pending" state there would look like fresh work.
+// HandoffOperation is set here and owned by the caller until StartIntentRun
+// commits the new run or the handoff aborts (ReleaseHandoff). Between those
+// points pump must not restart the direction: the old run is being stopped and
+// a "pending" state there would look like fresh work. Automatic paths skip a
+// direction with a handoff operation; the in-memory reservation on the API
+// server covers the same window inside one process.
 func (s *Store) BeginHandoff(intentID string, expectedVersion int) (model.Intent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -35,7 +37,7 @@ func (s *Store) BeginHandoff(intentID string, expectedVersion int) (model.Intent
 		return model.Intent{}, fmt.Errorf("%w：期望 %d，当前 %d", ErrHandoffConflict, expectedVersion, in.HandoffVersion)
 	}
 	switch in.Status {
-	case model.StatusPending, model.StatusClaimed, model.StatusRunning, model.StatusWaiting:
+	case model.StatusPending, model.StatusRunning, model.StatusWaiting:
 	default:
 		return model.Intent{}, fmt.Errorf("意图已结束（%s）：先 retry/reopen，再交接", in.Status)
 	}
@@ -63,7 +65,6 @@ func (s *Store) BeginHandoff(intentID string, expectedVersion int) (model.Intent
 	}
 
 	in.HandoffOperation = s.uniqueIDLocked("handoff")
-	in.Hold = true
 	in.UpdatedAt = time.Now()
 	if err := s.flush("intent"); err != nil {
 		return model.Intent{}, err
@@ -71,11 +72,11 @@ func (s *Store) BeginHandoff(intentID string, expectedVersion int) (model.Intent
 	return detachIntent(*in), nil
 }
 
-// ReleaseHandoffHold aborts an in-flight handoff before it writes a snapshot: the
-// Hold taken by BeginHandoff is dropped so the direction can be scheduled again.
-// Only the operation that took the hold may release it. An explicit stop or
-// completion keeps its terminal status and hold.
-func (s *Store) ReleaseHandoffHold(intentID, reason string, owner ...string) error {
+// ReleaseHandoff aborts an in-flight handoff before it writes a snapshot: the
+// HandoffOperation taken by BeginHandoff is dropped so the direction can be
+// scheduled again. Only the operation that took it may release it. An explicit
+// stop or completion keeps its status and stop fields.
+func (s *Store) ReleaseHandoff(intentID, reason string, owner ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	in, ok := s.intentLocked(intentID)
@@ -86,10 +87,6 @@ func (s *Store) ReleaseHandoffHold(intentID, reason string, owner ...string) err
 		return ErrHandoffConflict
 	}
 	in.HandoffOperation = ""
-	if !model.Settled(in.Status) {
-		in.Hold = false
-		in.HeldBy, in.HoldReason = "", ""
-	}
 	in.UpdatedAt = time.Now()
 	return s.flush("intent")
 }
@@ -99,9 +96,10 @@ func (s *Store) ReleaseHandoffHold(intentID, reason string, owner ...string) err
 // turn already handed the direction over, and the stale caller must not overwrite
 // it (nor start a second replacement session).
 //
-// Hold is deliberately not cleared here: the handoff owner set it in
-// BeginHandoff, and only a successful claim of the replacement run may release
-// it. Clearing it here would reopen the exact window pump raced through.
+// HandoffOperation is deliberately not cleared here: the handoff owner set it
+// in BeginHandoff, and only a successful claim of the replacement run may
+// release it. Clearing it here would reopen the exact window pump raced
+// through.
 func (s *Store) SaveHandoff(intentID string, expectedVersion int, h model.Handoff, owner ...string) (model.Intent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,12 +178,15 @@ func handoffOwnerMatches(in *model.Intent, owner string) bool {
 // New persisted delivery/ownership states require an explicit opt-in backup.
 // Opening an old ledger alone never rewrites it.
 
-// RecoverHandoffs leaves interrupted replacements held for an explicit retry.
-// Restarting a partially replaced session automatically could duplicate work.
+// RecoverHandoffs settles replacements a dead process left mid-flight as
+// parked, watchdog-stamped. Restarting a partially replaced session
+// automatically could duplicate work, so the direction waits for an explicit
+// reopen.
 func (s *Store) RecoverHandoffs() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var affected []string
+	now := time.Now()
 	for i := range s.db.Intents {
 		in := &s.db.Intents[i]
 		if in.HandoffOperation == "" {
@@ -193,8 +194,13 @@ func (s *Store) RecoverHandoffs() error {
 		}
 		affected = append(affected, in.ID+"（"+in.HandoffOperation+"）")
 		in.HandoffOperation, in.ClaimedBy = "", ""
-		in.Status, in.Hold = model.StatusFailed, true
-		in.UpdatedAt = time.Now()
+		in.Status = model.StatusParked
+		in.StoppedBy = model.StopActorWatchdog
+		in.StoppedReason = "进程重启时交接未完成"
+		in.ParkReason = in.StoppedReason
+		in.ParkedAt = &now
+		in.Wait = nil
+		in.UpdatedAt = now
 	}
 	if len(affected) > 0 {
 		if err := s.flush("intent"); err != nil {

@@ -9,6 +9,7 @@ import {
   Flag,
   Gauge,
   RefreshCw,
+  RotateCcw,
   Square,
   Terminal,
   Waypoints,
@@ -22,7 +23,7 @@ import { IntentPlanEditor } from '@/components/IntentPlanEditor'
 import { RetryIntentDialog } from '@/components/RetryIntentDialog'
 import { StopIntentButton } from '@/components/StopIntentButton'
 import { StopIntentDialog, type StopTarget } from '@/components/StopIntentDialog'
-import { api } from '@/lib/api'
+import { api, formatIntentActionError } from '@/lib/api'
 import { PHASE_LABEL, isPhaseActive, phaseDetail, phaseOf } from '@/lib/decider'
 import {
   cancelCauseText,
@@ -31,7 +32,11 @@ import {
   fmtInt,
   fmtTime,
   hasBrokenPremise,
+  intentStopDetail,
+  intentStopLabel,
   intentWaitText,
+  isIntentStopped,
+  isLastRunFailed,
   kindVariant,
   oneLine,
   runCancelDetail,
@@ -39,13 +44,12 @@ import {
   runStatusLabel,
   shortID,
   statusLabel,
+  stopActorLabel,
 } from '@/lib/format'
 import { useConsoleLocation, usePoll } from '@/lib/hooks'
 import type { AsyncState } from '@/lib/hooks'
-import { premiseBlockers, summarizeIntentFacts } from '@/lib/intent-detail'
-import { reviewFailureHint, reviewFailureLabel, type ReviewFailure } from '@/lib/review-failure'
+import { parkedPremisesReady, premiseBlockers, summarizeIntentFacts } from '@/lib/intent-detail'
 import { doneDeclaredByShort, doneDeclaredDetail } from '@/lib/settle'
-import { useReviewFailure } from '@/lib/use-review-failure'
 import { useLatestScroll } from '@/lib/latest-scroll'
 import { navigate } from '@/lib/navigation'
 import { findGoal } from '@/lib/record-links'
@@ -136,10 +140,11 @@ export function ProjectState({
   const [pickedRun, setPickedRun] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   useEffect(() => { setPickedRun('') }, [picked])
-  // Sticky stop and its retry entry. Both dialogs target one direction; after a
-  // stop the same row shows 已停止（人工）and the retry button beside it.
+  // Stop/park and retry dialogs; actionNote surfaces reopen/continue feedback or
+  // 409 refusals such as stopped_by_operator.
   const [stopTarget, setStopTarget] = useState<StopTarget | null>(null)
   const [retryTarget, setRetryTarget] = useState<StopTarget | null>(null)
+  const [actionError, setActionError] = useState('')
 
   const allRuns = runs.data ?? []
   const unitList = useMemo(
@@ -149,14 +154,16 @@ export function ProjectState({
   const grouped = useMemo(() => groupUnits(unitList), [unitList])
   const support = useMemo(() => supportCounts(allRuns), [allRuns])
   const orphans = useMemo(() => orphanRuns(intents.data ?? [], allRuns), [intents.data, allRuns])
-  // Battlefield order: what is moving or blocked first, history last. The first
-  // unit is the default selection, so opening the page lands where the operator
-  // would look for trouble.
-  const ordered = useMemo(
-    () => GROUP_ORDER.flatMap((key) => sortGroup(key, grouped[key])),
+  // Working view order excludes parked intents; parked directions live in their
+  // own collapsible list and are only default-selected when no working intent
+  // exists (an explicit ?intent=<id> deep-link still selects any intent).
+  const workOrdered = useMemo(
+    () => WORK_GROUP_ORDER.flatMap((key) => sortGroup(key, grouped[key])),
     [grouped],
   )
-  const selected = ordered.find((u) => u.intent.id === picked) ?? ordered[0]
+  const parkedOrdered = useMemo(() => sortGroup('parked', grouped.parked), [grouped])
+  const ordered = useMemo(() => [...workOrdered, ...parkedOrdered], [workOrdered, parkedOrdered])
+  const selected = ordered.find((u) => u.intent.id === picked) ?? workOrdered[0] ?? parkedOrdered[0]
   // An attempt is picked explicitly; otherwise the latest attempt of the
   // selected intent follows the ledger (a retry appears without a click).
   const attempt =
@@ -180,6 +187,28 @@ export function ProjectState({
   const loading = board.loading || intents.loading || runs.loading
   const refreshing = board.refreshing || intents.refreshing || runs.refreshing
   const retry = () => { board.reload(); intents.reload(); runs.reload() }
+
+  async function reopenIntent(id: string) {
+    setActionError('')
+    try {
+      await api.reopenIntent(id)
+      pickIntent(id)
+      retry()
+    } catch (e) {
+      setActionError(formatIntentActionError(e))
+    }
+  }
+
+  async function continueIntent(id: string) {
+    setActionError('')
+    try {
+      await api.continueIntent(id)
+      pickIntent(id)
+      retry()
+    } catch (e) {
+      setActionError(formatIntentActionError(e))
+    }
+  }
   const error = board.error ?? intents.error ?? runs.error
 
   return (
@@ -266,18 +295,29 @@ export function ProjectState({
               </div>
             ) : (
               <div className="grid gap-3 @3xl:min-h-0 @3xl:flex-1 @3xl:grid-cols-[minmax(264px,29%)_minmax(0,1fr)]">
-                <WorkspaceSidebar label="意图列表" summary={`${fmtInt(unitList.length)} 个意图`} expanded={sidebarOpen} onToggle={() => setSidebarOpen(open => !open)}>
+                <WorkspaceSidebar
+                  label="意图列表"
+                  summary={`${fmtInt(workOrdered.length)} 个意图${parkedOrdered.length > 0 ? ` · ${fmtInt(parkedOrdered.length)} 已停放` : ''}`}
+                  expanded={sidebarOpen}
+                  onToggle={() => setSidebarOpen(open => !open)}
+                >
                   <Roster
                     grouped={grouped}
-                    counts={{ total: unitList.length, running: board.data?.intents.running ?? 0 }}
+                    counts={{
+                      total: workOrdered.length,
+                      parked: parkedOrdered.length,
+                      running: board.data?.intents.running ?? 0,
+                    }}
                     support={support}
                     board={board.data}
                     selectedID={selected?.intent.id ?? ''}
+                    selectedParked={selected?.intent.status === 'parked'}
                     orphans={orphans}
                     onSelect={pickIntent}
                     onNavigate={onNavigate}
                     onStop={setStopTarget}
                     onRetry={setRetryTarget}
+                    onReopen={(id) => void reopenIntent(id)}
                     className="max-h-[min(52dvh,24rem)] flex-1 @3xl:max-h-none"
                   />
                 </WorkspaceSidebar>
@@ -285,6 +325,7 @@ export function ProjectState({
                   unit={selected}
                   run={attempt}
                   siblings={unitList}
+                  actionError={actionError}
                   onPickRun={pickRun}
                   onOpenIntent={onOpenIntent}
                   onOpenRun={onOpenRun}
@@ -293,6 +334,8 @@ export function ProjectState({
                   onRunsChanged={retry}
                   onStop={setStopTarget}
                   onRetry={setRetryTarget}
+                  onReopen={(id) => void reopenIntent(id)}
+                  onContinue={(id) => void continueIntent(id)}
                   className="min-w-0"
                 />
               </div>
@@ -305,8 +348,6 @@ export function ProjectState({
         target={stopTarget}
         onOpenChange={(open) => { if (!open) setStopTarget(null) }}
         onStopped={(_result, target) => {
-          // Keep the operator on the same direction: it now reads 已停止（人工）
-          // and offers 重试 in the same row.
           pickIntent(target.id)
           retry()
         }}
@@ -367,25 +408,30 @@ function Roster({
   support,
   board,
   selectedID,
+  selectedParked,
   orphans,
   onSelect,
   onNavigate,
   onStop,
   onRetry,
+  onReopen,
   className,
 }: {
   grouped: Record<GroupKey, Unit[]>
-  counts: { total: number; running: number }
+  counts: { total: number; parked: number; running: number }
   support: SupportCounts
   board?: BoardResponse
   selectedID: string
+  selectedParked?: boolean
   orphans: Run[]
   onSelect: (id: string) => void
   onNavigate?: (view: string) => void
   onStop?: (target: StopTarget) => void
   onRetry?: (target: StopTarget) => void
+  onReopen?: (id: string) => void
   className?: string
 }) {
+  const parkedList = sortGroup('parked', grouped.parked)
   return (
     <section
       data-testid="exec-roster"
@@ -396,11 +442,12 @@ function Roster({
         <span className="saker-section-title">执行者 · 意图</span>
         <span className="ml-auto font-mono text-[11px] saker-nums text-ink-3">
           {counts.total} 个意图 · {counts.running} 在跑
+          {counts.parked > 0 ? ` · ${counts.parked} 已停放` : ''}
         </span>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {counts.total === 0 && orphans.length === 0 && (
+        {counts.total === 0 && parkedList.length === 0 && orphans.length === 0 && (
           <EmptyState
             compact
             icon={Gauge}
@@ -408,7 +455,12 @@ function Roster({
             description="项目里还没有意图。指挥官/复核/报告的运行是支持运行，不会出现在这里；等指挥官派发第一条意图后，这里按意图显示尝试链。"
           />
         )}
-        {GROUP_ORDER.map((key) => {
+        {counts.total === 0 && parkedList.length > 0 && (
+          <div className="px-3 py-3 text-[12px] text-ink-3">
+            当前工作视图没有未停放意图；已停放意图在下方「已停放」列表中查看或重开。
+          </div>
+        )}
+        {WORK_GROUP_ORDER.map((key) => {
           const list = sortGroup(key, grouped[key])
           if (list.length === 0) return null
           return (
@@ -433,6 +485,31 @@ function Roster({
             </div>
           )
         })}
+
+        {parkedList.length > 0 && (
+          <details
+            data-testid="parked-intents-list"
+            open={selectedParked || counts.total === 0 ? true : undefined}
+            className="border-t border-hairline"
+          >
+            <summary className="flex cursor-pointer list-none items-center gap-2 bg-surface-2/40 px-3 py-2 text-[11px] text-ink-3 hover:bg-surface-2 [&::-webkit-details-marker]:hidden">
+              <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', GROUP_DOT.parked)} />
+              <span className="saker-eyebrow">已停放（不进工作视图）</span>
+              <span className="ml-auto font-mono text-[11px] saker-nums">{parkedList.length}</span>
+            </summary>
+            <div className="divide-y divide-hairline/60">
+              {parkedList.map((u) => (
+                <UnitRow
+                  key={u.intent.id}
+                  unit={u}
+                  active={selectedID === u.intent.id}
+                  onClick={() => onSelect(u.intent.id)}
+                  onReopen={onReopen}
+                />
+              ))}
+            </div>
+          </details>
+        )}
 
         {orphans.length > 0 && (
           <div>
@@ -487,31 +564,27 @@ function UnitRow({
   onClick,
   onStop,
   onRetry,
+  onReopen,
 }: {
   unit: Unit
   active: boolean
   onClick: () => void
   onStop?: (target: StopTarget) => void
   onRetry?: (target: StopTarget) => void
+  onReopen?: (id: string) => void
 }) {
   const { intent, attempts, latest, live, pulse, frontier } = unit
   // Attempts that actually ran: intent.attempts is the claim count and can be
   // decremented when a run is canceled, so it must not drive this label.
   const attemptCount = attempts.length
-  const stopped = latest && (latest.status === 'failed' || latest.status === 'canceled')
-  // Cancellable means "the server will accept a stop now": done/parked/failed
-  // rows already have nothing to stop (and retry is the way back).
-  const stoppable = !intent.hold && ['pending', 'claimed', 'running', 'waiting', 'reviewing'].includes(intent.status)
-  // failed+Hold is the sticky operator stop, not a harness failure; pending+Hold
-  // is a direction stopped before it ever dispatched.
-  const heldStop = Boolean(intent.hold) && (intent.status === 'failed' || intent.status === 'pending')
+  const latestEndedBad = latest && (latest.status === 'failed' || latest.status === 'canceled')
+  // Parkable means the server accepts POST /api/intents/{id}/park: pending /
+  // running / waiting (settled directions done/parked are excluded).
+  const parkable = intent.status === 'pending' || intent.status === 'running' || intent.status === 'waiting'
+  // Pending with stop fields (stopped by an actor or last run failed).
+  const stoppedPending = isIntentStopped(intent)
   const quiet = pulse ? pulse.idle_seconds : 0
   const lastPulse = pulse ? pulseLine(pulse) : ''
-  // "复核未通过" has two causes and two next steps; the ledger separates them
-  // (a verdict writes a review row, an interrupted verifier run writes none).
-  const reviewFailure = useReviewFailure(
-    intent.status === 'review_failed' ? intent.review_failed_facts : undefined,
-  )
 
   return (
     <div
@@ -541,7 +614,7 @@ function UnitRow({
           </Badge>
         )}
         <span className={cn('shrink-0 rounded px-1.5 py-0.5 text-[11px] leading-4', stateTint(intent))}>
-          {intentStateLabel(intent, reviewFailure.data)}
+          {intentStateLabel(intent)}
         </span>
       </div>
       {/* The id stays put; the reason/time may wrap onto its own line. With a
@@ -560,37 +633,32 @@ function UnitRow({
           <span className={cn('min-w-0 flex-1 basis-[12rem] truncate font-mono saker-nums', quiet >= 180 && 'text-warning')}>
             静默 {fmtIdle(quiet)} · {fmtInt(pulse.events)} ev{lastPulse ? ` · ${lastPulse}` : ''}
           </span>
-        ) : stopped && latest ? (
+        ) : stoppedPending ? (
+          <span
+            className={cn(
+              'min-w-0 flex-1 basis-[12rem] truncate',
+              isLastRunFailed(intent) ? 'text-destructive' : 'text-caution',
+            )}
+            title={intentStopDetail(intent)}
+          >
+            {intentStopDetail(intent)}
+          </span>
+        ) : intent.status === 'parked' && intent.park_reason ? (
+          <span className="min-w-0 flex-1 basis-[12rem] truncate" title={intent.park_reason}>
+            {intent.stopped_by ? `${stopActorLabel(intent.stopped_by)}停放：` : '停放：'}
+            {intent.park_reason}
+          </span>
+        ) : latestEndedBad && latest ? (
           <span className="min-w-0 flex-1 basis-[12rem] truncate font-mono saker-nums" title={lastStopText(latest)}>
             {lastStopText(latest)} · {fmtTime(latest.started_at)}
           </span>
         ) : hasBrokenPremise(frontier) ? (
           <span
             className="min-w-0 flex-1 basis-[12rem] truncate text-caution"
-            title={`前提事实不成立：${(frontier?.blocked_on ?? []).join('，')}（派发会被拒绝）`}
+            title={`挂载的事实已撤回、被否定或不存在：${(frontier?.blocked_on ?? []).join('，')}`}
           >
-            前提不成立（{frontier?.blocked_on?.length ?? 0}）
+            挂载事实失效（{frontier?.blocked_on?.length ?? 0}）
           </span>
-        ) : intent.status === 'reviewing' ? (
-          <span className="min-w-0 flex-1 basis-[12rem] truncate text-review">复核中；通过后才完成</span>
-        ) : intent.status === 'review_failed' ? (
-          <span
-            className={cn(
-              'min-w-0 flex-1 basis-[12rem] truncate',
-              reviewFailure.data?.kind === 'review_unfinished' ? 'text-caution' : 'text-destructive',
-            )}
-            title={reviewFailureHint(reviewFailure.data)}
-          >
-            {reviewFailureLabel(reviewFailure.data)}
-          </span>
-        ) : intent.hold && intent.status === 'failed' ? (
-          <span className="min-w-0 flex-1 basis-[12rem] truncate text-caution">
-            已停止（人工）· 不会自动重派，需重试
-          </span>
-        ) : intent.status === 'failed' ? (
-          <span className="min-w-0 flex-1 basis-[12rem] truncate">已失败（自动）</span>
-        ) : intent.hold ? (
-          <span className="min-w-0 flex-1 basis-[12rem] truncate text-caution">已停止（人工）</span>
         ) : intent.status === 'waiting' && intent.wait ? (
           <span className="min-w-0 flex-1 basis-[12rem] truncate">
             {intent.wait.actions?.length
@@ -612,14 +680,14 @@ function UnitRow({
       </div>
     </ListRow>
       </div>
-      {stoppable && onStop && (
+      {parkable && onStop && (
         <StopIntentButton
           title={intent.title}
           onStop={() => onStop({ id: intent.id, title: intent.title })}
           className="mt-2"
         />
       )}
-      {heldStop && onRetry && (
+      {stoppedPending && onRetry && (
         <Button
           size="xs"
           variant="outline"
@@ -628,6 +696,17 @@ function UnitRow({
           onClick={() => onRetry({ id: intent.id, title: intent.title })}
         >
           <RefreshCw className="h-3.5 w-3.5" /> 重试
+        </Button>
+      )}
+      {intent.status === 'parked' && onReopen && (
+        <Button
+          size="xs"
+          variant="outline"
+          className="mt-1.5 shrink-0"
+          title="重开：将已停放意图放回待办队列"
+          onClick={() => onReopen(intent.id)}
+        >
+          <RotateCcw className="h-3.5 w-3.5" /> 重开
         </Button>
       )}
     </div>
@@ -639,8 +718,9 @@ function UnitRow({
 // ---------------------------------------------------------------------------
 
 /** A parked direction can outlive the blocker its prose describes. The server
- *  records which premises were unready at park time; once readiness flips to
- *  true this banner offers the explicit reopen instead of a stale reason. */
+ *  records which mounted facts were missing/withdrawn at park time;
+ *  once every one of them stands again in readiness this banner offers the
+ *  explicit reopen instead of a stale reason. */
 function ParkedPremiseNotice({ intent, onChanged }: { intent: Intent; onChanged?: () => void }) {
   const active = intent.status === 'parked' && (intent.parked_premise_fact_ids?.length ?? 0) > 0
   const readiness = usePoll(
@@ -649,7 +729,8 @@ function ParkedPremiseNotice({ intent, onChanged }: { intent: Intent; onChanged?
     [intent.id, active],
   )
   const [opening, setOpening] = useState(false)
-  if (!active || !readiness.data?.ready) return null
+  const premises = Array.isArray(readiness.data?.premises) ? readiness.data!.premises : undefined
+  if (!active || !parkedPremisesReady(intent.parked_premise_fact_ids, premises)) return null
   async function reopen() {
     setOpening(true)
     try {
@@ -662,7 +743,7 @@ function ParkedPremiseNotice({ intent, onChanged }: { intent: Intent; onChanged?
   return (
     <Callout tone="info">
       <div className="flex flex-wrap items-center gap-2">
-        <span>停放时未就绪的前提现在已经通过复核；可重开继续，或确认已并入其他意图。</span>
+        <span>停放时失效的挂载事实已被更正；可重开继续，或确认已并入其他意图。</span>
         <Button size="xs" variant="soft" onClick={reopen} disabled={opening}>
           {opening ? '重开中…' : '重开'}
         </Button>
@@ -680,7 +761,7 @@ function SteerCallout({ intent, onChanged }: { intent: Intent; onChanged?: () =>
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
-  const live = intent.status === 'running' || intent.status === 'claimed'
+  const live = intent.status === 'running'
   if (!live) return null
   async function steer() {
     const note = text.trim()
@@ -740,6 +821,7 @@ function UnitDetail({
   unit,
   run,
   siblings,
+  actionError,
   onPickRun,
   onOpenIntent,
   onOpenRun,
@@ -748,12 +830,15 @@ function UnitDetail({
   onRunsChanged,
   onStop,
   onRetry,
+  onReopen,
+  onContinue,
   className,
 }: {
   unit?: Unit
   run?: Run
   /** Every direction in the list: a wait names child ids, their state lives here. */
   siblings?: Unit[]
+  actionError?: string
   onPickRun: (id: string) => void
   onOpenIntent?: (id: string) => void
   onOpenRun?: (id: string) => void
@@ -764,6 +849,8 @@ function UnitDetail({
   onRunsChanged?: () => void
   onStop?: (target: StopTarget) => void
   onRetry?: (target: StopTarget) => void
+  onReopen?: (id: string) => void
+  onContinue?: (id: string) => void
   className?: string
 }) {
   if (!unit) {
@@ -782,9 +869,6 @@ function UnitDetail({
   // A wait names child ids only; the sentence reads better with the child's own
   // state, so look it up in the same roster the page already has.
   const childOf = (id: string) => siblings?.find((row) => row.intent.id === id)?.intent
-  const reviewFailure = useReviewFailure(
-    intent.status === 'review_failed' ? intent.review_failed_facts : undefined,
-  )
 
   return (
     <section
@@ -810,47 +894,58 @@ function UnitDetail({
                 <Badge
                   size="sm"
                   variant={intentStatusVariant(intent)}
-                  title={`状态：${intent.status}${intent.hold ? '（人工停止，需重试恢复）' : ''}`}
+                  title={`状态：${intent.status}${isIntentStopped(intent) ? `（${intentStopDetail(intent)}）` : ''}`}
                 >
-                  {intentStateLabel(intent, reviewFailure.data)}
+                  {intentStateLabel(intent)}
                 </Badge>
                 <DoneDeclaredBadge intent={intent} />
-                {intent.hold && (
-                  <Badge size="sm" variant="warning">
-                    已停止（人工）
-                  </Badge>
-                )}
-                {intent.aborted && (
-                  <Badge size="sm" variant="danger">
-                    子树已取消
-                  </Badge>
-                )}
-                {/* "前提不成立" is a claim about from_facts, not a synonym for
-                    "cannot dispatch": board.ready is also false for failed/held
-                    directions, which already have their own badges above. */}
+                {/* "挂载事实失效" is a claim about the mounted facts, not a
+                    synonym for "cannot dispatch": board.ready is also false for
+                    stopped pending directions, which already have their own
+                    badge above. */}
                 {hasBrokenPremise(frontier) && (
                   <Badge
                     size="sm"
                     variant="warning"
-                    title={`前提事实不成立：${(frontier?.blocked_on ?? []).join('，')}（派发会被拒绝）`}
+                    title={`挂载的事实已撤回、被否定或不存在：${(frontier?.blocked_on ?? []).join('，')}`}
                   >
-                    前提不成立
+                    挂载事实失效
                   </Badge>
                 )}
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {intent.hold && (intent.status === 'failed' || intent.status === 'pending') && onRetry && (
+            <div className="flex shrink-0 flex-wrap items-center gap-1">
+              {intent.status === 'parked' && onReopen && (
+                <Button
+                  size="xs"
+                  variant="soft"
+                  onClick={() => onReopen(intent.id)}
+                  title="重开：将已停放意图放回待办队列"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> 重开
+                </Button>
+              )}
+              {(intent.status === 'pending' || intent.status === 'parked') && onRetry && (
                 <Button
                   size="xs"
                   variant="outline"
                   onClick={() => onRetry({ id: intent.id, title: intent.title })}
-                  title="重试：恢复这条已停止的意图（可续原会话或开新会话）"
+                  title="重试：可续原会话或重派新会话"
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> 重试
                 </Button>
               )}
-              {!intent.hold && ['pending', 'claimed', 'running', 'waiting', 'reviewing'].includes(intent.status) && onStop && (
+              {(intent.status === 'done' || intent.status === 'parked' || isIntentStopped(intent)) && onContinue && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => onContinue(intent.id)}
+                  title="续跑：沿原会话继续，不重发任务书"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> 续跑
+                </Button>
+              )}
+              {(intent.status === 'pending' || intent.status === 'running' || intent.status === 'waiting') && onStop && (
                 <StopIntentButton
                   title={intent.title}
                   onStop={() => onStop({ id: intent.id, title: intent.title })}
@@ -873,12 +968,26 @@ function UnitDetail({
         </header>
 
         <div className="space-y-4 p-4 sm:p-5">
+          {actionError && <Callout tone="destructive">{actionError}</Callout>}
           {/* Before the first dispatch the plan text is still the source of
               truth; once a run exists the component renders nothing. */}
           <IntentPlanEditor intent={intent} onSaved={onRunsChanged} />
           {/* The composer no longer offers "stop and steer": that is an action on
               a live turn, so it lives here, one screen from the direction it stops. */}
           <SteerCallout intent={intent} onChanged={onRunsChanged} />
+          {isIntentStopped(intent) && (
+            <div
+              data-testid="stopped-intent-callout"
+              className="rounded-lg border border-caution/25 bg-caution/[0.07] px-3 py-2 text-[12px] leading-relaxed text-ink-2"
+            >
+              <div className="font-medium text-ink">
+                {intent.stopped_by ? `已停止（${stopActorLabel(intent.stopped_by)}）` : '上一轮运行失败'}
+              </div>
+              <div className="saker-break mt-0.5">
+                {intent.stopped_reason?.trim() || '原因未记录'}
+              </div>
+            </div>
+          )}
           {intent.wait && (
             <Callout tone="info" icon={<CircleDashed className="h-4 w-4" />}>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
@@ -892,45 +1001,13 @@ function UnitDetail({
             </Callout>
           )}
 
-          {intent.park_reason && (
+          {intent.status === 'parked' && intent.park_reason && (
             <div className="rounded-lg border border-caution/25 bg-caution/[0.07] px-3 py-2 text-[12px] leading-relaxed text-ink-2">
-              停放原因：{intent.park_reason}
+              停放原因{intent.stopped_by ? `（${stopActorLabel(intent.stopped_by)}）` : ''}：{intent.park_reason}
             </div>
           )}
           <ParkedPremiseNotice intent={intent} onChanged={onRunsChanged} />
           <PremiseBlockers frontier={frontier} onOpenFact={onOpenFact} />
-          {intent.status === 'review_failed' && (
-            <div
-              data-testid="review-failure"
-              data-review-kind={reviewFailure.data?.kind ?? 'reading'}
-              className={cn(
-                'rounded-lg border px-3 py-2 text-[12px] leading-relaxed',
-                reviewFailure.data?.kind === 'review_unfinished'
-                  ? 'border-caution/25 bg-caution/[0.07]'
-                  : 'border-destructive/25 bg-destructive/[0.06]',
-              )}
-            >
-              <div className="font-medium text-ink">{reviewFailureLabel(reviewFailure.data)}</div>
-              <div className="mt-0.5 text-[11px] text-ink-2">{reviewFailureHint(reviewFailure.data)}</div>
-              {(intent.review_failed_facts?.length ?? 0) > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                  <span className="text-[11px] text-ink-3">待复核事实</span>
-                  {intent.review_failed_facts!.map((id) => (
-                    <button
-                      key={id}
-                      type="button"
-                      disabled={!onOpenFact}
-                      onClick={() => onOpenFact?.(id)}
-                      title={`在图上打开事实 ${id}`}
-                      className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-2 transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-60"
-                    >
-                      {shortID(id)}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
 
           {run ? (
             <>
@@ -1068,7 +1145,7 @@ function PremiseBlockers({
       {blocked.length > 0 && (
         <>
           <div>
-            前提不成立：这 {blocked.length} 条前提现在不能用于派发（原因由后端记录），派发会被拒绝。
+            挂载的事实当前不成立：这 {blocked.length} 条挂载事实不存在、已撤回或已被否定（原因由后端记录）。
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1.5">
             {blocked.map((row) => (
@@ -1100,7 +1177,7 @@ function FactLink({
   onOpenFact,
 }: {
   id: string
-  /** Backend-recorded reason (不存在 / 已撤回 / 已否定); a missing fact has no page. */
+  /** Backend-recorded reason (不存在 / 已撤回); a missing fact has no page. */
   reason?: string
   onOpenFact?: (id: string) => void
 }) {
@@ -1161,9 +1238,8 @@ function IntentFacts({
         {summary && (
           <span className="ml-auto flex flex-wrap items-center gap-x-2 font-mono text-[11px] saker-nums text-ink-3">
             <span>共 {fmtInt(summary.total)} 条</span>
-            <span>已复核 {fmtInt(summary.verified)}</span>
-            <span>未复核 {fmtInt(summary.unverified)}</span>
-            {summary.closed > 0 && <span>已否决/撤回 {fmtInt(summary.closed)}</span>}
+            <span>活跃 {fmtInt(summary.active)}</span>
+            {summary.withdrawn > 0 && <span>已撤回 {fmtInt(summary.withdrawn)}</span>}
             <span>证据 {fmtInt(summary.evidence)} 份</span>
           </span>
         )}
@@ -1188,7 +1264,7 @@ function IntentFacts({
               data-testid={`intent-fact-${row.id}`}
               onClick={() => onOpenFact?.(row.id)}
               disabled={!onOpenFact}
-              title={`${row.id} · ${row.rawStatus}${row.version ? ` · v${row.version}` : ''}${row.role === 'premise' ? ' · 前提' : ''}`}
+              title={`${row.id} · ${row.withdrawn ? '已撤回' : '活跃'}${row.version ? ` · v${row.version}` : ''}${row.role === 'premise' ? ' · 前提' : ''}`}
               className="flex w-full items-start gap-2 border-b border-hairline/70 px-2.5 py-2 text-left transition-colors last:border-0 enabled:hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:cursor-default"
             >
               <Badge size="sm" variant={kindVariant(row.kind)}>
@@ -1197,14 +1273,7 @@ function IntentFacts({
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[12px] text-ink">{row.title}</span>
                 <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] saker-nums text-ink-3">
-                  <span
-                    className={cn(
-                      row.rawStatus === 'verified' && 'text-success',
-                      (row.rawStatus === 'rejected' || row.rawStatus === 'withdrawn') && 'text-warning',
-                    )}
-                  >
-                    {row.status}
-                  </span>
+                  {row.withdrawn && <span className="text-warning">已撤回</span>}
                   {row.version > 0 && <span>v{row.version}</span>}
                   <span>证据 {row.evidence}</span>
                   {row.role === 'premise' && <span className="text-ink-2">前提</span>}
@@ -1479,6 +1548,12 @@ function RunMeta({
         <Meta label="tokens">{fmtInt(run.tokens ?? 0)}</Meta>
         <Meta label="事件">{fmtInt(run.events)}</Meta>
         <Meta label="事实">{fmtInt(run.declared_facts)}</Meta>
+        {run.eval_pass != null && (
+          <Meta label="评估" title={run.eval_reason}>
+            {run.eval_pass ? '通过' : '未通过'}
+            {run.eval_reason ? ` · ${run.eval_reason}` : ''}
+          </Meta>
+        )}
         {run.node && <Meta label="节点">{run.node}</Meta>}
         {run.model && <Meta label="模型" title={run.model}>{run.model}</Meta>}
         {run.profile_source && run.profile_source !== 'default' && (
@@ -1857,29 +1932,27 @@ interface SupportCounts {
 }
 
 /** The two axes of the roster: what a direction is doing, then its detail. */
-type GroupKey = 'live' | 'failed' | 'waiting' | 'queued' | 'held' | 'parked' | 'done'
+type GroupKey = 'live' | 'stopped' | 'waiting' | 'queued' | 'done' | 'parked'
 
-const GROUP_ORDER: GroupKey[] = ['live', 'failed', 'waiting', 'queued', 'held', 'parked', 'done']
+const WORK_GROUP_ORDER: GroupKey[] = ['live', 'stopped', 'waiting', 'queued', 'done']
 
 const GROUP_LABEL: Record<GroupKey, string> = {
   live: '在跑',
-  failed: '失败 / 已停止',
+  stopped: '已停止 / 上轮失败',
   waiting: '等待结果',
   queued: '排队',
-  held: '已停止',
-  parked: '已停放',
   done: '完成',
+  parked: '已停放',
 }
 
 /** Group dots are semantic tints, never saturated blocks. */
 const GROUP_DOT: Record<GroupKey, string> = {
   live: 'motion-safe:animate-pulse bg-success',
-  failed: 'bg-destructive',
+  stopped: 'bg-caution',
   waiting: 'bg-warning',
   queued: 'bg-info',
-  held: 'bg-caution',
-  parked: 'bg-ink-3/60',
   done: 'bg-ink-3/40',
+  parked: 'bg-ink-3/60',
 }
 
 function buildUnits(intents: Intent[], runs: Run[], board?: BoardResponse): Unit[] {
@@ -1915,12 +1988,11 @@ function buildUnits(intents: Intent[], runs: Run[], board?: BoardResponse): Unit
 function groupUnits(units: Unit[]): Record<GroupKey, Unit[]> {
   const out: Record<GroupKey, Unit[]> = {
     live: [],
-    failed: [],
+    stopped: [],
     waiting: [],
     queued: [],
-    held: [],
-    parked: [],
     done: [],
+    parked: [],
   }
   for (const u of units) out[groupOf(u.intent)].push(u)
   return out
@@ -1929,20 +2001,15 @@ function groupUnits(units: Unit[]): Record<GroupKey, Unit[]> {
 function groupOf(intent: Intent): GroupKey {
   switch (intent.status) {
     case 'running':
-    case 'claimed':
-    case 'reviewing':
       return 'live'
     case 'waiting':
       return 'waiting'
-    case 'failed':
-    case 'review_failed':
-      return 'failed'
     case 'parked':
       return 'parked'
     case 'done':
       return 'done'
     case 'pending':
-      return intent.hold ? 'held' : 'queued'
+      return isIntentStopped(intent) ? 'stopped' : 'queued'
     default:
       return 'queued'
   }
@@ -1950,7 +2017,7 @@ function groupOf(intent: Intent): GroupKey {
 
 /** Live groups lead with what moved last; the queue leads with what waited longest. */
 function sortGroup(key: GroupKey, list: Unit[]): Unit[] {
-  if (key === 'queued' || key === 'held') {
+  if (key === 'queued') {
     return list.toSorted((a, b) => timeValue(a.intent.created_at) - timeValue(b.intent.created_at))
   }
   return list.toSorted((a, b) => timeValue(b.intent.updated_at) - timeValue(a.intent.updated_at))
@@ -2003,29 +2070,20 @@ function lastStopText(run: Run): string {
   return statusLabel(run.status)
 }
 
-function intentStateLabel(intent: Intent, failure?: ReviewFailure | null): string {
-  // Operator stop is not a harness failure: the word has to say "a human
-  // stopped this and only a retry brings it back".
+function intentStateLabel(intent: Intent): string {
   if (intent.status === 'parked') return '已停放'
-  if (intent.hold) return '已停止（人工）'
-  if (intent.status === 'claimed') return '派发中'
-  if (intent.status === 'waiting') return '等下游意图'
+  if (isIntentStopped(intent)) return intentStopLabel(intent)
+  if (intent.status === 'waiting') return '等待结果'
   if (intent.status === 'running') return '运行中'
-  if (intent.status === 'reviewing') return '复核中'
-  // Derived, not a new status: a verdict that said no is a different thing from
-  // a review phase that never produced one.
-  if (intent.status === 'review_failed') return reviewFailureLabel(failure)
   return statusLabel(intent.status)
 }
 
 /** The one-line state chip on a roster row: small area, semantic tint only. */
 function stateTint(intent: Intent): string {
-  if (intent.hold) return 'bg-caution/10 text-caution'
-  if (intent.status === 'failed' || intent.status === 'review_failed') return 'bg-destructive/10 text-destructive'
-  if (intent.status === 'reviewing') return 'bg-review/10 text-review'
+  if (isLastRunFailed(intent)) return 'bg-destructive/10 text-destructive'
+  if (isIntentStopped(intent)) return 'bg-caution/10 text-caution'
   if (intent.status === 'waiting') return 'bg-warning/10 text-warning'
-  if (intent.hold) return 'bg-caution/10 text-caution'
-  if (intent.status === 'claimed' || intent.status === 'pending') return 'bg-warning/10 text-warning'
+  if (intent.status === 'pending') return 'bg-warning/10 text-warning'
   if (intent.status === 'running') return 'bg-info/10 text-info'
   if (intent.status === 'done') return 'text-ink-3'
   if (intent.status === 'parked') return 'bg-surface-2 text-ink-3'
@@ -2033,22 +2091,20 @@ function stateTint(intent: Intent): string {
 }
 
 function stateDot(intent: Intent): string {
-  if (intent.status === 'claimed') return 'bg-warning'
   if (intent.status === 'running') return 'motion-safe:animate-pulse bg-success'
-  if (intent.status === 'reviewing') return 'motion-safe:animate-pulse bg-review'
-  if (intent.status === 'pending') return intent.hold ? 'bg-caution' : 'bg-warning'
+  if (intent.status === 'pending') {
+    if (isLastRunFailed(intent)) return 'bg-destructive'
+    return isIntentStopped(intent) ? 'bg-caution' : 'bg-warning'
+  }
   switch (intent.status) {
     case 'done':
       return 'bg-ink-3/40'
-    case 'failed':
-    case 'review_failed':
-      return intent.hold ? 'bg-caution' : 'bg-destructive'
     case 'parked':
       return 'bg-ink-3/60'
     case 'waiting':
       return 'bg-warning'
     default:
-      return intent.hold ? 'bg-caution' : 'bg-info'
+      return 'bg-info'
   }
 }
 
@@ -2066,19 +2122,19 @@ function runDot(run: Run): string {
 }
 
 function intentStatusVariant(intent: Intent): 'success' | 'danger' | 'warning' | 'info' | 'muted' {
-  if (intent.hold && intent.status !== 'parked') return 'warning'
+  if (isLastRunFailed(intent)) return 'danger'
+  if (isIntentStopped(intent)) return 'warning'
   switch (intent.status) {
     case 'done':
       return 'success'
-    case 'failed':
-      return 'danger'
     case 'parked':
-      return 'warning'
+      return 'muted'
     case 'running':
-    case 'claimed':
       return 'info'
+    case 'waiting':
+      return 'warning'
     default:
-      return intent.hold ? 'warning' : 'muted'
+      return 'muted'
   }
 }
 

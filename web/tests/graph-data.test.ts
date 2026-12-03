@@ -17,8 +17,7 @@ function fact(id: string, over: Partial<Fact> = {}): Fact {
     kind: 'note',
     title: id,
     summary: '',
-    confidence: 'observed',
-    status: 'unverified',
+    declared_confidence: 'observed',
     created_at: '2026-11-11T00:00:00Z',
     ...over,
   }

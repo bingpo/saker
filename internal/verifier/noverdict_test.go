@@ -49,20 +49,14 @@ func TestReviewThatNeverStartedWritesNoVerdict(t *testing.T) {
 			t.Fatalf("a review that never ran wrote a verdict: %+v", r)
 		}
 	}
-	// 2. The fact stays an automatic candidate, so the queue can retry it.
-	candidates, _ := st.ReviewCandidates("", "", 100)
-	found := false
-	for _, c := range candidates {
-		if c.ID == factID {
-			found = true
-		}
+	// 2. The fact stays review-eligible and unchanged, and the run carries the
+	// reason. Eligibility is a recorded fact (active vuln/cred), not a status.
+	got, _ := st.FactByID(factID)
+	if !store.ReviewEligible(got) {
+		t.Fatalf("fact is no longer review-eligible after a transport failure: %+v", got)
 	}
-	if !found {
-		t.Fatalf("the fact left the automatic queue after a transport failure: %+v", candidates)
-	}
-	// 3. The fact is still unverified and the run carries the reason instead.
-	if got, _ := st.FactByID(factID); got.Status != "unverified" {
-		t.Fatalf("fact status = %q, want unverified", got.Status)
+	if got.Withdrawn() || got.ClaimVersion != 1 {
+		t.Fatalf("transport failure changed the fact: %+v", got)
 	}
 	run := lastVerifierRun(t, st)
 	if run.Status != model.RunFailed {
@@ -117,7 +111,6 @@ func reviewFixture(t *testing.T) (*store.Store, string, string) {
 		IntentID:    "in_1",
 		Kind:        "vuln",
 		Title:       "操作日志明文记录管理员登录口令",
-		Status:      "unverified",
 		EvidenceIDs: []string{ev.ID},
 		Origin:      model.OriginDeclared,
 	})

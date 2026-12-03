@@ -20,22 +20,25 @@ func TestSessionWriteAllowlistIsDefaultDeny(t *testing.T) {
 		{"PUT", "/p/p1/api/intents/in_1/context", true},
 		{"POST", "/p/p1/api/goals/g_1/update", true},
 		{"POST", "/p/p1/api/goals/g_1/complete", true},
-		{"POST", "/p/p1/api/messages/m_1/retract", true},
+		{"POST", "/p/p1/api/messages/m_1/retract", false},
 		{"POST", "/p/p1/api/operator-requests", true},
 		{"PUT", "/p/p1/api/operator-requests/or_1", true},
-		// The commander decides proposals on the project face; filing and
-		// withdrawing one stay participant-only (/agent), so those are absent here.
-		{"POST", "/p/p1/api/proposals/pr_1/approve", true},
-		{"POST", "/p/p1/api/proposals/pr_1/reject", true},
-		{"POST", "/p/p1/api/proposals/pr_1/dispatch", true},
 		{"PUT", "/p/p1/api/state", true},
 		{"POST", "/p/p1/api/project/standby", true},
+		// The commander's own time box: set, replaced and cleared by the round.
+		{"PUT", "/p/p1/api/commander/deadline", true},
+		{"DELETE", "/p/p1/api/commander/deadline", true},
+		{"POST", "/p/p1/api/commander/deadline", false},
+		// The proposal chain is gone and the routes with it: default-deny keeps
+		// every /api/proposals write absent from the session surface.
+		{"POST", "/p/p1/api/proposals", false},
+		{"POST", "/p/p1/api/proposals/pr_1/approve", false},
+		{"POST", "/p/p1/api/proposals/pr_1/dispatch", false},
+		{"POST", "/p/p1/api/proposals/pr_1/withdraw", false},
 		// Operator-only writes are not named, so they stay invisible.
 		{"PUT", "/p/p1/api/documents/scope", false},
 		{"POST", "/p/p1/api/goals/g_1/met", false},
 		{"POST", "/p/p1/api/project/pause", false},
-		{"POST", "/p/p1/api/proposals", false},
-		{"POST", "/p/p1/api/proposals/pr_1/withdraw", false},
 		{"PUT", "/api/settings", false},
 		{"PUT", "/api/settings/gateway", false},
 		{"PUT", "/api/settings/guardrail", false},

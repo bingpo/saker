@@ -36,12 +36,16 @@ import (
 // v2 appends the P3-H capability-use metrics (orders 8-13, capability.go); the
 // seven v1 metrics keep their keys, units, orders and numerator/denominator
 // meanings, so a v1 consumer that reads them by key is unaffected.
-const SchemaVersion = 2
+//
+// v3 rewrites the denominator of orders 4 and 6 from the removed fact state
+// "verified" to the facts' recorded state: orders 4 and 6 now count active
+// (not withdrawn) vuln/cred conclusions. Keys, orders and units stay the same;
+// a v2 consumer that reads the value must read the new definition too.
+const SchemaVersion = 3
 
 // Metric keys, in taskbook order.
 const (
 	KeyHandoffReceiptValidRate               = "handoff_receipt_valid_rate"
-	KeyOperatorInstructionConsumptionLatency = "operator_instruction_consumption_latency"
 	KeyFactsAfterStop                        = "facts_after_stop"
 	KeyUnconsumedVerifiedFacts               = "unconsumed_verified_facts"
 	KeyDirectionStallRate                    = "direction_stall_rate"
@@ -135,14 +139,13 @@ type OperatorScopeEntry struct {
 	Note       string    `json:"note,omitempty"`
 }
 
-// Compute returns the metrics in taskbook order: the seven P0-5 vertical
+// Compute returns the metrics in taskbook order: the six P0-5 vertical
 // metrics (orders 1-7) followed by the appended P3-H capability-use metrics
 // (orders 8-13). It is deterministic for a given Snapshot; Maps are encoded with
 // sorted keys by encoding/json.
 func Compute(s Snapshot) []Metric {
 	out := []Metric{
 		metricHandoffReceiptValid(s),
-		metricOperatorConsumption(s),
 		metricFactsAfterStop(s),
 		metricUnconsumedVerifiedFacts(s),
 		metricDirectionStall(s),
@@ -453,168 +456,6 @@ func validHandoffReceipt(r model.Run, writes []notebookWrite, recorded *model.No
 
 // ---- 2. operator instruction consumption latency -------------------------
 
-func metricOperatorConsumption(s Snapshot) Metric {
-	const key = KeyOperatorInstructionConsumptionLatency
-	m := Metric{
-		Key:   key,
-		Order: 2,
-		Unit:  "ms",
-		Definition: "操作员指令消费延迟 = 操作员消息创建到它第一次被结构化引用（回合输入或持续指令）的平均毫秒数，分子为延迟总和、分母为可判定消费的消息数。" +
-			"消费锚点只取账本/旁路结构化字段：(a) message.delivered_run_id 指向的 run（delivery_path=prompt 取该 run 执行开始时间，delivery_path=ioa 取消息投递更新时间，即消息被注入活会话的时刻）；" +
-			"(b) instruction 广播消息的 message.instruction_id 对应 instruction.created_at（持续指令生效）；(c) instruction.source_message_id 指回该操作员消息。已投递但没有上述结构化引用、或投递目标 run 不在账本的消息计为未消费。" +
-			"延迟为负（时钟/顺序不一致）时按 0 计并单独计数；只记录、不设阈值。",
-	}
-	db := s.DB
-	runByID := make(map[string]model.Run, len(db.Runs))
-	for _, r := range db.Runs {
-		runByID[r.ID] = r
-	}
-	instrByID := make(map[string]model.Instruction, len(db.Instructions))
-	instrBySource := map[string]model.Instruction{}
-	for _, in := range db.Instructions {
-		instrByID[in.ID] = in
-		if in.SourceMessageID != "" {
-			prev, ok := instrBySource[in.SourceMessageID]
-			if !ok || in.CreatedAt.Before(prev.CreatedAt) {
-				instrBySource[in.SourceMessageID] = in
-			}
-		}
-	}
-
-	total, consumed := 0, 0
-	var latencies []int64
-	var sum int64
-	anchor := map[string]int64{}
-	unconsumedKinds := map[string]int64{}
-	kinds := map[string]int64{}
-	clamped, missingRun, batch := int64(0), int64(0), int64(0)
-	toCanceled := int64(0)
-	for _, msg := range db.Messages {
-		if msg.FromParticipantID != collab.OperatorID {
-			continue
-		}
-		total++
-		if msg.Kind != "" {
-			kinds[msg.Kind]++
-		}
-		if len(msg.DirectiveRecipients) > 0 {
-			// A fan-out batch row is a container: each recipient got its own
-			// message row, so the container itself is not referenced by a run.
-			batch++
-		}
-		var anchors []int64
-		var anchorNames []string
-		collect := func(at time.Time, name string) {
-			if at.IsZero() || msg.CreatedAt.IsZero() {
-				return
-			}
-			ms := at.Sub(msg.CreatedAt).Milliseconds()
-			if ms < 0 {
-				clamped++
-				ms = 0
-			}
-			anchors = append(anchors, ms)
-			anchorNames = append(anchorNames, name)
-		}
-		if msg.DeliveredRunID != "" {
-			if run, ok := runByID[msg.DeliveredRunID]; ok {
-				switch msg.DeliveryPath {
-				case "prompt":
-					collect(executionStart(run), "run_prompt")
-				case "ioa":
-					collect(msg.UpdatedAt, "run_live_ioa")
-				default:
-					at := msg.UpdatedAt
-					if at.IsZero() {
-						at = executionStart(run)
-					}
-					collect(at, "run_other")
-				}
-				if run.Status == model.RunCanceled {
-					toCanceled++
-				}
-			} else {
-				missingRun++
-			}
-		}
-		if msg.InstructionID != "" {
-			if in, ok := instrByID[msg.InstructionID]; ok {
-				collect(in.CreatedAt, "instruction")
-			}
-		}
-		if in, ok := instrBySource[msg.ID]; ok {
-			collect(in.CreatedAt, "instruction_source")
-		}
-		if len(anchors) == 0 {
-			if msg.Kind != "" {
-				unconsumedKinds[msg.Kind]++
-			} else {
-				unconsumedKinds[""]++
-			}
-			continue
-		}
-		consumed++
-		best := anchors[0]
-		for _, v := range anchors[1:] {
-			if v < best {
-				best = v
-			}
-		}
-		for i, v := range anchors {
-			if v == best {
-				anchor[anchorNames[i]]++
-				break
-			}
-		}
-		sum += best
-		latencies = append(latencies, best)
-	}
-	if int64(total) == 0 {
-		m.Unavailable = "no_operator_messages"
-		m.Explanation = "账本没有任何 from participant=operator 的消息，无法计算消费延迟。"
-		return m
-	}
-	details := []Detail{
-		detailCount("operator_messages", int64(total)),
-		detailCount("consumed_messages", int64(consumed)),
-		detailCount("unconsumed_messages", int64(total-consumed)),
-		detailCount("batch_container_messages", batch),
-		detailCount("missing_delivery_run", missingRun),
-		detailCount("clamped_negative_latency", clamped),
-		detailCount("consumed_to_canceled_run", toCanceled),
-	}
-	// Details order must not depend on map iteration: the JSON is a stable
-	// artifact operators diff across runs.
-	kindNames := make([]string, 0, len(kinds))
-	for k := range kinds {
-		kindNames = append(kindNames, k)
-	}
-	sort.Strings(kindNames)
-	for _, k := range kindNames {
-		details = append(details, detailCount("kind_"+k, kinds[k]))
-	}
-	if consumed == 0 {
-		m.Unavailable = "no_consumed_operator_messages"
-		m.Explanation = "存在操作员消息，但没有一条具有账本可判定的消费锚点（delivered_run_id 指向的 run 或持续指令引用）；旧账本可能只记录了投递状态。"
-		m.Details = details
-		m.Breakdown = unconsumedKinds
-		return m
-	}
-	m.Numerator = sum
-	m.Denominator = int64(consumed)
-	m.Value = f64(round(float64(sum)/float64(consumed), 3))
-	m.Breakdown = anchor
-	m.Details = append(details,
-		detailMS("latency_median_ms", median(latencies)),
-		detailMS("latency_p90_ms", percentileInt64(latencies, 90)),
-		detailMS("latency_max_ms", float64(maxInt64(latencies))),
-	)
-	if consumed < total {
-		m.Details = append(m.Details, Detail{Name: "consumption_rate", Value: round(float64(consumed)/float64(total), 4), Unit: "ratio"})
-	}
-	return m
-}
-
 func executionStart(r model.Run) time.Time {
 	if r.ExecutionStartedAt != nil {
 		return *r.ExecutionStartedAt
@@ -628,7 +469,7 @@ func metricFactsAfterStop(s Snapshot) Metric {
 	const key = KeyFactsAfterStop
 	m := Metric{
 		Key:   key,
-		Order: 3,
+		Order: 2,
 		Unit:  "count",
 		Definition: "停测后事实数 = 记录时间晚于 operator-scope.jsonl 中 kind=stop 条目 at、且 fact.entity_ref 显式属于该条目 entity_refs 的事实数（同一事实被多个 stop 命中只计一次）。" +
 			"只按显式实体身份与记录时间派生，不按标题/摘要/关键词匹配；operator-scope.jsonl 缺失时记 0 并注明，不推断。",
@@ -697,14 +538,22 @@ func metricFactsAfterStop(s Snapshot) Metric {
 
 // ---- 4. unconsumed verified facts ----------------------------------------
 
+// conclusionKind is the report-bound conclusion kinds (vuln, cred). The fact
+// model no longer carries a review state, so "conclusion" is a recorded kind,
+// not a verdict; a withdrawn row stops being a conclusion for these metrics.
+func conclusionKind(kind string) bool { return kind == "vuln" || kind == "cred" }
+
 func metricUnconsumedVerifiedFacts(s Snapshot) Metric {
 	const key = KeyUnconsumedVerifiedFacts
+	// The key keeps its historical name so consumers that read metrics by key do
+	// not break; the numerator/denominator meaning is the active-conclusion one
+	// described below (metrics.SchemaVersion 3).
 	m := Metric{
 		Key:   key,
-		Order: 4,
+		Order: 3,
 		Unit:  "count",
-		Definition: "未消费已验证事实数 = status=verified 且未被任何意图以 from_fact_ids（硬前提）、context_fact_ids（参考）或 pinned_fact_ids（钉住）引用的事实数；同一事实出现在多处只计一次，按前提>参考>钉住的顺序归因。" +
-			"未验证事实、note 以及被拒绝事实不计入；只记录、不设阈值。",
+		Definition: "未消费活跃结论数（key 沿用历史名 unconsumed_verified_facts）= 未撤回的 vuln/cred 结论中，未被任何意图以 from_fact_ids（硬前提）、context_fact_ids（参考）或 pinned_fact_ids（钉住）引用的事实数；同一事实出现在多处只计一次，按前提>参考>钉住的顺序归因。" +
+			"账本不再有 verified/unverified/rejected 状态，因此不再按核验结果过滤；note、host/service/loot/artifact 与已撤回结论不计入。只记录、不设阈值。",
 	}
 	premise := map[string]bool{}
 	reference := map[string]bool{}
@@ -720,15 +569,15 @@ func metricUnconsumedVerifiedFacts(s Snapshot) Metric {
 			pin[id] = true
 		}
 	}
-	verified := 0
+	active := 0
 	var unconsumed []model.Fact
 	byPremise, byReference, byPin := 0, 0, 0
 	breakdown := map[string]int64{}
 	for _, f := range s.DB.Facts {
-		if f.Status != "verified" {
+		if f.Withdrawn() || !conclusionKind(f.Kind) {
 			continue
 		}
-		verified++
+		active++
 		switch {
 		case premise[f.ID]:
 			byPremise++
@@ -744,19 +593,19 @@ func metricUnconsumedVerifiedFacts(s Snapshot) Metric {
 		}
 	}
 	m.Numerator = int64(len(unconsumed))
-	m.Denominator = int64(verified)
+	m.Denominator = int64(active)
 	m.Value = countValue(m.Numerator)
 	m.Details = []Detail{
 		detailCount("facts_total", int64(len(s.DB.Facts))),
-		detailCount("verified_facts", int64(verified)),
+		detailCount("active_conclusions", int64(active)),
 		detailCount("consumed_via_premise", int64(byPremise)),
 		detailCount("consumed_via_reference", int64(byReference)),
 		detailCount("consumed_via_pin", int64(byPin)),
 	}
-	if verified > 0 {
-		m.Details = append(m.Details, Detail{Name: "unconsumed_ratio", Value: round(float64(len(unconsumed))/float64(verified), 4), Unit: "ratio"})
+	if active > 0 {
+		m.Details = append(m.Details, Detail{Name: "unconsumed_ratio", Value: round(float64(len(unconsumed))/float64(active), 4), Unit: "ratio"})
 	} else {
-		m.Explanation = "账本没有 status=verified 的事实，未消费已验证事实数为 0（分母为 0）。"
+		m.Explanation = "账本没有未撤回的 vuln/cred 结论，未消费活跃结论数为 0（分母为 0）。"
 	}
 	if len(unconsumed) > 0 {
 		m.Breakdown = breakdown
@@ -770,7 +619,7 @@ func metricDirectionStall(s Snapshot) Metric {
 	const key = KeyDirectionStallRate
 	m := Metric{
 		Key:   key,
-		Order: 5,
+		Order: 4,
 		Unit:  "ratio",
 		Definition: "意图停顿率 = 没有产生新意图的非交接指挥官轮数 / 可判定的非交接指挥官轮数。" +
 			"指挥官轮 = purpose=commander 且已结束（ended_at 存在）的 run；新意图 = 在 run 窗口 [started_at, ended_at] 内创建、且 created_by=commander 或 delegated_by_run_id=本轮 run 的意图。" +
@@ -859,30 +708,31 @@ func metricEnvironmentMisjudgement(s Snapshot) Metric {
 	const key = KeyEnvironmentMisjudgementRatio
 	m := Metric{
 		Key:   key,
-		Order: 6,
+		Order: 5,
 		Unit:  "ratio",
-		Definition: "环境误判比例 = 结构化标记为环境类的 note 数 / status=verified 的结论数。" +
+		Definition: "环境误判比例 = 结构化标记为环境类的 note 数 / 未撤回的 vuln/cred 结论数。" +
 			"只允许由结构化字段或显式状态派生：当前 model.Fact 没有“环境类”字段——kind 只有 host/service/cred/vuln/loot/artifact/note，note 是通用线索而非环境分类；tags 是模型自填检索标签，不是显式状态；" +
-			"按 title/summary/doc 的关键词分类会引入平台关键词规则，违反 AGENTS.md。因此现有数据无法结构化区分，输出 unavailable(no_structured_signal)，不用关键词猜测。",
+			"按 title/summary/doc 的关键词分类会引入平台关键词规则，违反 AGENTS.md。因此现有数据无法结构化区分，输出 unavailable(no_structured_signal)，不用关键词猜测。" +
+			"分母用未撤回结论数：账本不再有核验状态，已撤回的结论不再计入。",
 	}
 	notes := 0
-	verified := 0
+	activeConclusions := 0
 	for _, f := range s.DB.Facts {
 		if f.Kind == "note" {
 			notes++
 		}
-		if f.Status == "verified" {
-			verified++
+		if !f.Withdrawn() && conclusionKind(f.Kind) {
+			activeConclusions++
 		}
 	}
 	m.Unavailable = "no_structured_signal"
-	m.Explanation = "现有事实模型没有环境类结构化字段：note 是通用线索类型，tags 是模型自填标签而非显式状态；平台不按标题/摘要/关键词分类。分母（已验证结论数）记录如下，分子不可得。"
-	m.Denominator = int64(verified)
+	m.Explanation = "现有事实模型没有环境类结构化字段：note 是通用线索类型，tags 是模型自填标签而非显式状态；平台不按标题/摘要/关键词分类。分母（未撤回结论数）记录如下，分子不可得。"
+	m.Denominator = int64(activeConclusions)
 	m.Numerator = 0
 	m.Details = []Detail{
 		detailCount("facts_total", int64(len(s.DB.Facts))),
 		detailCount("note_facts", int64(notes)),
-		detailCount("verified_conclusions", int64(verified)),
+		detailCount("active_conclusions", int64(activeConclusions)),
 		detailCount("structured_environment_signals", 0),
 	}
 	return m
@@ -894,7 +744,7 @@ func metricReviewTiming(s Snapshot) Metric {
 	const key = KeyReviewQueueAndExecutionMS
 	m := Metric{
 		Key:   key,
-		Order: 7,
+		Order: 6,
 		Unit:  "ms",
 		Definition: "复核排队/执行耗时 = purpose=verifier 的 run 的平均排队毫秒数（分子为 queued_at→execution_started_at 或已存 queue_ms 的总和，分母为可测得排队的复核 run 数）；" +
 			"queue_ms/execution_ms 缺失时如实计数，不推断为 0；仅有时间戳时用差值并单独标注；取消于队列、未开始执行的运行保留排队时长、执行时长为空，不伪记为已执行；执行耗时分布列在 details。" +

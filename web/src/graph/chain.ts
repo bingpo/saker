@@ -78,7 +78,7 @@ export function chainView(model: GraphModel, id: string | null): Chain | null {
   const incident = new Map<string, GraphEdge[]>()
   const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
   for (const e of model.edges) {
-    if (!CHAIN_KINDS.has(e.kind)) continue
+    if (!CHAIN_KINDS.has(e.kind) && e.kind !== 'delegation') continue
     if (!model.byId.has(e.source) || !model.byId.has(e.target)) continue
     const key = pairKey(e.source, e.target)
     const bucket = byPair.get(key)
@@ -173,7 +173,7 @@ function chainNeighbours(model: Pick<GraphModel, 'nodes' | 'edges' | 'byId'>): {
     } else map.set(key, [value])
   }
   for (const e of model.edges) {
-    if (!CHAIN_KINDS.has(e.kind)) continue
+    if (!CHAIN_KINDS.has(e.kind) && e.kind !== 'delegation') continue
     if (!model.byId.has(e.source) || !model.byId.has(e.target)) continue
     push(down, e.source, e.target)
     push(up, e.target, e.source)
@@ -228,7 +228,7 @@ export function subtree(model: GraphModel, id: string | null, down = 2): Set<str
   // 节点数，过滤后的节点数也才与集合大小一致。
   for (const id of [...out]) {
     if (!id.startsWith('s:')) continue
-    const produced = (successors.get(id) ?? []).filter((child) => out.has(child))
+    const produced = (successors.get(id) ?? []).filter((child) => out.has(child) && model.byId.get(child)?.type !== 'subagent')
     if (produced.length === 0) out.add(`w:${id.slice(2)}`)
   }
   return out

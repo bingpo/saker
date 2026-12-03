@@ -42,7 +42,7 @@ func writeReportFixture(t *testing.T, caseRoot, id, status, findings string, wit
 func findingsCiting(factIDs ...string) string {
 	rows := make([]report.Finding, 0, len(factIDs))
 	for _, id := range factIDs {
-		rows = append(rows, report.Finding{Fact: id, FactClaimVersion: 1, Verdict: report.VerdictConfirmed, Title: "fixture"})
+		rows = append(rows, report.Finding{Fact: id, FactClaimVersion: 1, Title: "fixture"})
 	}
 	b, _ := json.Marshal(rows)
 	return string(b)
@@ -51,7 +51,7 @@ func findingsCiting(factIDs ...string) string {
 // findingsCitingVersion writes one row at an explicit assertion version; 0 is
 // the legacy/unknown case.
 func findingsCitingVersion(factID string, version uint64) string {
-	rows := []report.Finding{{Fact: factID, FactClaimVersion: version, Verdict: report.VerdictConfirmed, Title: "fixture"}}
+	rows := []report.Finding{{Fact: factID, FactClaimVersion: version, Title: "fixture"}}
 	b, _ := json.Marshal(rows)
 	return string(b)
 }
@@ -89,19 +89,34 @@ func unreportedOf(t *testing.T, out map[string]any) (float64, []map[string]any) 
 	return total, list
 }
 
-// The console's gap view names the verified conclusions no report cites. It is a
-// set difference over finding rows: a candidate was never reportable, and a
-// fact one report cites is not listed however that report ended.
-func TestReportPrecheckNamesVerifiedFactsNoReportCites(t *testing.T) {
+// citedOf reads the count of live facts a delivered report already covers at
+// their current assertion version.
+func citedOf(t *testing.T, out map[string]any) float64 {
+	t.Helper()
+	cited, ok := out["cited"].(float64)
+	if !ok {
+		t.Fatalf("precheck has no cited count: %v", out)
+	}
+	return cited
+}
+
+// The console's gap view names the live conclusions no delivered report cites.
+// It is a set difference over finding rows: a withdrawn fact is not reportable,
+// and a fact a delivered report cites at its current claim version is reported
+// as cited instead.
+func TestReportPrecheckNamesLiveFactsNoReportCites(t *testing.T) {
 	s, st, mux := newBatchServer(t, &batchExec{})
-	cited := addVerifyFact(t, st, "vuln", "verified")
-	loose := addVerifyFact(t, st, "cred", "verified")
-	addVerifyFact(t, st, "vuln", "unverified")
+	cited := addVerifyFact(t, st, "vuln")
+	loose := addVerifyFact(t, st, "cred")
+	addWithdrawnFact(t, st, "vuln")
 	writeReportFixture(t, s.CaseRoot, "r-stale", report.StatusReady, findingsCiting(cited.ID), true)
 
 	out := precheck(t, mux)
-	if out["reportable"] != float64(3) || out["unverified"] != float64(1) {
-		t.Fatalf("precheck = %v, want reportable 3 unverified 1", out)
+	if out["reportable"] != float64(2) || out["withdrawn"] != float64(1) {
+		t.Fatalf("precheck = %v, want reportable 2 withdrawn 1", out)
+	}
+	if out["cited"] != float64(1) {
+		t.Fatalf("precheck cited = %v, want the one covered fact", out["cited"])
 	}
 	total, items := unreportedOf(t, out)
 	if total != 1 || len(items) != 1 || items[0]["fact"] != loose.ID {
@@ -123,7 +138,7 @@ func TestReportPrecheckNamesVerifiedFactsNoReportCites(t *testing.T) {
 // draft that has not written rows yet is normal, not an error.
 func TestReportPrecheckFlagsUnreadableReportRows(t *testing.T) {
 	s, st, mux := newBatchServer(t, &batchExec{})
-	addVerifyFact(t, st, "vuln", "verified")
+	addVerifyFact(t, st, "vuln")
 	writeReportFixture(t, s.CaseRoot, "r-broken", report.StatusReady, "{not json", true)
 	writeReportFixture(t, s.CaseRoot, "r-draft", report.StatusDraft, "", false)
 
@@ -131,6 +146,9 @@ func TestReportPrecheckFlagsUnreadableReportRows(t *testing.T) {
 	total, _ := unreportedOf(t, out)
 	if total != 1 {
 		t.Fatalf("unreported total = %v, want 1", total)
+	}
+	if cited := citedOf(t, out); cited != 0 {
+		t.Fatalf("cited = %v, want an unreadable report to cover nothing", cited)
 	}
 	raw := out["unreported"].(map[string]any)
 	unreadable, _ := raw["unreadable"].([]any)
@@ -161,7 +179,7 @@ func evidenceFact(t *testing.T, s *Server, st *store.Store) (model.Fact, model.E
 		t.Fatal(err)
 	}
 	f, err := st.AddFact(model.Fact{
-		IntentID: "in_1", Kind: "vuln", Title: "需要原件的结论", Status: "unverified",
+		IntentID: "in_1", Kind: "vuln", Title: "需要原件的结论",
 		EvidenceIDs: []string{ev.ID}, Origin: model.OriginDeclared,
 	})
 	if err != nil {
@@ -266,28 +284,35 @@ func TestReportPrecheckEvidenceNamesMissingAndAlteredOriginals(t *testing.T) {
 // to describe the current claim.
 func TestReportPrecheckCountsCoverageByClaimVersion(t *testing.T) {
 	s, st, mux := newBatchServer(t, &batchExec{})
-	fact := addVerifyFact(t, st, "vuln", "verified")
+	fact := addVerifyFact(t, st, "vuln")
 	writeReportFixture(t, s.CaseRoot, "r-v1", report.StatusReady, findingsCitingVersion(fact.ID, 1), true)
 
-	if total, _ := unreportedOf(t, precheck(t, mux)); total != 0 {
+	out := precheck(t, mux)
+	if total, _ := unreportedOf(t, out); total != 0 {
 		t.Fatalf("a v1 report should cover the v1 fact, total = %v", total)
+	}
+	if cited := citedOf(t, out); cited != 1 {
+		t.Fatalf("cited = %v, want the v1 fact covered", cited)
 	}
 
 	// Correct the assertion. The old report may not cover the new claim.
 	if _, err := st.UpdateFact(fact.ID, func(f *model.Fact) { f.Summary = "corrected claim" }); err != nil {
 		t.Fatal(err)
 	}
-	// A new assertion starts unverified; the realistic path is that it is
-	// re-reviewed before it can be reported again.
+	// The claim version moved; a review record appended afterwards does not
+	// change the coverage question, which is about the (fact, version) pair.
 	if _, err := st.ReviewFact(model.Review{FactID: fact.ID, Verdict: "pass", VerifierRun: "run-proof-2"}); err != nil {
 		t.Fatal(err)
 	}
 	// addVerifyFact's evidence file is not on disk, but the version gap is
 	// computed before generation; the light precheck does not run evidence checks.
-	out := precheck(t, mux)
+	out = precheck(t, mux)
 	total, items := unreportedOf(t, out)
 	if total != 1 || len(items) != 1 || items[0]["fact"] != fact.ID {
 		t.Fatalf("v2 must be unreported, got %v/%v", total, items)
+	}
+	if cited := citedOf(t, out); cited != 0 {
+		t.Fatalf("cited = %v, want the corrected assertion uncovered", cited)
 	}
 	previous, _ := items[0]["previous"].([]any)
 	if len(previous) != 1 {
@@ -312,8 +337,12 @@ func TestReportPrecheckCountsCoverageByClaimVersion(t *testing.T) {
 
 	// Only a report that actually carries v2 clears the gap.
 	writeReportFixture(t, s.CaseRoot, "r-v2", report.StatusReady, findingsCitingVersion(fact.ID, 2), true)
-	if total, items := unreportedOf(t, precheck(t, mux)); total != 0 {
+	out = precheck(t, mux)
+	if total, items := unreportedOf(t, out); total != 0 {
 		t.Fatalf("a v2 report must cover the corrected fact, got %v/%v", total, items)
+	}
+	if cited := citedOf(t, out); cited != 1 {
+		t.Fatalf("cited = %v, want the corrected assertion covered by the v2 report", cited)
 	}
 }
 
@@ -322,7 +351,7 @@ func TestReportPrecheckCountsCoverageByClaimVersion(t *testing.T) {
 // them would let a failed check vouch for the very facts it failed on.
 func TestReportPrecheckDoesNotCountCitationsFromUnvalidatedReports(t *testing.T) {
 	s, st, mux := newBatchServer(t, &batchExec{})
-	cited := addVerifyFact(t, st, "vuln", "verified")
+	cited := addVerifyFact(t, st, "vuln")
 	writeReportFixture(t, s.CaseRoot, "r-incomplete", report.StatusIncomplete, findingsCiting(cited.ID), true)
 	writeReportFixture(t, s.CaseRoot, "r-draft", report.StatusDraft, findingsCiting(cited.ID), true)
 
@@ -330,6 +359,9 @@ func TestReportPrecheckDoesNotCountCitationsFromUnvalidatedReports(t *testing.T)
 	total, items := unreportedOf(t, out)
 	if total != 1 || len(items) != 1 || items[0]["fact"] != cited.ID {
 		t.Fatalf("unreported = %v/%v, want only %s", total, items, cited.ID)
+	}
+	if citedCount := citedOf(t, out); citedCount != 0 {
+		t.Fatalf("cited = %v, want non-ready reports to cover nothing", citedCount)
 	}
 	raw := out["unreported"].(map[string]any)
 	uncounted, _ := raw["uncounted"].([]any)
@@ -357,7 +389,7 @@ func TestReportPrecheckIsNotOnTheAgentAPI(t *testing.T) {
 func TestReportPrecheckCapsTheUnreportedList(t *testing.T) {
 	_, st, mux := newBatchServer(t, &batchExec{})
 	for i := 0; i < unreportedLimit+1; i++ {
-		addVerifyFact(t, st, "vuln", "verified")
+		addVerifyFact(t, st, "vuln")
 	}
 	out := precheck(t, mux)
 	total, items := unreportedOf(t, out)

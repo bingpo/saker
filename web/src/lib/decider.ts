@@ -1,4 +1,5 @@
 import type { DeciderStatus } from './types'
+import { fmtTime } from './format.ts'
 
 /** Chinese labels for the decider's live phase (internal/decider.Activity). */
 export const PHASE_LABEL: Record<string, string> = {
@@ -47,4 +48,23 @@ export function phaseDetail(dec?: DeciderStatus): string {
     (dec.last_error ? `上一轮出错：${dec.last_error}` : '') ||
     (dec.enabled ? '等待下一次唤醒' : '指挥官未启用（检查模型配置或 --no-decider）')
   )
+}
+
+/**
+ * The commander's own deadline as one label: when it is due and how far off,
+ * so a project that plans around a moment shows it on the commander line.
+ * `now` 可注入，用例不依赖墙钟；没有设置或时间无法解析时返回 undefined。
+ */
+export function deadlineLabel(
+  deadline: DeciderStatus['deadline'] | undefined,
+  now: number = Date.now(),
+): { text: string; overdue: boolean } | undefined {
+  if (!deadline?.due_at) return undefined
+  const due = Date.parse(deadline.due_at)
+  if (!Number.isFinite(due)) return undefined
+  const overdue = due <= now
+  const minutes = Math.round(Math.abs(due - now) / 60_000)
+  const distance =
+    minutes < 1 ? '不到 1 分钟' : minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+  return { text: `自设截止 ${fmtTime(deadline.due_at)}（${overdue ? '已到' : '剩余'} ${distance}）`, overdue }
 }

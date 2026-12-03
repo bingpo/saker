@@ -48,10 +48,11 @@ func paginateGraph(db store.DB, nodes map[string]any, edges []Edge, selected map
 		if known, ok := db.ReadExistence[id]; ok {
 			state = known
 		}
-		if f, ok := nodes[id].(model.Fact); ok && f.Status == "withdrawn" {
+		// A selected fact can still be withdrawn: the neighbourhood read exposes
+		// it because an edge points at it. Withdrawal is the only state a fact
+		// records; "rejected" no longer exists.
+		if f, ok := nodes[id].(model.Fact); ok && f.Withdrawn() {
 			state = "withdrawn"
-		} else if f, ok := nodes[id].(model.Fact); ok && f.Status == "rejected" {
-			state = "rejected"
 		}
 		boundaries = append(boundaries, Boundary{id, state})
 	}
@@ -185,7 +186,7 @@ func graphNode(id string, node any, budget int, projected bool) (any, NodeDetail
 			// that is a real size cut, not the graph projection: it must not
 			// claim doc/evidence_ids/refs/tags were omitted.
 			if tooLarge(v) {
-				v = model.Fact{ID: v.ID, IntentID: v.IntentID, Kind: v.Kind, Status: v.Status, Title: clip(v.Title, 160), Summary: clip(v.Summary, 240)}
+				v = model.Fact{ID: v.ID, IntentID: v.IntentID, Kind: v.Kind, RetractedAt: v.RetractedAt, Title: clip(v.Title, 160), Summary: clip(v.Summary, 240)}
 				d.Omitted = append(d.Omitted, "full_text", "remaining_fields")
 			}
 			node = v
@@ -202,7 +203,7 @@ func graphNode(id string, node any, budget int, projected bool) (any, NodeDetail
 			d.Omitted = append(d.Omitted, "evidence_ids", "refs", "tags", "full_text")
 		}
 		if tooLarge(v) {
-			v = model.Fact{ID: v.ID, IntentID: v.IntentID, Kind: v.Kind, Status: v.Status, Title: clip(v.Title, 160), Summary: clip(v.Summary, 240)}
+			v = model.Fact{ID: v.ID, IntentID: v.IntentID, Kind: v.Kind, RetractedAt: v.RetractedAt, Title: clip(v.Title, 160), Summary: clip(v.Summary, 240)}
 			d.Omitted = append(d.Omitted, "remaining_fields")
 		}
 		node = v
@@ -240,27 +241,46 @@ func graphNode(id string, node any, budget int, projected bool) (any, NodeDetail
 	return node, d
 }
 
-// latestReviewByFact keeps the newest review per fact. "Newest" is the
-// (CreatedAt, id) total order, so a same-instant pair still resolves
-// deterministically.
-func latestReviewByFact(reviews []model.Review) map[string]model.Review {
-	out := make(map[string]model.Review, len(reviews))
+// reviewsByFact groups the append-only review records by fact, so a caller can
+// ask model.LatestReviewForClaim per fact instead of rescanning the table.
+func reviewsByFact(reviews []model.Review) map[string][]model.Review {
+	out := make(map[string][]model.Review, len(reviews))
 	for _, r := range reviews {
-		prev, ok := out[r.FactID]
-		if !ok || r.CreatedAt.After(prev.CreatedAt) || (r.CreatedAt.Equal(prev.CreatedAt) && r.ID > prev.ID) {
-			out[r.FactID] = r
-		}
+		out[r.FactID] = append(out[r.FactID], r)
 	}
 	return out
 }
 
 // factMetaOf derives the graph-page metadata from the original fact (before any
-// projection/size truncation), so counts and the review verdict stay truthful.
-func factMetaOf(f model.Fact, latest map[string]model.Review) FactMeta {
+// projection/size truncation), so counts and the review hint stay truthful.
+//
+// Reviews are append-only records bound to the assertion version they judged;
+// they are not fact state. ReviewedClaimVersion is the version the newest record
+// judged, and NeedsReview says that no record is bound to the current assertion
+// while records exist — the panel's "the review judged an older claim" hint. A
+// never-reviewed fact reports version 0 and NeedsReview=false.
+func factMetaOf(f model.Fact, reviews []model.Review) FactMeta {
 	m := FactMeta{ID: f.ID, EvidenceCount: len(f.EvidenceIDs), RefCount: len(f.Refs)}
-	if r, ok := latest[f.ID]; ok {
-		m.ReviewedClaimVersion = r.ClaimVersion
-		m.NeedsReview = f.ClaimVersion > r.ClaimVersion
+	var newest *model.Review
+	for i := range reviews {
+		r := reviews[i]
+		if r.FactID != f.ID {
+			continue
+		}
+		if newest == nil || r.CreatedAt.After(newest.CreatedAt) || (r.CreatedAt.Equal(newest.CreatedAt) && r.ID > newest.ID) {
+			newest = &reviews[i]
+		}
+	}
+	if newest == nil {
+		return m
+	}
+	m.ReviewedClaimVersion = newest.ClaimVersion
+	// A session-masked placeholder carries no assertion (ClaimVersion 0), so
+	// there is nothing for a review to be stale against; it is not flagged.
+	if f.ClaimVersion > 0 {
+		if _, ok := model.LatestReviewForClaim(f, reviews); !ok {
+			m.NeedsReview = true
+		}
 	}
 	return m
 }

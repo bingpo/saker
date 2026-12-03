@@ -10,6 +10,7 @@ import {
   nodeTypeLabel,
   stepID,
 } from '../src/graph/model.ts'
+import { chainView, subtree } from '../src/graph/chain.ts'
 import type { GraphEdge, GraphModel, GraphNode } from '../src/graph/model.ts'
 import type { Fact, Goal, Intent, Run } from '../src/lib/types.ts'
 
@@ -20,8 +21,7 @@ function fact(id: string, over: Partial<Fact> = {}): Fact {
     kind: 'note',
     title: id,
     summary: '',
-    confidence: 'observed',
-    status: 'unverified',
+    declared_confidence: 'observed',
     claim_version: 1,
     created_at: '2026-11-11T00:00:00Z',
     ...over,
@@ -57,15 +57,15 @@ function sortedAdjacency(m: Map<string, string[]>): Map<string, string[]> {
 
 test('a premise is marked blocked unless admission could accept it', () => {  const graph = buildGraph(
     [
-      fact('f_unverified', { kind: 'host', status: 'unverified' }),
-      fact('f_verified', { kind: 'host', status: 'verified' }),
-      // A note can never be a necessary premise, whatever its status says
-      // (model.ReviewableKind): this is the "存在一条边≠已被证明" case.
-      fact('f_note', { kind: 'note', status: 'verified' }),
+      fact('f_active', { kind: 'host' }),
+      fact('f_withdrawn', { kind: 'host', withdrawn: true }),
+      // A note can never be a necessary premise (model.ReviewableKind): this is
+      // the "存在一条边≠已被证明" case.
+      fact('f_note', { kind: 'note' }),
     ],
     [
-      intent({ id: 'in_gated', status: 'pending', from_fact_ids: ['f_unverified'] }),
-      intent({ id: 'in_open', status: 'pending', from_fact_ids: ['f_verified'] }),
+      intent({ id: 'in_gated', status: 'pending', from_fact_ids: ['f_active'] }),
+      intent({ id: 'in_withdrawn', status: 'pending', from_fact_ids: ['f_withdrawn'] }),
       intent({ id: 'in_note', status: 'pending', from_fact_ids: ['f_note'] }),
     ],
     [],
@@ -77,26 +77,41 @@ test('a premise is marked blocked unless admission could accept it', () => {  co
   )
   const premise = (target: string) =>
     graph.edges.find((e) => e.target === stepID(target) && e.kind === 'premise')
-  assert.equal(premise('in_gated')?.blocked, true, 'unverified host premise must be blocked')
-  assert.equal(premise('in_open')?.blocked, false, 'verified reviewable premise is a usable gate')
+  assert.equal(premise('in_gated')?.blocked, false, 'an active reviewable premise is a usable gate')
+  assert.equal(premise('in_withdrawn')?.blocked, true, 'a withdrawn premise must be blocked')
   assert.equal(premise('in_note')?.blocked, true, 'an unreviewable kind can never satisfy the gate')
 })
 
-// A policy stop is not a verdict: the ledger's hold flag has to reach the step,
-// its ghost and the produced edge, or the map can only say "failed" for both.
-test('hold marks the step, its ghost and the produced edge as stopped', () => {
-  const held = buildGraph([], [intent({ id: 'in_held', status: 'failed', hold: true })], [])
-  assert.equal(held.byId.get(stepID('in_held'))?.stopped, true)
-  assert.equal(held.byId.get(ghostID('in_held'))?.stopped, true)
-  const produced = held.edges.find((e) => e.kind === 'intent' && e.intent?.id === 'in_held')
+// Pending directions with stop fields (an actor stop or a last-run failure)
+// mark the step, its ghost and the produced edge as stopped; parked keeps its
+// own parked status and is not flagged as stopped.
+test('stop fields on pending mark the step, its ghost and the produced edge as stopped', () => {
+  const byActor = buildGraph(
+    [],
+    [intent({ id: 'in_stopped', status: 'pending', stopped_by: 'operator', stopped_reason: '越界' })],
+    [],
+  )
+  assert.equal(byActor.byId.get(stepID('in_stopped'))?.stopped, true)
+  assert.equal(byActor.byId.get(ghostID('in_stopped'))?.stopped, true)
+  const produced = byActor.edges.find((e) => e.kind === 'intent' && e.intent?.id === 'in_stopped')
   assert.equal(produced?.stopped, true)
 
-  // A direction stopped before it ever dispatched is a pending+hold row.
-  const queued = buildGraph([], [intent({ id: 'in_held_pending', status: 'pending', hold: true })], [])
-  assert.equal(queued.byId.get(stepID('in_held_pending'))?.stopped, true)
+  const lastFailed = buildGraph(
+    [],
+    [intent({ id: 'in_last_failed', status: 'pending', stopped_reason: '拨号失败' })],
+    [],
+  )
+  assert.equal(lastFailed.byId.get(stepID('in_last_failed'))?.stopped, true)
 
-  const failed = buildGraph([], [intent({ id: 'in_failed', status: 'failed' })], [])
-  assert.equal(failed.byId.get(stepID('in_failed'))?.stopped, false)
+  const parked = buildGraph(
+    [],
+    [intent({ id: 'in_parked', status: 'parked', stopped_by: 'operator', park_reason: '停放' })],
+    [],
+  )
+  assert.equal(parked.byId.get(stepID('in_parked'))?.stopped, false)
+
+  const queued = buildGraph([], [intent({ id: 'in_queued', status: 'pending' })], [])
+  assert.equal(queued.byId.get(stepID('in_queued'))?.stopped, false)
 })
 
 test('a premise the snapshot cannot open is marked blocked, not a satisfied gate', () => {
@@ -338,7 +353,7 @@ test('a warned title longer than the ledger clip still matches its fact', () => 
 })
 
 test('a warning with no fact prefix stays on the direction, not on facts', () => {
-  const warning = '模型无响应：意图已置 failed+Hold'
+  const warning = '模型无响应：意图已停止'
   const graph = buildGraph(
     [fact('f_a', { title: 'A' })],
     [intent()],
@@ -483,4 +498,35 @@ test('node type labels are operator language, not graph enums', () => {
   assert.equal(nodeTypeLabel('goal'), '目标')
   assert.equal(nodeTypeLabel('project'), '项目')
   assert.equal(nodeTypeLabel('boundary'), '引用')
+})
+
+ // Aggregate helper marks could not distinguish sessions or open their details.
+ // A live session must keep the same node address after its parent settles.
+test('subagent branches retain their mode, status and node id across settlement', () => {
+  const children = {
+    a: { session_id: 'a', run_mode: 'foreground', context_mode: 'fresh', turns: [{}], usage: {} },
+    b: { session_id: 'b', run_mode: 'background', context_mode: 'fresh', ended: true, usage: { tokens: 20, usage_known: true } },
+    c: { session_id: 'c', run_mode: 'background', context_mode: 'fork', closed: true, usage: {} },
+  }
+  const run = { id: 'r1', intent_id: 'in_task', live_observation: { children } } as Run
+  const live = buildGraph([], [intent()], [], undefined, [run])
+  const helpers = live.nodes.filter(node => node.type === 'subagent')
+  assert.deepEqual(helpers.map(n => [n.subagent?.mode, n.status]), [
+    ['sync', 'active'], ['async', 'idle'], ['fork', 'closed'],
+  ])
+  assert.equal(helpers[1].subagent?.usage.tokens, 20)
+  for (const helper of helpers) {
+    assert.deepEqual(live.incoming.get(helper.id), [stepID('in_task')])
+  }
+  const parentId = stepID('in_task')
+  assert.ok(chainView(live, helpers[0].id)?.near.has(parentId))
+  const onlyIds = subtree(live, helpers[0].id)
+  assert.ok(onlyIds?.has(parentId))
+  const branch = buildGraph([], [intent()], [], undefined, [run], '', [], [], [], [], true, onlyIds)
+  assert.deepEqual(branch.nodes.filter(n => n.type === 'subagent').map(n => n.id), [helpers[0].id])
+  const settled = buildGraph([], [intent()], [], undefined, [{
+    ...run, live_observation: undefined, observation: { children, stopped: '缺少终态' },
+  }])
+  assert.equal(settled.byId.get(helpers[0].id)?.status, 'unknown')
+  assert.equal(settled.byId.get(helpers[2].id)?.status, 'closed')
 })

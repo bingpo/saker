@@ -25,7 +25,6 @@ before(async () => {
   api.children = async () => []
   api.intentUsage = async () => null
   api.intentReadiness = async () => null
-  api.premisePolicy = async () => ({ mode: 'recorded' })
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: { location: { pathname: '/p/fixture/', search: '', hash: '' }, setInterval, clearInterval },
@@ -61,8 +60,8 @@ after(async () => {
 const dock = { width: 360, min: 300, max: 760, resizing: false, onResizeStart() {}, onResizeKey() {} }
 
 const fact = {
-  id: 'f_claim', title: '示例结论', kind: 'vuln', status: 'unverified',
-  confidence: 'observed', created_at: '', claim_version: 7, doc: '',
+  id: 'f_claim', title: '示例结论', kind: 'vuln', withdrawn: false,
+  declared_confidence: 'observed', created_at: '', claim_version: 7, doc: '',
 }
 const node = { id: 'f:f_claim', type: 'fact', label: '示例结论', meta: { fact } }
 
@@ -168,4 +167,38 @@ test('an unbound verdict still binds when the detail read carries no version', a
   await act(async () => { button('确认判定').props.onClick() })
   await flush()
   assert.equal(calls[0][3], 7, 'the record\u2019s own claim_version is the fallback')
+})
+
+// A verification run is an append-only record: the request queues the run and
+// the fact on screen keeps exactly the state it had (active/withdrawn). Nothing
+// turns into "verified", because there is no such fact state any more.
+test('a verification request only appends a record and never changes the displayed fact state', async () => {
+  const calls: string[] = []
+  api.fact = async () => ({ fact, version: 7, evidence: [], reviews: [] })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${String(url)}`)
+    return new Response('{"queued":true,"fact_id":"f_claim"}', { status: 202 })
+  }
+  try {
+    await act(async () => { renderer = create(panel()) })
+    await flush()
+    const verify = button('核验')
+    assert.ok(
+      verify,
+      'the verify action stays available for an active reviewable fact; saw: ' +
+        renderer!.root.findAllByType('button').map((n: any) => n.children.join('')).join('|'),
+    )
+    await act(async () => { verify.props.onClick() })
+    await flush()
+    assert.deepEqual(calls, ['POST /p/fixture/api/facts/f_claim/verify'])
+    assert.match(noticeText(), /已排入核验/)
+    // The displayed record is unchanged and carries no verification state.
+    assert.equal('status' in fact, false)
+    assert.match(noticeText(), /示例结论/)
+    assert.doesNotMatch(noticeText(), /已复核|未复核|已核验|未核验|已否决/)
+    assert.doesNotMatch(noticeText(), /已撤回/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

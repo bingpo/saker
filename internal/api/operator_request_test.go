@@ -211,9 +211,14 @@ func TestOperatorRequestResolutionWakesCommander(t *testing.T) {
 		return decider.RoundResult{}, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	// After the context is cancelled the runner still writes its final ledger
+	// entry as the loop winds down. Removing the test's temp directory before
+	// that write finishes fails on Windows with "The directory is not empty";
+	// Wait blocks until the loop has exited and the write has landed.
+	t.Cleanup(func() { cancel(); r.Wait() })
 	r.Start(ctx)
 	s.Decider = r
+	posts := installPostRecorder(s)
 
 	// An unresolved request is not news: it must not spend a round by itself.
 	select {
@@ -234,20 +239,66 @@ func TestOperatorRequestResolutionWakesCommander(t *testing.T) {
 		t.Fatal("resolving a request did not wake the commander")
 	}
 
-	var notice bool
-	for _, m := range st.Messages(200) {
-		if m.ToParticipantID != collab.CommanderID || m.Kind != "operator_request_resolved" {
-			continue
-		}
-		notice = true
-		if !m.Durable || !strings.Contains(m.Text, req.ID) || !strings.Contains(m.Text, "不阻塞") {
-			t.Fatalf("resolution notice = %+v", m)
+	var notice *PostMessageRequest
+	for _, post := range posts.all() {
+		if post.ToParticipantID == collab.CommanderID && post.Kind == "operator_request_resolved" {
+			row := post
+			notice = &row
 		}
 	}
-	if !notice {
-		t.Fatal("resolution left no durable message for the commander")
+	if notice == nil {
+		t.Fatal("resolution left no IOA record for the commander")
+	}
+	if notice.EventID != "operator-request:"+req.ID+":resolved" ||
+		!strings.Contains(notice.Text, req.ID) || !strings.Contains(notice.Text, "不阻塞") {
+		t.Fatalf("resolution notice = %+v", notice)
+	}
+	if len(st.Messages(200)) != 0 {
+		t.Fatal("resolution wrote a ledger message row")
 	}
 }
+
+// Once the IOA writer is available, the resolution notice is one record written
+// at send time: no ledger message row and no delivery worker. The commander's
+// next round reads it from the IOA-native inbox (or the live session through the
+// harness), and the console projection shows the same record. The stable event
+// id is the retry identity.
+func TestOperatorRequestResolutionWritesIOAInsteadOfALedgerRow(t *testing.T) {
+	s, _, st := newCommanderServer(t)
+	req, _, err := st.CreateOperatorRequest("对上传接口做受控写入", "192.0.2.10", "可能新增一条测试文件", "允许写并清理", model.OperatorRequestFromCommander)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got PostMessageRequest
+	calls := 0
+	s.PostMessage = func(_ context.Context, req PostMessageRequest) (string, error) {
+		calls++
+		got = req
+		return "ioa-notice", nil
+	}
+	rec := call(t, s, "POST", "/api/operator-requests/"+req.ID+"/resolve", map[string]any{
+		"resolution": "允许写入，按最小验证做，完成后清理",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resolve = %d %s", rec.Code, rec.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("IOA writes = %d, want 1", calls)
+	}
+	if got.ToParticipantID != collab.CommanderID || got.From != collab.OperatorID ||
+		got.Kind != "operator_request_resolved" || got.EventID != "operator-request:"+req.ID+":resolved" {
+		t.Fatalf("IOA request = %+v", got)
+	}
+	if !strings.Contains(got.Text, req.ID) || !strings.Contains(got.Text, "不阻塞") {
+		t.Fatalf("notice text = %q", got.Text)
+	}
+	for _, m := range st.Messages(200) {
+		if m.Kind == "operator_request_resolved" {
+			t.Fatalf("the switched producer still wrote a ledger row: %+v", m)
+		}
+	}
+}
+
 
 func record(mux *http.ServeMux, req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()

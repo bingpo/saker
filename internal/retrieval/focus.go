@@ -56,8 +56,8 @@ const (
 type FocusContract struct {
 	// Heat: a per-task reference reason, not truth or verification.
 	Heat string `json:"heat"`
-	// Status: status values are recorded states; missing/rejected are not
-	// "not loaded" and heat does not upgrade them.
+	// Status: the recorded states a row can carry — withdrawn, missing, or
+	// neither. "missing" is not "not loaded" and heat does not upgrade either.
 	Status string `json:"status"`
 	// Page: a bounded page is continued through has_more/next_cursor or the
 	// layer query; absence from the page is not absence from the ledger.
@@ -69,9 +69,9 @@ type FocusContract struct {
 // input and the human API describe the same projection the same way.
 const (
 	FocusHeatNote = "temperature 说明本任务为何引用这一行：required/pinned/reference 为 hot，provenance/same_recorded_entity 为 warm，其余为 cold。" +
-		"hot 只表示任务依赖该行，不代表该事实为真、已复核或已有证据；是否可信以 status、claim_version 与证据为准。"
-	FocusStatusNote = "status 是记录状态：missing 表示被引用但当前快照里没有这一行，rejected 表示该事实已被否定，withdrawn 表示该事实已被作者或操作员撤回，unverified/verified 是复核状态；" +
-		"三者与「本页未加载」不是一回事，热度也不改变任何状态。"
+		"hot 只表示任务依赖该行，不代表该事实为真或已有证据；是否采信由读者依据账本中的证据与断言版本自行判断。"
+	FocusStatusNote = "withdrawn 表示该事实已被作者或操作员撤回；missing 表示它被任务引用但当前快照里没有这一行；其余行为活跃记录；" +
+		"这些与「本页未加载」不是一回事，热度也不改变任何记录。核验记录是另行追加的独立记录，本投影不据此过滤或排序。"
 	FocusPageNote = "本页受条数/字节预算限制：has_more 与 next_cursor 是本层继续读取的入口，冷层用 layer=cold；" +
 		"未出现在本页不代表该事实不存在、未被任务引用或在账本中消失。"
 )
@@ -128,19 +128,26 @@ type FocusQuery struct {
 // (commands, raw output) stays in the ledger and is read by fact id, and a
 // missing record_version is honest: it is omitted rather than reported as 0.
 type FocusFact struct {
-	ID            string     `json:"id"`
-	Kind          string     `json:"kind,omitempty"`
-	Title         string     `json:"title,omitempty"`
-	Summary       string     `json:"summary,omitempty"`
-	Status        string     `json:"status"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	// Withdrawn marks the only state a fact records: the author or operator
+	// said the record should not stand. It is not a judgement about the
+	// assertion, and withdrawn rows stay readable.
+	Withdrawn bool `json:"withdrawn,omitempty"`
+	// Missing marks a referenced premise that is absent from this snapshot. It
+	// is a property of the projection, not of a ledger row; a present row with
+	// no withdrawal is active. Missing and withdrawn are independent.
+	Missing       bool       `json:"missing,omitempty"`
 	Temperature   string     `json:"temperature"`
 	Reasons       []string   `json:"reasons"`
 	ClaimVersion  uint64     `json:"claim_version,omitempty"`
 	RecordVersion *uint64    `json:"record_version,omitempty"`
 	SourceRun     string     `json:"source_run_id,omitempty"`
 	ObservedAt    *time.Time `json:"observed_at,omitempty"`
-	// Query is the read path for the full record. A missing/rejected premise
-	// keeps the same pointer so the reason it is absent is inspectable.
+	// Query is the read path for the full record. A missing premise keeps the
+	// same pointer so the reason it is absent is inspectable.
 	Query string `json:"query"`
 }
 
@@ -277,7 +284,7 @@ func newFocusPlan(db store.DB, intentID, layer string, versions map[string]uint6
 		}
 		row := FocusFact{
 			ID:          id,
-			Status:      "missing",
+			Missing:     true,
 			Temperature: temp,
 			Reasons:     append([]string{}, why...),
 			Query:       "/api/facts/" + id,
@@ -393,7 +400,7 @@ func focusRow(f model.Fact, reasons map[string][]string, versions map[string]uin
 		Kind:      f.Kind,
 		Title:     clip(f.Title, FocusTitleRunes),
 		Summary:   clip(f.Summary, FocusSummaryRunes),
-		Status:    f.Status,
+		Withdrawn: f.Withdrawn(),
 		Reasons:   reasons[f.ID],
 		SourceRun: f.SourceRunID,
 		Query:     "/api/facts/" + f.ID,

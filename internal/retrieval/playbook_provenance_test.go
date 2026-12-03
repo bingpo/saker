@@ -11,19 +11,20 @@ import (
 // The read side decides whether a playbook may be called confirmed: the stored
 // status is only the writer's declaration. These tests pin that a declared-
 // confirmed tactic tracks its sources on every read — downgraded while a source
-// is unverified or withdrawn, restored when a review passes, never rewritten.
+// is withdrawn or has no original evidence, restored when the source is active
+// again, never rewritten.
 
-func playbookSource(t *testing.T, s *store.Store, status string, evidence bool) model.Fact {
+func playbookSource(t *testing.T, s *store.Store, withdrawn bool, evidence bool) model.Fact {
 	t.Helper()
-	f := model.Fact{Kind: "vuln", Title: "来源 " + status}
-	if status != "verified" {
-		f.Status = status
+	title := "活跃来源"
+	if withdrawn {
+		title = "撤回来源"
 	}
+	f := model.Fact{Kind: "vuln", Title: title}
 	if evidence {
 		// The cited row must exist: production only ever cites ids that ingest
-		// created (ledger/ingest.go:153-158), and the write gate now refuses a pass
-		// that names a row nobody preserved. Hard-coding "ev_fixture" here would
-		// only test the hole that rule closes.
+		// created (ledger/ingest.go), and the read side only calls a source
+		// qualified when its original evidence is present.
 		ev, err := s.AddEvidence(model.Evidence{URI: "in_1/proof.txt", Name: "proof.txt"})
 		if err != nil {
 			t.Fatal(err)
@@ -34,16 +35,11 @@ func playbookSource(t *testing.T, s *store.Store, status string, evidence bool) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status == "verified" {
-		// Verified comes from a bound pass, never from the writer.
-		if _, err := s.ReviewFact(model.Review{FactID: out.ID, Verdict: "pass"}); err != nil {
+	if withdrawn {
+		out, err = s.WithdrawFact(out.ID, "operator", "", "fixture 撤回")
+		if err != nil {
 			t.Fatal(err)
 		}
-		reviewed, ok := s.FactByID(out.ID)
-		if !ok {
-			t.Fatalf("fact %s vanished after review", out.ID)
-		}
-		out = reviewed
 	}
 	return out
 }
@@ -72,25 +68,29 @@ func recalled(t *testing.T, s *store.Store, id string) Experience {
 	return Experience{}
 }
 
-// An executor's declaration is recalled even before its source is reviewed: the
-// tactic keeps its text, but it is a candidate, not a confirmed entry.
-func TestUnverifiedSourceRecallsThePlaybookAsCandidate(t *testing.T) {
+// An executor's declaration backed by an active source with evidence is
+// recalled as confirmed; a source without evidence stays a candidate.
+func TestActiveSourceWithEvidenceRecallsConfirmed(t *testing.T) {
 	s := ledger(t)
-	src := playbookSource(t, s, "unverified", true)
+	src := playbookSource(t, s, false, true)
 	p := declaredPlaybook(t, s, "游标注入", src.ID)
-	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookCandidate {
-		t.Fatalf("unverified source recalled as %q, want candidate", got.Playbook.Status)
+	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookConfirmed {
+		t.Fatalf("active source with evidence recalled as %q, want confirmed", got.Playbook.Status)
+	}
+	bare := playbookSource(t, s, false, false)
+	p2 := declaredPlaybook(t, s, "无证据打法", bare.ID)
+	if got := recalled(t, s, p2.ID); got.Playbook.Status != model.PlaybookCandidate {
+		t.Fatalf("evidence-free source recalled as %q, want candidate", got.Playbook.Status)
 	}
 }
 
-// The counterpart: a source the verifier proved, with bytes, keeps the entry
-// confirmed.
-func TestVerifiedSourceKeepsThePlaybookConfirmed(t *testing.T) {
+// The counterpart: an active source with bytes keeps the entry confirmed.
+func TestActiveSourceKeepsThePlaybookConfirmed(t *testing.T) {
 	s := ledger(t)
-	src := playbookSource(t, s, "verified", true)
+	src := playbookSource(t, s, false, true)
 	p := declaredPlaybook(t, s, "游标注入", src.ID)
 	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookConfirmed {
-		t.Fatalf("verified source recalled as %q, want confirmed", got.Playbook.Status)
+		t.Fatalf("active source recalled as %q, want confirmed", got.Playbook.Status)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestVerifiedSourceKeepsThePlaybookConfirmed(t *testing.T) {
 // without rewriting the playbook row.
 func TestWithdrawingTheSourceDowngradesTheRecalledPlaybook(t *testing.T) {
 	s := ledger(t)
-	src := playbookSource(t, s, "verified", true)
+	src := playbookSource(t, s, false, true)
 	p := declaredPlaybook(t, s, "游标注入", src.ID)
 	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookConfirmed {
 		t.Fatalf("fixture source was not confirmed: %q", got.Playbook.Status)
@@ -115,28 +115,11 @@ func TestWithdrawingTheSourceDowngradesTheRecalledPlaybook(t *testing.T) {
 	}
 }
 
-// The other direction: once the source passes review, the same stored row is
-// confirmed again. Without this the downgrade would be a permanent freeze.
-func TestReviewPassRestoresTheRecalledPlaybook(t *testing.T) {
-	s := ledger(t)
-	src := playbookSource(t, s, "unverified", true)
-	p := declaredPlaybook(t, s, "游标注入", src.ID)
-	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookCandidate {
-		t.Fatalf("unreviewed source recalled as %q", got.Playbook.Status)
-	}
-	if _, err := s.ReviewFact(model.Review{FactID: src.ID, Verdict: "pass", VerifierRun: "fixture"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := recalled(t, s, p.ID); got.Playbook.Status != model.PlaybookConfirmed {
-		t.Fatalf("a passed review did not restore the label: %q", got.Playbook.Status)
-	}
-}
-
 // A declared candidate never becomes confirmed on read, even with perfect
 // sources: the commander's nomination is a proposal, not a decision.
 func TestCommanderNominationStaysACandidateWithGoodSources(t *testing.T) {
 	s := ledger(t)
-	src := playbookSource(t, s, "verified", true)
+	src := playbookSource(t, s, false, true)
 	p, _, err := s.UpsertPlaybook(model.Playbook{
 		Title: "ThinkPHP 反序列化", When: "5.1 再试",
 		Origin: model.PlaybookFromCommander, Status: model.PlaybookCandidate,
@@ -155,10 +138,10 @@ func TestCommanderNominationStaysACandidateWithGoodSources(t *testing.T) {
 // both counts and rows, and filtering by confirmed cannot return it.
 func TestPlaybookListCountsAndFilterUseTheDerivedLabel(t *testing.T) {
 	s := ledger(t)
-	good := playbookSource(t, s, "verified", true)
-	bad := playbookSource(t, s, "unverified", true)
+	good := playbookSource(t, s, false, true)
+	bad := playbookSource(t, s, false, false)
 	qualified := declaredPlaybook(t, s, "合格打法", good.ID)
-	unqualified := declaredPlaybook(t, s, "来源未核验的打法", bad.ID)
+	unqualified := declaredPlaybook(t, s, "来源无证据的打法", bad.ID)
 	if _, _, err := s.UpsertPlaybook(model.Playbook{
 		Title: "提名候选", When: "w", Origin: model.PlaybookFromCommander, Status: model.PlaybookCandidate,
 	}); err != nil {
@@ -206,7 +189,7 @@ func TestReadingDoesNotRewriteTheStoredDeclaration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := playbookSource(t, s, "verified", true)
+	src := playbookSource(t, s, false, true)
 	p := declaredPlaybook(t, s, "读取不写回", src.ID)
 	if _, err := Playbooks(s, PlaybookQuery{}); err != nil {
 		t.Fatal(err)

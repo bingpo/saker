@@ -30,7 +30,7 @@ var forbiddenImports = []string{
 // forbiddenCalls are the entry points that create, reshape or start work. A
 // reaper that needs one of them is not converging a row any more.
 var forbiddenCalls = []string{
-	"CreateIntent", "AddIntent", "CreateProposal", "AddProposal", "ProposeIntent",
+	"CreateIntent", "AddIntent", "ProposeIntent",
 	"BuildPrompt", "StartRun", "StartCommander",
 }
 

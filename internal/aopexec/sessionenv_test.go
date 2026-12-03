@@ -25,18 +25,22 @@ func TestSessionToolEnvMatchesCaseState(t *testing.T) {
 
 	env := sessionToolEnv(dir)
 	want := map[string]string{
-		"SAKER_API":                    "http://127.0.0.1:8080",
-		"SAKER_PROJECT":                "p-1",
-		"SAKER_SELF":                   "in-9",
-		"SAKER_AGENT":                  "http://127.0.0.1:8080/agent/p-1/api",
-		"SAKER_BATTLE":                 "http://127.0.0.1:8080/p/p-1/api",
-		"SAKER_AUTH":                   "Authorization: Bearer tok-xyz",
-		aop.DisableNativeIOASendEnv: "1",
+		"SAKER_API":     "http://127.0.0.1:8080",
+		"SAKER_PROJECT": "p-1",
+		"SAKER_SELF":    "in-9",
+		"SAKER_AGENT":   "http://127.0.0.1:8080/agent/p-1/api",
+		"SAKER_BATTLE":  "http://127.0.0.1:8080/p/p-1/api",
+		"SAKER_AUTH":    "Authorization: Bearer tok-xyz",
 	}
 	for key, value := range want {
 		if env[key] != value {
 			t.Fatalf("%s = %q, want %q", key, env[key], value)
 		}
+	}
+	// Native ioa send is open to project sessions: the turn environment must not
+	// carry the harness switch that disables it.
+	if _, ok := env[aop.DisableNativeIOASendEnv]; ok {
+		t.Fatalf("session tool env disables native IOA sending: %v", env)
 	}
 	if env["SAKER_BIN"] == "" {
 		t.Fatal("SAKER_BIN is empty; the shell cannot call the native read verbs")

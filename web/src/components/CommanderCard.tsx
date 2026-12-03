@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
-import { Bot, ChevronDown, ChevronUp } from 'lucide-react'
+import { useEffect, useId, useState } from 'react'
+import { ArrowUpRight, Bot, ChevronDown } from 'lucide-react'
 import { Meter } from '@cyber/ui'
-import { isPhaseActive, PHASE_LABEL, phaseDetail, phaseOf, phaseProgress } from '@/lib/decider'
-import { fmtInt, fmtUptime } from '@/lib/format'
+import { isPhaseActive, PHASE_LABEL, phaseDetail, phaseOf } from '@/lib/decider'
+import { fmtDuration, fmtInt, fmtUptime } from '@/lib/format'
 import { useSessionState } from '@/lib/session-state'
 import type { BoardResponse } from '@/lib/types'
 
@@ -14,11 +14,11 @@ import type { BoardResponse } from '@/lib/types'
  * reconstructed from the decision log.
  *
  * Visually it is one quiet card in the map's bottom-left stack: a card header
- * (icon + name + round), a phase line, a thin progress meter and up to three
+ * (icon + name + phase), elapsed time and up to three
  * running directions. Everything is 11–12px; no 10px captions.
  *
  * It stays still. The idle halo, the ripple ring on a new wake and the header
- * pulse on a finished round were all decoration: the phase line, the meter and
+ * pulse on a finished round were all decoration: the phase line and
  * the elapsed counter already report the same events, and the rings repainted
  * the backdrop-blurred card every frame while the operator was reading it.
  */
@@ -27,6 +27,7 @@ function useTick(active: boolean): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     if (!active) return
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [active])
@@ -35,6 +36,7 @@ function useTick(active: boolean): number {
 
 export function CommanderCard({ board, compact = false, onOpen }: { board?: BoardResponse; compact?: boolean; onOpen: () => void }) {
   const [open, setOpen] = useSessionState(compact ? 'graph.commanderOpenCompact' : 'graph.commanderOpen', !compact)
+  const bodyID = useId()
   const dec = board?.decider
   const activity = dec?.activity
   const running = board?.running_intents ?? []
@@ -43,13 +45,10 @@ export function CommanderCard({ board, compact = false, onOpen }: { board?: Boar
   const active = isPhaseActive(phase)
   const now = useTick(active && open)
 
-  const since = activity?.since ? new Date(activity.since).getTime() : 0
-  const elapsed = since > 0 ? Math.max(0, Math.round((now - since) / 1000)) : 0
-  const bar = active ? phaseProgress(elapsed) : 0
   const detail = phaseDetail(dec)
 
   const dot = active
-    ? 'animate-pulse bg-info'
+    ? 'bg-info'
     : phase === 'paused'
       ? 'bg-warning'
       : phase === 'blocked'
@@ -57,34 +56,30 @@ export function CommanderCard({ board, compact = false, onOpen }: { board?: Boar
         : 'bg-ink-3'
 
   return (
-    <div className="w-full shrink-0 overflow-hidden rounded-xl border border-hairline bg-card/95 shadow-lifted backdrop-blur">
+    <div className="w-full shrink-0 overflow-hidden rounded-xl border border-hairline bg-card shadow-lifted">
       <button
         type="button"
         aria-expanded={open}
+        aria-controls={open ? bodyID : undefined}
         onClick={() => setOpen((v) => !v)}
         className="flex min-h-10 w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         title={open ? '收起指挥官状态' : '展开指挥官状态'}
       >
-        <Bot className="h-4 w-4 shrink-0 text-ai" />
+        <Bot className="h-4 w-4 shrink-0 text-ai" aria-hidden="true" />
         <span className="saker-section-title">指挥官</span>
-        <span className="saker-nums ml-auto flex min-w-0 items-center gap-1.5 truncate text-[11px] text-ink-3">
-          {!open && <span className={`size-1.5 shrink-0 rounded-full ${dot}`} />}
-          {open && dec?.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : PHASE_LABEL[phase] ?? phase}
+        <span className="saker-nums ml-auto flex min-w-0 items-center gap-1.5 rounded-full border border-hairline bg-surface-2/60 px-2 py-0.5 text-[11px] text-ink-2">
+          <span className={`size-1.5 shrink-0 rounded-full ${dot}`} aria-hidden="true" />
+          <span className="truncate">{board ? PHASE_LABEL[phase] ?? phase : '等待状态'}</span>
         </span>
-        {open ? (
-          <ChevronDown className="h-4 w-4 shrink-0 text-ink-3" />
-        ) : (
-          <ChevronUp className="h-4 w-4 shrink-0 text-ink-3" />
-        )}
+        <ChevronDown className={`size-4 shrink-0 text-ink-3 ${open ? '' : '-rotate-90'}`} aria-hidden="true" />
       </button>
 
       {open && (
-        <div className="space-y-1.5 border-t border-hairline px-3 py-2">
-          <div className="flex items-center gap-2">
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-            <span className="text-[12px] font-medium text-ink">{PHASE_LABEL[phase] ?? phase}</span>
-            {active && since > 0 && (
-              <span className="saker-nums font-mono text-[11px] text-ink-3">{elapsed}s</span>
+        <div id={bodyID} className="saker-scroll saker-commander-body space-y-2 overflow-y-auto border-t border-hairline px-3 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-ink">{dec?.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : '决策轮'}</span>
+            {active && activity?.since && (
+              <span className="saker-nums font-mono text-[11px] text-info">本阶段 {fmtDuration(activity.since, undefined, now)}</span>
             )}
             {!active && dec?.uptime_seconds ? (
               <span className="saker-nums ml-auto font-mono text-[11px] text-ink-3">
@@ -92,14 +87,6 @@ export function CommanderCard({ board, compact = false, onOpen }: { board?: Boar
               </span>
             ) : null}
           </div>
-
-          <Meter
-            value={bar}
-            max={100}
-            tone={phase === 'blocked' || phase === 'paused' ? 'warning' : 'info'}
-            className="h-1"
-            aria-label="指挥官本轮进度（不会到 100：轮次结束由下一状态重置）"
-          />
 
           <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
             {activity?.wake && (
@@ -156,10 +143,10 @@ export function CommanderCard({ board, compact = false, onOpen }: { board?: Boar
             <span className="saker-nums font-mono">决策 {fmtInt(dec?.tokens_total)} tok</span>
             <button
               type="button"
-              className="ml-auto rounded text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="ml-auto inline-flex items-center gap-1 rounded text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               onClick={onOpen}
             >
-              决策 →
+              查看决策 <ArrowUpRight className="size-3" aria-hidden="true" />
             </button>
           </div>
         </div>

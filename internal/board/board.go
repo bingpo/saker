@@ -33,25 +33,24 @@ type View struct {
 	Runs     RunCounts `json:"runs"`
 	Goals    GoalStats `json:"goals"`
 	Open     []Item    `json:"open_intents"`
-	// Held are pending directions the operator/commander explicitly stopped.
-	// They stay visible (the work still exists) but dispatchPending skips them
-	// until an explicit retry/run clears Hold.
-	Held []Item `json:"held_intents,omitempty"`
+	// Stopped are pending directions that carry stop fields: someone stopped
+	// them, or their last run failed. They stay visible (the work still
+	// exists) but the scheduler skips them until an explicit run/retry/
+	// continue clears the stop.
+	Stopped []Item `json:"stopped_intents,omitempty"`
 	// Waiting are directions whose turn yielded for an external result or a
 	// human action. They are not
 	// in Open (nothing should dispatch them) but the commander still needs to
 	// see what the project is blocked on.
-	Waiting      []Item `json:"waiting_intents,omitempty"`
-	Reviewing    []Item `json:"reviewing_intents,omitempty"`
-	ReviewFailed []Item `json:"review_failed_intents,omitempty"`
-	Running      []Item `json:"running_intents"`
-	RecentFacts  []Item `json:"recent_facts"`
+	Waiting     []Item `json:"waiting_intents,omitempty"`
+	Running     []Item `json:"running_intents"`
+	RecentFacts []Item `json:"recent_facts"`
 	// Done is titles only: the decider needs to know what has already been
 	// covered, not the details of it.
 	Done []string `json:"done_intents"`
-	// Frontier is the graph as memory: each open direction says whether the
-	// facts it derives from still exist and still stand. A direction whose
-	// premise was rejected is not "pending work", it is dead work.
+	// Frontier is the graph as memory: each open direction names the facts it is
+	// built on and which of them no longer stand. Blocked_on is an annotation
+	// for the decider's judgement, not a dispatch refusal.
 	Frontier []FrontierItem `json:"frontier,omitempty"`
 	// Ports is what the ledger observed: which hosts hold a service fact on a
 	// given port. It is an aggregate, not a family judgment — two hosts on the
@@ -122,22 +121,17 @@ type PlaybookStats struct {
 	Retired    int `json:"retired,omitempty"`
 }
 
-// FrontierItem is one open direction plus the state of its premise.
+// FrontierItem is one open direction plus how its mounted facts stand.
 type FrontierItem struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
-	// Status is pending / claimed / failed. A failed direction is still shown
-	// (its last stop is why it died) but Ready is false: it needs an explicit
-	// retry, not the auto-dispatcher.
+	// Status is pending: the frontier is the queued working view, and a
+	// direction carrying stop fields is shown with Ready false — it needs an
+	// explicit run/retry, not the auto-dispatcher.
 	Status string `json:"status,omitempty"`
-	// Ready is the board's glance, not the dispatch gate: it covers what this
-	// snapshot can answer without the project's review mode or a byte check — the
-	// direction is pending/claimed and not held, and no from_fact is missing,
-	// withdrawn or rejected. The authoritative gate is the premise check in
-	// Lifecycle.Start (api.blockedPremises, one rule with api.readiness): it also
-	// refuses an unsettled producer, an assertion without a current verdict, a
-	// candidate group whose sibling already occupies it, and live descendants. A
-	// Ready=true row can still be refused there; never infer a dispatch from it.
+	// Ready only says the direction itself can start: it carries no stop
+	// fields. It says nothing about the facts the direction is built on;
+	// Blocked_on names those, and dispatch does not refuse on them.
 	Ready   bool     `json:"ready"`
 	Blocked []string `json:"blocked_on,omitempty"`
 	// Prerequisites is how many from_fact_ids the direction names. NoPremise
@@ -176,24 +170,23 @@ type CoverageItem struct {
 	LastSeen time.Time `json:"last_seen"`
 	// LastIntent is the intent that produced the most recent fact for this host.
 	LastIntent string `json:"last_intent,omitempty"`
-	// Open means a pending/claimed direction mentions it; Running means a live
-	// run does. Neither is a lease.
+	// Open means a pending direction mentions it; Running means a live run
+	// does. Neither is a lease.
 	Open    bool `json:"open,omitempty"`
 	Running bool `json:"running,omitempty"`
 }
 
 type Counts struct {
-	Total        int `json:"total"`
-	Pending      int `json:"pending"`
-	Held         int `json:"held,omitempty"`
-	Claimed      int `json:"claimed"`
-	Running      int `json:"running"`
-	Waiting      int `json:"waiting,omitempty"`
-	Reviewing    int `json:"reviewing,omitempty"`
-	Done         int `json:"done"`
-	Failed       int `json:"failed"`
-	ReviewFailed int `json:"review_failed,omitempty"`
-	Parked       int `json:"parked"`
+	Total   int `json:"total"`
+	Pending int `json:"pending"`
+	// Stopped counts pending directions that carry stop fields: someone
+	// stopped them, or their last run failed. They wait for a decision, so
+	// they are a subset of Pending, not separate work.
+	Stopped int `json:"stopped,omitempty"`
+	Running int `json:"running"`
+	Waiting int `json:"waiting,omitempty"`
+	Done    int `json:"done"`
+	Parked  int `json:"parked"`
 }
 
 type FactStats struct {
@@ -204,17 +197,12 @@ type FactStats struct {
 	// distinction matters to the decider: "cited but unbacked" is a candidate
 	// for one capture run, "no citation at all" usually is not (D44).
 	WithRefs int `json:"with_refs,omitempty"`
-	Verified int `json:"verified"`
-	// Unverified / Rejected are part of the digest, not just decoration: a
-	// verifier verdict (or a human reject) changes what the commander and the
-	// report should say, and without a count in the digest the review wake was
-	// skipped as "nothing changed" (2026-11 audit).
-	Unverified           int            `json:"unverified,omitempty"`
-	ReviewableUnverified int            `json:"reviewable_unverified"`
-	Notes                int            `json:"notes"`
-	Rejected             int            `json:"rejected,omitempty"`
-	ByKind               map[string]int `json:"by_kind"`
-	ByOrigin             map[string]int `json:"by_origin"`
+	// Withdrawn counts rows that were withdrawn: audit material, not work. It is
+	// part of the digest so the decider sees that the usable fact base shrank.
+	Withdrawn int            `json:"withdrawn,omitempty"`
+	Notes     int            `json:"notes"`
+	ByKind    map[string]int `json:"by_kind"`
+	ByOrigin  map[string]int `json:"by_origin"`
 }
 
 type RunCounts struct {
@@ -254,9 +242,15 @@ type Item struct {
 	ID      string `json:"id"`
 	Title   string `json:"title"`
 	Summary string `json:"summary,omitempty"`
-	Status  string `json:"status,omitempty"`
-	Kind    string `json:"kind,omitempty"`
-	Origin  string `json:"origin,omitempty"`
+	// Status is the intent state for direction items; fact items leave it empty
+	// (a fact has no state beyond its withdrawal flag).
+	Status string `json:"status,omitempty"`
+	// Withdrawn marks a fact row the author or operator retracted. Withdrawn
+	// facts are audit material and are not listed; the field exists for the rows
+	// that keep a display state after projection.
+	Withdrawn bool   `json:"withdrawn,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Origin    string `json:"origin,omitempty"`
 	// SourceRef is the fact's stable external identity (an audit finding, or an
 	// IOA event projected from a subagent record). The console uses the "ioa:"
 	// prefix to mark facts whose session lives outside the ledger.
@@ -305,6 +299,11 @@ type RunPulse struct {
 	LastKind string `json:"last_kind,omitempty"`
 	LastTool string `json:"last_tool,omitempty"`
 	LastText string `json:"last_text,omitempty"`
+	// OpenTools is how many tool calls the run has started without a result.
+	// A long bash command emits only its start event, so IdleSeconds grows
+	// while the run is working: this is the signal that explains the silence
+	// without making the reader infer it from target-side file mtimes.
+	OpenTools int `json:"open_tools,omitempty"`
 }
 
 func pulseOf(r model.Run) *RunPulse {
@@ -330,6 +329,7 @@ func pulseOf(r model.Run) *RunPulse {
 		LastKind:      r.LastEventKind,
 		LastTool:      r.LastEventTool,
 		LastText:      r.LastEventText,
+		OpenTools:     len(r.OpenToolCalls),
 	}
 }
 
@@ -357,55 +357,22 @@ const PromptSummaryRunes = 240
 // and the console keep serving the untouched View, so what the operator reads is
 // still complete; slots are copied per item so the input view is not mutated.
 func ForPrompt(v View) View {
-	return forPrompt(v, false)
-}
-
-// ForPromptOpen is ForPrompt for an instance running with review disabled: the
-// unverified rows keep their text (see ForSessionOpen) so the commander can
-// dispatch downstream directions on what it observed.
-func ForPromptOpen(v View) View {
-	return forPrompt(v, true)
-}
-
-func forPrompt(v View, open bool) View {
-	out := forSession(v, open)
+	out := ForSession(v)
 	out.Open = promptItems(v.Open)
-	out.Held = promptItems(v.Held)
+	out.Stopped = promptItems(v.Stopped)
 	out.Waiting = promptItems(v.Waiting)
-	out.Reviewing = promptItems(v.Reviewing)
-	out.ReviewFailed = promptItems(v.ReviewFailed)
 	out.Running = promptItems(v.Running)
-	// No scoreboard for the player: a visible count of directions opened or
-	// workers spawned becomes a thing to optimise, not a thing to observe. The
-	// nil pointer disappears from the JSON entirely, so the prompt does not
-	// carry zeros that could be read as "the ledger shows none".
-	// The lists above are bounded top-N; label them and give the complete
-	// enumeration entries. Only the prompt copy carries this, so the API/console
-	// board shape is unchanged.
 	out.PromptDigest = promptDigest(out)
 	return out
 }
 
-// ForSession projects the fact-derived fields a session may read. Coverage
-// and ports aggregate the operator's whole ledger, including raw observations.
+// ForSession projects the fact-derived fields a session may read. Active
+// non-note rows keep their text; note rows are redacted because a clue is
+// reference material, not a conclusion. Coverage and ports aggregate the
+// operator's whole ledger and are omitted for sessions.
 func ForSession(v View) View {
-	return forSession(v, false)
-}
-
-// ForSessionOpen is ForSession for an instance running with review disabled:
-// there is no verdict to wait for, so an unverified row keeps its text (its
-// status still says unverified). Withdrawn and rejected rows stay redacted, and
-// a note — which is never reviewable — never rides the decision surface.
-func ForSessionOpen(v View) View {
-	return forSession(v, true)
-}
-
-func forSession(v View, open bool) View {
-	v.RecentFacts = decisionFacts(v.RecentFacts, open)
+	v.RecentFacts = decisionFacts(v.RecentFacts)
 	v.Coverage, v.Ports = nil, nil
-	// A pending declaration is not a ledger fact and carries no verification
-	// state. The session may see its identity, byte span and reason (that is how
-	// it locates the batch), but not the unverified prose title.
 	for i := range v.IngestPending {
 		pending := append([]model.PendingDeclaration(nil), v.IngestPending[i].Pending...)
 		for j := range pending {
@@ -417,28 +384,16 @@ func forSession(v View, open bool) View {
 	return v
 }
 
-// decisionFacts is the decision-surface copy of the recent-fact list. Only a
-// verified assertion carries its text into the commander's context; any other
-// row keeps its id, kind and status so the model knows verification is pending,
-// but its title and summary stay out. Both are model-written prose, and reading
-// them here is exactly how a wrong observation becomes the next direction's
-// belief without ever being cited as a premise.
-//
-// open is the review-disabled variant: unverified prose is shown because no
-// review will ever arrive to release it. The status is not rewritten — the
-// commander sees "unverified" — so a direction built on it records that fact.
-func decisionFacts(items []Item, open bool) []Item {
+func decisionFacts(items []Item) []Item {
 	if len(items) == 0 {
 		return items
 	}
 	out := make([]Item, len(items))
 	for i, it := range items {
-		show := it.Status == "verified" ||
-			(open && it.Status == "unverified" && it.Kind != "note")
-		if show {
+		if it.Kind != "note" {
 			it.Summary = promptClip(it.Summary, PromptSummaryRunes)
 		} else {
-			it = Item{ID: it.ID, Kind: it.Kind, Status: it.Status, Summary: "待核验：内容不进入决策上下文"}
+			it = Item{ID: it.ID, Kind: it.Kind, Summary: "线索：内容不进入决策上下文"}
 		}
 		out[i] = it
 	}
@@ -496,22 +451,20 @@ func BuildFromDB(db store.DB, limit int) View {
 	}
 	now := time.Now()
 	v := View{
-		ContentHash:  db.ContentHash,
-		GeneratedAt:  now,
-		Revision:     db.ReadRevision,
-		Facts:        FactStats{ByKind: map[string]int{}, ByOrigin: map[string]int{}},
-		Goals:        GoalStats{Open: []GoalItem{}},
-		Open:         []Item{},
-		Held:         []Item{},
-		Waiting:      []Item{},
-		Reviewing:    []Item{},
-		ReviewFailed: []Item{},
-		Running:      []Item{},
-		RecentFacts:  []Item{},
-		Done:         []string{},
-		Frontier:     []FrontierItem{},
-		Ports:        []PortGroup{},
-		Coverage:     []CoverageItem{},
+		ContentHash: db.ContentHash,
+		GeneratedAt: now,
+		Revision:    db.ReadRevision,
+		Facts:       FactStats{ByKind: map[string]int{}, ByOrigin: map[string]int{}},
+		Goals:       GoalStats{Open: []GoalItem{}},
+		Open:        []Item{},
+		Stopped:     []Item{},
+		Waiting:     []Item{},
+		Running:     []Item{},
+		RecentFacts: []Item{},
+		Done:        []string{},
+		Frontier:    []FrontierItem{},
+		Ports:       []PortGroup{},
+		Coverage:    []CoverageItem{},
 	}
 	// An incomplete settlement is a delivery state, not a run outcome: keep it
 	// separate from the intent lists and bounded like every other board digest.
@@ -545,23 +498,15 @@ func BuildFromDB(db store.DB, limit int) View {
 		switch in.Status {
 		case model.StatusPending:
 			v.Intents.Pending++
-			if in.Hold {
-				v.Intents.Held++
+			if in.StoppedBy != "" || in.StoppedReason != "" {
+				v.Intents.Stopped++
 			}
-		case model.StatusClaimed:
-			v.Intents.Claimed++
 		case model.StatusRunning:
 			v.Intents.Running++
 		case model.StatusWaiting:
 			v.Intents.Waiting++
-		case model.StatusReviewing:
-			v.Intents.Reviewing++
 		case model.StatusDone:
 			v.Intents.Done++
-		case model.StatusFailed:
-			v.Intents.Failed++
-		case model.StatusReviewFailed:
-			v.Intents.ReviewFailed++
 		case model.StatusParked:
 			v.Intents.Parked++
 		}
@@ -572,7 +517,7 @@ func BuildFromDB(db store.DB, limit int) View {
 	if limitDone < 5 {
 		limitDone = 5
 	}
-	for i := len(db.Intents) - 1; i >= 0 && (len(v.Open) < limit || len(v.Held) < limit || len(v.Waiting) < limit || len(v.Reviewing) < limit || len(v.ReviewFailed) < limit || len(v.Running) < limit || len(v.Done) < limitDone); i-- {
+	for i := len(db.Intents) - 1; i >= 0 && (len(v.Open) < limit || len(v.Stopped) < limit || len(v.Waiting) < limit || len(v.Running) < limit || len(v.Done) < limitDone); i-- {
 		in := db.Intents[i]
 		it := Item{
 			ID:        in.ID,
@@ -610,15 +555,11 @@ func BuildFromDB(db store.DB, limit int) View {
 		}
 		switch in.Status {
 		case model.StatusPending:
-			if in.Hold {
-				if len(v.Held) < limit {
-					v.Held = append(v.Held, it)
+			if in.StoppedBy != "" || in.StoppedReason != "" {
+				if len(v.Stopped) < limit {
+					v.Stopped = append(v.Stopped, it)
 				}
 			} else if len(v.Open) < limit {
-				v.Open = append(v.Open, it)
-			}
-		case model.StatusClaimed:
-			if len(v.Open) < limit {
 				v.Open = append(v.Open, it)
 			}
 		case model.StatusRunning:
@@ -629,39 +570,27 @@ func BuildFromDB(db store.DB, limit int) View {
 			if len(v.Waiting) < limit {
 				v.Waiting = append(v.Waiting, it)
 			}
-		case model.StatusReviewing:
-			if len(v.Reviewing) < limit {
-				v.Reviewing = append(v.Reviewing, it)
-			}
 		case model.StatusDone:
 			if len(v.Done) < limitDone {
 				v.Done = append(v.Done, in.Title)
 			}
-		case model.StatusReviewFailed:
-			if len(v.ReviewFailed) < limit {
-				v.ReviewFailed = append(v.ReviewFailed, it)
-			}
 		}
 	}
 
-	// The frontier: open directions and whether their premise still stands. A
-	// from_fact that is gone or rejected makes the direction dead work, not
-	// queued work — dispatch refuses it, and the decider should see why.
+	// The frontier: open directions and how their mounted facts stand. Blocked_on
+	// annotates the facts that are gone or no longer stand; it is judgement
+	// input for the decider, not a dispatch refusal.
 	for i := len(db.Intents) - 1; i >= 0 && len(v.Frontier) < limit; i-- {
 		in := db.Intents[i]
-		switch in.Status {
-		case model.StatusPending, model.StatusClaimed, model.StatusFailed, model.StatusReviewFailed:
-		default:
+		if in.Status != model.StatusPending {
 			continue
 		}
-		// Ready above: the glance, not the gate. This block adds the premise rows
-		// the snapshot can name, and Ready is cleared only for those.
-		// A canceled direction becomes pending+Hold, and claiming it would be a
-		// silent resurrection (D19), so advertising it as ready made the decider
-		// wait for work it had itself stopped.
+		// Ready is the start flag: no stop fields. A stopped direction stays
+		// visible with its stop reason, but advertising it as ready made the
+		// decider wait for work it had itself stopped.
 		fi := FrontierItem{
 			ID: in.ID, Title: in.Title, Status: in.Status,
-			Ready:          in.Status != model.StatusFailed && in.Status != model.StatusReviewFailed && !in.Hold,
+			Ready:          in.StoppedBy == "" && in.StoppedReason == "",
 			Prerequisites:  len(in.FromFactIDs),
 			NoPremise:      len(in.FromFactIDs) == 0,
 			PremiseChanged: store.PremiseClaimsChanged(in, factsByID),
@@ -671,14 +600,9 @@ func BuildFromDB(db store.DB, limit int) View {
 			switch {
 			case !ok:
 				fi.Blocked = append(fi.Blocked, id+"（不存在）")
-			case f.Status == "withdrawn":
+			case f.Withdrawn():
 				fi.Blocked = append(fi.Blocked, id+"（已撤回）")
-			case f.Status == "rejected":
-				fi.Blocked = append(fi.Blocked, id+"（已否定）")
 			}
-		}
-		if len(fi.Blocked) > 0 {
-			fi.Ready = false
 		}
 		if r, ok := runsByID[in.RunID]; ok {
 			fi.LastStop = r.StopReason
@@ -698,7 +622,8 @@ func BuildFromDB(db store.DB, limit int) View {
 		// A withdrawn row is audit material, not work: keeping it in the counts
 		// and the recent list is exactly the noise the withdrawal exists to
 		// remove. The fact API and its history still expose it.
-		if f.Status == "withdrawn" {
+		if f.Withdrawn() {
+			v.Facts.Withdrawn++
 			continue
 		}
 		v.Facts.Total++
@@ -713,23 +638,12 @@ func BuildFromDB(db store.DB, limit int) View {
 		if len(f.Refs) > 0 {
 			v.Facts.WithRefs++
 		}
-		if f.Status == "verified" {
-			v.Facts.Verified++
-		} else if f.Status == "rejected" {
-			v.Facts.Rejected++
-		} else {
-			v.Facts.Unverified++
-			if model.ReviewableKind(f.Kind) {
-				v.Facts.ReviewableUnverified++
-			}
-		}
 		all = append(all, ranked{
 			rank: originRank(f.Origin),
 			it: Item{
 				ID:        f.ID,
 				Title:     f.Title,
 				Summary:   f.Summary,
-				Status:    f.Status,
 				Kind:      f.Kind,
 				Origin:    originOf(f.Origin),
 				SourceRef: f.SourceRef,
@@ -893,7 +807,7 @@ func BuildFromDB(db store.DB, limit int) View {
 	}
 	for _, in := range db.Intents {
 		running := in.Status == model.StatusRunning
-		open := in.Status == model.StatusPending || in.Status == model.StatusClaimed
+		open := in.Status == model.StatusPending
 		if !running && !open {
 			continue
 		}

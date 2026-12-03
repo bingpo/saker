@@ -1,123 +1,139 @@
 # Saker
 
-单用户、单实例、多项目的授权安全测试平台：Go 服务端 + Web 控制台，复用 cyber-harness 的 Hub 与 scan 承载模型会话、工具调用与观测。
+Saker 是面向授权渗透测试的平台：指挥官与执行者两个自主 agent 在操作员给定的授权范围内规划并执行渗透测试，操作员负责边界、关键决定与结果验收。平台不预设打法——侦察什么、怎么验证、是否利用，由模型按现场判断；Saker 负责把真实工具跑起来、把过程变得可见、把结论留成可复核的记录。
 
-> **当前是 0.x 版本。** 接口、账本格式与运行行为在 1.0 之前仍会变；账本格式变化不提供原地迁移，升级时请使用独立数据目录或新建项目（升级前先备份 `data/`）。不要把 0.x 当作稳定版产品，也不要直接用于无人值守的生产环境。
+它采用单用户、单实例、多项目部署，由 Go 控制面、Web 控制台和独立的 harness 宿主组成。
 
-## 功能
+> 当前为 0.x 版本。接口与账本格式仍可能变化。升级前请备份实例数据，并核对[账本兼容规则](docs/01-architecture.md#9-兼容与验证边界)。
 
-- **图谱**：意图的前提、产出、引用与固定上下文是显式关系；事实断言、线索与原始证据分开存放。
-- **意图生命周期**：创建、派发、交接、重试、停放与完成；每个 run 留下输入、状态、用量与停止原因。
-- **协作**：执行者可以直聊、共享事实与交接。新意图由指挥官或操作员登记；执行者也可以自主决定下一步，需要新意图时提交结构化提议（可选），批准后才生成意图，派发是独立一步。
-- **前提与复核**：必要前提须在当前断言版本上通过独立核验；成功意图进入复核阶段。复核默认开启，实例默认与单项目覆盖两级可设。
-- **长会话**：笔记保存判断与回执，一个压力周期以有效交接收口后轮换会话；记忆载体是笔记与账本，不是会话本身。
-- **操作员监督**：暂停/继续（因控制面重启而暂停的项目在对账后自动恢复；操作员暂停、指挥官停止与完成待命保持）、持续指令（通信页侧栏，可修改与撤销）、授权请求（只登记待办，处理结果唤醒指挥官）、人工接管、待办收件箱、运行停止；暂停原因分类落盘，操作员的盖章与撤销另写 `operator-actions.jsonl`。
-- **工具审批**：需要人工决定的工具调用在 guardrail 命名空间挂起，由操作员批准或拒绝；裁判可插拔（`none`/`jev`/`llm`/`hybrid`）。
-- **观测与分账**：AOP 采集运行事件、工具调用、命令与 HTTP 流量；token 按指挥官/执行者/裁判分账，只记录不设阈值。
-- **模型与容量**：单一模型连接，保存后在线应用（不能在线生效时重启本机宿主）；项目与实例并发上限、单轮墙钟上限、空闲检测。
-- **项目迁移**：`.sakerproj` 带账本快照与证据摘要，导入后以暂停状态落地。
+## 它怎么工作
+
+一次渗透测试由一个项目承载。操作员写下起点（已知信息与范围）、终点（验收标准）和内置约束（授权范围、禁止动作、时间窗口），这三份文档随每轮任务书进入执行者的上下文。
+
+- **指挥官**读取项目文档、账本与未决事项，把下一批可独立验收的意图登记下来，可以派发、改写或停放。
+- **执行者**在真实目标上使用宿主提供的工具执行意图；可以照做、换路或上报，也可以把值得独立开展的工作直接登记为下一步意图。意图是计划中的下一步，不是逐步指令。
+- **看门狗**负责存活检查、取消失联运行、账本对账和控制面重启后的恢复。
+- **操作员**在控制台监督运行、暂停或停止项目、处理工具审批与人工请求，并在最后验收结论。
+
+执行者之间、执行者与指挥官之间通过 IOA 直接通信；交接沿用原意图，带走已归档的输入、事实与证据引用。
+
+## 能力
+
+工具链由 harness 宿主（Hub + scan）提供，具体可用工具取决于部署与授权范围：
+
+- 资产与攻击面侦察、指纹识别、服务与目录发现；
+- 漏洞验证与可利用性验证，PoC 在授权范围内执行；
+- 浏览器交互、终端命令、HTTP 流量捕获与观测；
+- 证据原件留存、结论记录与渗透测试报告交付。
+
+平台不内置固定攻击剧本，也不保证发现特定漏洞。结果取决于目标、授权范围与模型在现场的判断。
+
+## 架构总览
+
+```mermaid
+flowchart LR
+    Operator["操作员"] --> Console["Web 控制台"]
+    Console -->|"HTTP API · SSE"| Server["Go 控制面"]
+    Server <-->|"项目状态与事实版本"| Ledger[("项目账本 · SQLite")]
+    Server <-->|"证据原件与会话材料"| Workspace[("项目工作区")]
+    Server <-->|"会话状态与运行事件"| Host["harness 宿主 · Hub / scan"]
+```
+
+组件职责、授权边界与数据流向见[架构文档](docs/01-architecture.md)。账本事务、证据核验、通信记录和离线修复见[关键机制详解](docs/02-key-mechanisms.md)。
+
+## 控制台
+
+| 需要查看的内容 | 控制台入口 |
+| --- | --- |
+| 当前意图及关联的事实、证据 | 图谱 |
+| 消息、处理结果与持续指令 | 通信 |
+| 原始证据和关联材料 | 证据 |
+| 渗透测试报告及交付状态 | 报告 |
+
+运行状态、用量、停止原因与待处理事项在项目状态中汇总。项目暂停后，派发与运行停止；因控制面重启而暂停的项目在对账后自动恢复。
 
 ## 环境要求
 
-- Go 1.26 或更高（`go.mod` 声明 `go 1.26.0`）。
-- Node.js 24 或更高（前端测试用 `node --test` 直接执行 `.ts`）与 pnpm（锁文件 `pnpm-lock.yaml`）。
-- Git。
-- Windows 上还需要 Git for Windows 提供的 Bash 与常用 POSIX 工具：宿主的 shell 工具依赖它们。
-- （可选）浏览器工具（页面交互、headless 模板执行）需要本机 Chrome、Chromium 或 Edge；也可以用 `CYBER_BROWSER_PATH` 指定浏览器可执行文件。没有浏览器时这些工具不可用，控制台与命令执行不受影响。
+| 用途 | 依赖 |
+| --- | --- |
+| 构建 Go 控制面 | Go 1.26 或更高版本、Git |
+| 修改并重建 Web 控制台 | Node.js 24 或更高版本、pnpm |
+| 浏览控制台 | 现代浏览器 |
 
-本地 gate 已在 Go 1.27.3、Node.js 26.9.0 上通过（2026-11-25）；前端检查另需 pnpm。
+仓库已包含 Go 构建所需的前端产物。只构建控制面时可直接执行下方对应平台的 Go 命令。完整实例还依赖单独分发的 harness Hub 和 scan。部署边界见[安全策略](SECURITY.md)。
 
-## 快速开始
+## Windows 用法
 
-控制面内嵌仓库里的前端产物，只改 Go 代码时不需要 Node。界面源码有改动时，先 `pnpm install --frozen-lockfile`、`pnpm build`，再构建 `saker`。
+在仓库根目录打开 PowerShell，构建控制面并检查命令行参数。
 
 ```powershell
-pwsh -File scripts/build-harness.ps1 -HarnessDir ../cyber-harness   # -> bin/cyber-harness.exe + bin/cyber-scan.exe
-go build -o bin/saker.exe ./cmd/saker
-./bin/saker.exe --harness ./bin/cyber-harness.exe --scan ./bin/cyber-scan.exe --data ./data
+go build -o .\bin\saker.exe ./cmd/saker
+.\bin\saker.exe --version
+.\bin\saker.exe --help
 ```
 
-Linux / macOS 用 `scripts/build-harness.sh`，`bin/saker` 不带后缀。启动后做三条最小验证：
+如果本机已经部署并启动实例，可在浏览器打开 `http://127.0.0.1:8080`，使用实例目录中的 `console.token` 登录。可在 PowerShell 检查健康端点的 HTTP 状态。
 
-1. `GET /healthz` 返回 200。
-2. 带控制台令牌请求 `GET /api/projects` 返回 200。
-3. `data/console.token` 已生成。
+```powershell
+(Invoke-WebRequest -Uri 'http://127.0.0.1:8080/healthz').StatusCode
+```
 
-完整启动参数见 `saker --help`。
+## Linux 用法
 
-## 使用流程
+在仓库根目录打开终端。WSL 中也使用这组命令，并构建 Linux 可执行文件。
 
-1. **配置模型连接。** 启动前设置 `CYBER_BASE_URL`、`CYBER_API_KEY`、`CYBER_MODEL`，或在「设置 → 模型连接」中填写；保存结果会说明已在线应用，还是需要重启宿主。
+```bash
+go build -o bin/saker ./cmd/saker
+./bin/saker --version
+./bin/saker --help
+```
 
-   同页的「工具 API 网关」可编辑 `cyber.yaml` 的 `gateway` 段与 `cyberhub.proxy`：按实例名配置上游地址、`kind`、启用开关和凭据，`key`/`url`/`proxy` 读回为 `***`。保存前由执行节点做离线校验，保存后重启本机宿主生效。守门策略区显示 JEV 是否使用自定义端点，以及识别到的配置问题。两处配置均来自配置文件。
-2. **打开控制台。** 默认 `http://127.0.0.1:8080`，令牌在 `data/console.token`（首次启动生成）。令牌与账本、证据同在实例目录：一起备份、一起收紧权限，代价是执行者的文件工具也能读到（见[安全策略](SECURITY.md)）；需要隔离时用 `--console-token-file` 指到数据目录之外。
-3. **建项目。** 写三份文档：起点（范围与已有信息）、终点（验收标准）、内置约束（必须守住的东西）。三份原文就是授权边界，代码不另加规则；边界可随项目推进在控制台更新。
-4. **让它跑。** 启动项目后，指挥官按文档与图谱派意图，执行者接意图执行；「图谱」看待办、事实与证据，「项目状态」看谁在跑、为什么停。
-5. **随时接管。** 暂停/继续、给指挥官发指令、在待办里处理审批；需要人工决定的工具调用会挂起等操作员。
-6. **复盘与带走。** 每个 run 有输入、状态、用量与停止原因；报告预检从结论直达原始证据；整项目可导出为 `.sakerproj`。
+对于已启动的本机实例，使用实例目录中的 `console.token` 登录 `http://127.0.0.1:8080`，并检查健康端点。
 
-第一次上手建议用本地假模型网关或隔离环境跑一遍，只看流程是否通，不要直接指向真实资产。
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8080/healthz
+```
 
-## 常用命令
+两种平台的实例目录默认均为 `./data`，位置相对于实例的启动工作目录，也可通过 `--data` 指定。若实例更改了监听地址、端口或令牌文件，使用该实例的配置值。
 
-| 用途 | 命令 |
+## 跑一次渗透测试
+
+1. **建立授权边界**。新建项目，写清起点、终点与内置约束；授权范围、禁止动作和时间窗口都放在内置约束里。
+2. **让指挥官规划**。指挥官读取项目文档与账本，登记意图并派发；执行者开始第一轮。
+3. **在控制台监督**。沿图谱查看意图、事实与证据；在通信页处理消息与人工请求；必要时暂停项目、停止运行或处理工具审批。
+4. **复核与交付**。需要独立核验时由操作员发起并留下记录；在报告页发起报告并查看生成与交付状态；项目可导出为 `.sakerproj`。
+
+## 开发检查
+
+修改前端后，在仓库根目录执行以下命令，再重新构建 Go 控制面。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+仅修改 Markdown 时，可在仓库根目录运行 `node scripts/check-docs.mjs` 检查本地链接和标题锚点。完整开发检查见[贡献指南](CONTRIBUTING.md#开发环境与检查)。
+
+## 仓库结构
+
+| 路径 | 内容 |
 | --- | --- |
-| 本地门禁（构建、静态检查、测试、前端检查、文档链接、AOP 漂移、构建清单） | `pwsh -File scripts/gate.ps1`，Linux 为 `./scripts/gate.sh`（等价 `make gate`） |
-| Go 测试（串行） | `go test ./cmd/... ./internal/... -p 1 -count=1` |
-| 前端检查 | `pnpm --dir web typecheck` 与 `pnpm --dir web test` |
-| 收一个 run 供复盘 | `pwsh -File scripts/collect-run.ps1 -Project <项目ID> -Out <out.zip>` |
-| 长跑外部状态观察 | `pwsh -File scripts/watchdog.ps1 -Project <项目ID>` |
-| 版本 | `./bin/saker.exe --version` |
+| `cmd/` | 控制面与维护工具入口 |
+| `internal/` | 服务端实现，包括 API、项目、账本、宿主、核验与报告 |
+| `web/` | 控制台源码及共享 UI 与主题包 |
+| `scripts/` | 构建、检查和维护脚本 |
+| `docs/` | 架构文档与关键机制详解 |
 
-## 架构与目录
-
-服务边界、事实与意图的运行模型、复核与交接见[核心架构](docs/01-architecture.md)：[§1.1](docs/01-architecture.md#11-事实与意图的运行模型)是正式架构图，[§9](docs/01-architecture.md#9-兼容与验证边界)是升级与迁移边界。
-
-```text
-cmd/        saker（服务端）、saker-gate（本地门禁）、saker-repair（离线修复）、saker-manifest、saker-metrics、
-            redact-logs（历史日志脱敏）；ledger、aopspike 是开发用工具
-internal/   api（HTTP/路由）、decider（指挥官循环）、store（账本）、host（Hub/scan 监督）、
-            project（项目清单）、verifier（复核）、report（报告）、board（态势投影）、aop（生成代码）
-web/        src（控制台）、packages/ui 与 packages/theme（组件库，随主仓维护）
-scripts/    gate、build-harness、collect-run、watchdog、check-docs 等入口
-docs/       01-architecture.md
-data/       运行时实例目录（账本、项目、证据、console.token），不随仓库分发
-```
+默认实例目录 `data/` 保存项目账本、证据、运行材料及控制台令牌。备份与目录权限要求见[安全策略](SECURITY.md)。
 
 ## 构建清单
 
-gate 的最后一步写 `.build/build-manifest.json`（步骤清单见 `cmd/saker-gate/main.go:10-25`）：源码身份（仓库根、commit、branch、dirty、工作树补丁 SHA-256）、harness 身份与提交、AOP 生成文件的聚合 fingerprint 与逐文件 SHA-256、协议版本、平台与工具链、模型连接与真实上游 model id、各二进制的 sha256 与 `--version` 输出。清单从不写 API key。
+本地门禁生成 `.build/build-manifest.json`，记录源码及依赖版本、协议指纹、工具链和二进制摘要。清单可用于核对产物来源，且不会写入 API key。门禁与清单生成方式见[贡献指南](CONTRIBUTING.md#开发环境与检查)。
 
-## 离线修复交接与派发回执
+## 授权与安全
 
-历史有效置信度、交接游标、未完成入账和提议派发回执的修复都要求项目暂停且 `saker` 已停止，先预览、核对后再提交：
+Saker 只用于你自己拥有或已取得明确书面授权的渗透测试目标。未授权访问、越权测试和由此产生的后果不在本项目支持范围内。漏洞报告、部署要求与凭据处理见[安全策略](SECURITY.md)；开发环境、检查命令与提交约定见[贡献指南](CONTRIBUTING.md)和[协作约定](AGENTS.md)。
 
-```powershell
-./bin/saker-repair.exe --project <项目绝对目录> --confidence            # 预览
-./bin/saker-repair.exe --project <项目绝对目录> --confidence --commit   # 先备份账本再写回
-./bin/saker-repair.exe --project <项目绝对目录> --intent <精确意图ID>    # 预览该意图的交接游标
-./bin/saker-repair.exe --project <项目绝对目录> --intent <精确意图ID> --ingest          # 预览未完成入账
-./bin/saker-repair.exe --project <项目绝对目录> --intent <精确意图ID> --ingest --commit # 幂等补写该批声明
-./bin/saker-repair.exe --project <项目绝对目录> --proposals            # 预览历史缺回执的提议
-./bin/saker-repair.exe --project <项目绝对目录> --proposals --commit   # 只补归属明确的回执
-```
-
-意图预览的 `persisted` 是本批中已与账本核对的声明数。`pending` 给出待核对声明的 ID、文件字节范围及原因。`skipped` 和 `truncated` 分别标识解析时跳过的行数和是否还有超出本批读取上限的内容。预览只读账本和交接文件。
-
-`--ingest --commit` 从运行记录的结构化入账结果定位未提交批次，只重读 `facts.jsonl` 的同一批声明并幂等补写账本与消费游标，不启动执行者。`--proposals --commit` 只补「批准后该意图恰有一个可归属运行」的回执；多个候选或没有运行时保留原因，不改账本。
-
-`--commit` 只写回能保留断言哈希的派生标签、与现存声明一致的游标或已核对的入账批次，并保留修复前的备份与审计记录。
-
-## 免责声明
-
-- **只用于已获授权的目标。** Saker 是安全测试工具，未经目标所有者书面授权对其系统做测试可能构成违法；授权范围由使用者自行取得并负责，本项目不提供任何目标清单或授权。
-- **按「现状」提供，不附带担保。** 依 AGPL-3.0 分发，不承诺适销性、特定用途适用性或不侵权；因使用本软件造成的任何直接或间接损失，作者与贡献者不承担责任。
-- **测试会改变目标状态。** 扫描、上传、登录尝试都可能留下痕迹或影响业务；请在隔离或可回滚的环境先行验证，风险与后果由使用者承担。
-- **数据与合规由使用者负责。** 账本、证据与抓取的流量可能含个人信息或敏感数据，保存、传输与销毁须符合所在地法律与授权约定。
-- 本项目与任何被测试的第三方无关；文中出现的产品名仅用于说明。
-
-## 贡献与许可
-
-提交前跑本地门禁；约定见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。测试与演示只使用临时目录、本地假模型或明确授权的隔离环境，不把协议测试表述为真实效果。
-
-Saker 以 [AGPL-3.0](LICENSE) 发布；第三方内容的来源和许可见 [NOTICE](NOTICE)。
+项目以 [AGPL-3.0](LICENSE) 发布。第三方内容的来源与许可见 [NOTICE](NOTICE)。

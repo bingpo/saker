@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -151,33 +150,6 @@ func TestCommanderBoardHidesTheGuardAndHeartbeat(t *testing.T) {
 	}
 }
 
-func TestAgentBoardHidesTheReviewQueue(t *testing.T) {
-	s, _ := newBindingServer(t)
-	s.SetReviewsPaused(true)
-
-	read := func(req *http.Request) reviewSummary {
-		t.Helper()
-		rec := serveMux(t, s, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("board = %d: %s", rec.Code, rec.Body.String())
-		}
-		var body struct {
-			Reviews reviewSummary `json:"reviews"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatalf("decode board: %v", err)
-		}
-		return body.Reviews
-	}
-
-	if got := read(httptest.NewRequest(http.MethodGet, "/api/board", nil)); !got.Paused {
-		t.Fatalf("operator board must show the review queue (paused=%v): %+v", got.Paused, got)
-	}
-	if got := read(agentRequest(s, http.MethodGet, "/api/board")); !reflect.DeepEqual(got, reviewSummary{}) {
-		t.Fatalf("agent board leaked the review queue: %+v", got)
-	}
-}
-
 // harnessRequest is the commander's real credential path: the project mux
 // reached with the derived agent token, which has no per-run identity. The auth
 // gate marks the request (WithAgentSurface) instead, and every support-surface
@@ -206,9 +178,8 @@ func readRunIDs(t *testing.T, rec *httptest.ResponseRecorder) map[string]bool {
 // derived agent token, where identityOf is empty. Hiding support runs only for
 // the participant identity would leave the commander able to list report and
 // verification runs, read their events/context and see the review queue.
-func TestCommanderProjectSurfaceHidesSupportRunsAndReviewQueue(t *testing.T) {
+func TestCommanderProjectSurfaceHidesSupportRuns(t *testing.T) {
 	s, _ := newBindingServer(t)
-	s.SetReviewsPaused(true)
 	in, err := s.Store.CreateIntent(model.Intent{Title: "对外门户评估"})
 	if err != nil {
 		t.Fatal(err)
@@ -252,20 +223,6 @@ func TestCommanderProjectSurfaceHidesSupportRunsAndReviewQueue(t *testing.T) {
 		if operator.Code != http.StatusOK {
 			t.Fatalf("operator %s of a verifier run = %d, want 200: %s", surface, operator.Code, operator.Body.String())
 		}
-	}
-
-	var board struct {
-		Reviews reviewSummary `json:"reviews"`
-	}
-	rec := serveMux(t, s, harnessRequest(http.MethodGet, "/api/board"))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("commander board = %d: %s", rec.Code, rec.Body.String())
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(board.Reviews, reviewSummary{}) {
-		t.Fatalf("commander board leaked the review queue: %+v", board.Reviews)
 	}
 }
 

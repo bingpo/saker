@@ -34,11 +34,10 @@ type workerView struct {
 	RunStatus       string `json:"run_status,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Running         bool   `json:"running"`
-	Hold            bool   `json:"hold,omitempty"`
-	// HeldBy/HoldReason let an owner see whether it may restart a held worker:
-	// the operator's or commander's stop is not the parent's to release.
-	HeldBy     string `json:"held_by,omitempty"`
-	HoldReason string `json:"hold_reason,omitempty"`
+	// StoppedBy/StoppedReason let an owner see whether it may restart a stopped
+	// worker: the operator's stop is not the parent's to release.
+	StoppedBy     string `json:"stopped_by,omitempty"`
+	StoppedReason string `json:"stopped_reason,omitempty"`
 	// ParkReason/ParkedAt are the direction's recorded "set aside" decision. The
 	// roster carries them because a parked row otherwise reads like an
 	// unfinished task: the badge says 停放 but not why, and the reason is the
@@ -94,10 +93,11 @@ func (s *Server) workerViewOf(in model.Intent, run model.Run, caller workerCalle
 		Title: in.Title, Status: in.Status,
 		CreatedBy: in.CreatedBy,
 		Node:      in.Node, Profile: profile, ResolvedProfile: resolved,
-		RunID: runID,
-		Hold:  in.Hold, CreatedAt: in.CreatedAt,
-		HeldBy: in.HeldBy, HoldReason: in.HoldReason,
-		ParkReason: in.ParkReason, ParkedAt: in.ParkedAt,
+		RunID:         runID,
+		CreatedAt:     in.CreatedAt,
+		StoppedBy:     in.StoppedBy,
+		StoppedReason: in.StoppedReason,
+		ParkReason:    in.ParkReason, ParkedAt: in.ParkedAt,
 		CanKill: s.canKillWorker(caller, in),
 	}
 	if run.ID != "" {
@@ -112,66 +112,38 @@ func (s *Server) workerViewOf(in model.Intent, run model.Run, caller workerCalle
 }
 
 // canKillWorker answers the roster's can_kill: may this caller kill the target
-// right now. A finished worker is false for everyone (kill returns 409); the
-// operator may kill any still-active worker; an executor is limited to what it
-// created or its own descendants.
+// right now. A finished worker is false for everyone (kill returns 409), and
+// kill belongs to the operator — the only route that reaches it is the console.
 func (s *Server) canKillWorker(caller workerCaller, target model.Intent) bool {
 	if model.Settled(target.Status) {
 		return false
 	}
-	if caller.operator {
-		return true
-	}
-	return false
+	return caller.operator
 }
 
-// mayReleaseWorkerHold decides whether this caller may clear a held worker:
-// only the actor that set the stop can release it, plus automatic liveness
-// stops (watchdog). An operator/commander stop and an unknown legacy stop are
-// not a parent's to override.
-func (s *Server) mayReleaseWorkerHold(target model.Intent, caller workerCaller) bool {
-	if caller.operator {
-		return true
-	}
-	switch target.HeldBy {
-	case model.HoldActorOperator, model.HoldActorCommander, "":
-		return false
-	case model.HoldActorWatchdog, model.HoldActorWorker:
-		return true
-	default:
-		return target.HeldBy == caller.participant
-	}
-}
-
-// heldWorkerText names the holder in operator language, so a refused restart
+// stoppedWorkerText names the stopper in operator language, so a refused kill
 // says who must act instead of a bare 409.
-func (s *Server) heldWorkerText(target model.Intent) string {
-	who := target.HeldBy
+func (s *Server) stoppedWorkerText(target model.Intent) string {
+	who := target.StoppedBy
 	switch who {
-	case model.HoldActorOperator:
+	case model.StopActorOperator:
 		who = "操作员"
-	case model.HoldActorCommander:
+	case model.StopActorCommander:
 		who = "指挥官"
-	case model.HoldActorWatchdog:
+	case model.StopActorWatchdog:
 		who = "看门狗"
-	case model.HoldActorWorker:
-		who = "执行者"
-	case model.HoldActorUnknown, "":
+	case "":
 		who = "未记录"
 	}
-	reason := strings.TrimSpace(target.HoldReason)
+	reason := strings.TrimSpace(target.StoppedReason)
 	if reason != "" {
 		reason = "：" + reason
-	}
-	if strings.HasPrefix(who, "pt_") {
-		who = "发起执行者"
 	}
 	return "worker 由「" + who + "」停止" + reason + "；要重启请让停止者或操作员处理"
 }
 
-// killWorker is the one kill implementation for the operator and the agent. The
-// operator bypasses the ownership rule (but not the terminal-state check); an
-// executor is limited to what it created or its own descendants.
+// killWorker is the one kill implementation, reachable from the operator
+// console; a settled worker is refused before any state changes.
 func (s *Server) killWorker(w http.ResponseWriter, r *http.Request, caller workerCaller) {
 	raw := strings.TrimSpace(r.PathValue("id"))
 	if intentID, ok := collab.IntentIDFromParticipant(raw); ok {
@@ -186,22 +158,18 @@ func (s *Server) killWorker(w http.ResponseWriter, r *http.Request, caller worke
 		writeErr(w, http.StatusConflict, "worker 已结束（"+target.Status+"）：不用再 kill")
 		return
 	}
-	// Killing is not a way to seize a hold: a worker already stopped by the
-	// operator/commander stays theirs. Otherwise a parent could kill it (which
-	// re-stamps HeldBy to itself) and then restart, silently overriding the
-	// operator's decision. The guard runs inside the store lock together with
+	// The kill is the operator's own stop decision, so it replaces whatever
+	// stamp the row carries — a commander stop or a watchdog stamp is not the
+	// operator's to keep. The guard runs inside the store lock together with
 	// the write: checking the snapshot first would let a stop that lands in
-	// between be overwritten by this kill.
-	actor := holdActorOf(caller)
+	// between go unnoticed.
 	cur, applied, err := s.Store.UpdateIntentWhen(target.ID,
 		func(i model.Intent) bool {
-			return !model.Settled(i.Status) && (!i.Hold || s.mayReleaseWorkerHold(i, caller))
+			return !model.Settled(i.Status)
 		},
 		func(i *model.Intent) {
-			i.Hold = true
-			i.HeldBy = actor
-			i.HoldReason = "worker kill：" + actor
-			i.Aborted = true
+			i.StoppedBy = model.StopActorOperator
+			i.StoppedReason = "worker kill：" + caller.participant
 			i.Wait = nil
 		})
 	if err != nil {
@@ -217,8 +185,8 @@ func (s *Server) killWorker(w http.ResponseWriter, r *http.Request, caller worke
 			target = now
 		}
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": s.heldWorkerText(target),
-			"code":  "worker_held",
+			"error": s.stoppedWorkerText(target),
+			"code":  "worker_stopped",
 		})
 		return
 	}
@@ -231,21 +199,21 @@ func (s *Server) killWorker(w http.ResponseWriter, r *http.Request, caller worke
 				// A running row with no live dispatcher (hand-edited ledger,
 				// crash between AddRun and registration): settle it here so the
 				// direction cannot stay running forever.
-				s.settleKilledRun(runID, target.ID, actor)
+				s.settleKilledRun(runID, target.ID)
 			} else {
 				canceled = true
 			}
 		}
 	}
 	if !canceled {
-		// Nothing was live: make the stop final now.
+		// Nothing was live: make the stop final now. The stop fields are
+		// already on the row; only the status moves.
 		if _, err := s.Store.UpdateIntent(target.ID, func(i *model.Intent) {
 			if !model.Settled(i.Status) {
-				i.Status = model.StatusFailed
-				i.Hold = true
-				i.HeldBy = actor
-				i.HoldReason = "worker kill：" + actor
-				i.Aborted = true
+				i.Status = model.StatusParked
+				i.ParkReason = i.StoppedReason
+				now := time.Now()
+				i.ParkedAt = &now
 				i.Wait = nil
 				i.ClaimedBy = ""
 			}
@@ -263,22 +231,10 @@ func (s *Server) killWorker(w http.ResponseWriter, r *http.Request, caller worke
 	})
 }
 
-// holdActorOf records who is setting the stop: the operator, or the participant
-// id of the executor that killed its own worker.
-func holdActorOf(caller workerCaller) string {
-	if caller.operator {
-		return model.HoldActorOperator
-	}
-	if caller.participant != "" {
-		return caller.participant
-	}
-	return model.HoldActorUnknown
-}
-
 // settleKilledRun is the fallback for a run row whose dispatcher is gone: it
 // writes the terminal row directly with the worker_kill cause. Normal kills go
 // through CancelRunWithCause and the dispatch finish path, not this.
-func (s *Server) settleKilledRun(runID, intentID, actor string) {
+func (s *Server) settleKilledRun(runID, intentID string) {
 	now := time.Now()
 	_, _ = s.Store.UpdateRun(runID, func(r *model.Run) {
 		if r.Status != model.RunRunning {
@@ -291,11 +247,15 @@ func (s *Server) settleKilledRun(runID, intentID, actor string) {
 	})
 	if _, err := s.Store.UpdateIntent(intentID, func(i *model.Intent) {
 		if !model.Settled(i.Status) {
-			i.Status = model.StatusFailed
-			i.Hold = true
-			i.HeldBy = actor
-			i.HoldReason = "worker kill：" + actor
-			i.Aborted = true
+			i.Status = model.StatusParked
+			if i.StoppedBy == "" {
+				i.StoppedBy = model.StopActorOperator
+			}
+			if i.StoppedReason == "" {
+				i.StoppedReason = "worker kill"
+			}
+			i.ParkReason = i.StoppedReason
+			i.ParkedAt = &now
 			i.Wait = nil
 			i.ClaimedBy = ""
 		}

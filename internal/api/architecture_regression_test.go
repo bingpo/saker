@@ -2,16 +2,12 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/kksty/saker/internal/aopexec"
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
@@ -91,68 +87,7 @@ func TestCrossProjectAdmissionReservesInstanceAndProfileCapacity(t *testing.T) {
 	}
 }
 
-func TestMailboxFilteringPrecedesPagination(t *testing.T) {
-	for _, box := range []string{"inbox", "sent"} {
-		t.Run(box, func(t *testing.T) {
-			f := newAgentFixture(t)
-			for i := 0; i < 3; i++ {
-				from, to := f.srcID.ParticipantID, f.tgtID.ParticipantID
-				if (box == "inbox" && i == 2) || (box == "sent" && i < 2) {
-					from, to = to, from
-				}
-				if _, _, err := f.p.Store.AddMessage(model.Message{FromParticipantID: from, ToParticipantID: to, Text: "hello"}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			rec := f.call(t, f.srcID, "GET", "/api/messages?box="+box+"&limit=2", nil)
-			var got struct {
-				Messages []model.Message `json:"messages"`
-				Next     uint64          `json:"next"`
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-				t.Fatal(err)
-			}
-			if rec.Code != 200 || len(got.Messages) != 1 || got.Next != 3 {
-				t.Fatalf("page=%d %s", rec.Code, rec.Body.String())
-			}
-		})
-	}
-}
 
-func TestLiveDeliveryPreventsRetractionAndPreservesEarlyAck(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "accepted", true: "transport_error"}[fail], func(t *testing.T) {
-			f := newAgentFixture(t)
-			run := f.makeLive(t)
-			f.tgtID.RunID = run.ID
-			f.srv.Say = func(_ context.Context, _ model.Intent, _ aopexec.SessionInfo, _ string, _ bool) (string, error) {
-				m := f.p.Store.Messages(10)[0]
-				if m.Status != model.MessageSending {
-					t.Errorf("inflight=%s", m.Status)
-				}
-				if _, err := f.p.Store.RetractMessage(m.ID, m.FromParticipantID); !errors.Is(err, store.ErrMessageNotQueued) {
-					t.Errorf("retract=%v", err)
-				}
-				ack := f.call(t, f.tgtID, "POST", "/api/messages/"+m.ID+"/ack", nil)
-				if ack.Code != 200 {
-					t.Errorf("ack=%d", ack.Code)
-				}
-				if fail {
-					return "", errors.New("timeout")
-				}
-				return "delivered", nil
-			}
-			rec := f.call(t, f.srcID, "POST", "/api/messages", sendBody(f.tgtID.ParticipantID, "once", "hello"))
-			if rec.Code != 202 {
-				t.Fatalf("send=%d %s", rec.Code, rec.Body.String())
-			}
-			m := f.p.Store.Messages(10)[0]
-			if m.Status != model.MessageConfirmed || m.AckedAt == nil || m.DeliveredRunID == "" {
-				t.Fatalf("receipt=%+v", m)
-			}
-		})
-	}
-}
 
 func TestReadyOperatorReceiptSurvivesHandoffAndExplicitRun(t *testing.T) {
 	for _, mode := range []string{"handoff", "run"} {
@@ -198,29 +133,6 @@ func TestReadyOperatorReceiptSurvivesHandoffAndExplicitRun(t *testing.T) {
 	}
 }
 
-func TestCommanderDeliveryPreservesReceiptAndCannotBeRetracted(t *testing.T) {
-	f := newAgentFixture(t)
-	run := f.makeCommanderLive(t)
-	f.srv.Say = func(_ context.Context, _ model.Intent, _ aopexec.SessionInfo, _ string, _ bool) (string, error) {
-		m := f.p.Store.Messages(10)[0]
-		if _, err := f.p.Store.RetractMessage(m.ID, m.FromParticipantID); !errors.Is(err, store.ErrMessageNotQueued) {
-			t.Errorf("retract=%v", err)
-		}
-		ack := f.call(t, collab.Identity{ParticipantID: collab.CommanderID}, "POST", "/api/messages/"+m.ID+"/ack", nil)
-		if ack.Code != 200 {
-			t.Errorf("ack=%d", ack.Code)
-		}
-		return "delivered", nil
-	}
-	rec := f.call(t, f.srcID, "POST", "/api/messages", sendBody(collab.CommanderID, "once", "hello"))
-	if rec.Code != 202 {
-		t.Fatalf("send=%d %s", rec.Code, rec.Body.String())
-	}
-	m := f.p.Store.Messages(10)[0]
-	if m.Status != model.MessageConfirmed || m.DeliveredRunID != run.ID {
-		t.Fatalf("delivery=%+v", m)
-	}
-}
 
 func TestAdmittedRunCanBeCanceledImmediately(t *testing.T) {
 	s, _ := admissionServer(t)

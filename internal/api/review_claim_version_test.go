@@ -16,7 +16,7 @@ func TestOperatorReviewBindsTheVersionThePageShowed(t *testing.T) {
 	// reviewed creates a vuln fact at v1 and then re-states its claim, so the
 	// ledger is at v2 while a page opened before the edit still shows v1.
 	reviewed := func(title string) model.Fact {
-		f, err := p.Store.AddFact(model.Fact{Kind: "vuln", Title: title, Summary: "断言 v1", Status: "unverified"})
+		f, err := p.Store.AddFact(model.Fact{Kind: "vuln", Title: title, Summary: "断言 v1"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,8 +39,10 @@ func TestOperatorReviewBindsTheVersionThePageShowed(t *testing.T) {
 	if rec.Code != 409 {
 		t.Fatalf("stale version = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if got, _ := p.Store.FactByID(stale.ID); got.Status != "unverified" {
-		t.Fatalf("a refused verdict moved the fact to %q", got.Status)
+	// A refused verdict is not a state change either: the fact stays exactly as
+	// it was, and no record is written.
+	if got, _ := p.Store.FactByID(stale.ID); got.Withdrawn() || got.ClaimVersion != 2 {
+		t.Fatalf("a refused verdict moved the fact to %+v", got)
 	}
 	if revs := p.Store.Reviews(stale.ID); len(revs) != 0 {
 		t.Fatalf("a refused verdict was recorded: %+v", revs)

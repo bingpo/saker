@@ -10,7 +10,9 @@ import (
 	"github.com/kksty/saker/internal/model"
 )
 
-func TestSessionBoardWithholdsUnverifiedFacts(t *testing.T) {
+// A fact has no verification state: a live row (review record or not) reaches
+// the board's fact projection, and only withdrawal removes its text.
+func TestSessionBoardShowsLiveFacts(t *testing.T) {
 	s, _ := newBindingServer(t)
 	f, err := s.Store.AddFact(model.Fact{Kind: "host", Title: "SYNTHETIC-PRIVATE", SourceRef: "synthetic-ref"})
 	if err != nil {
@@ -23,7 +25,7 @@ func TestSessionBoardWithholdsUnverifiedFacts(t *testing.T) {
 	}
 	body := session.Body.String()
 	if session.Code != http.StatusOK || !strings.Contains(body, f.ID) ||
-		strings.Contains(body, f.Title) || strings.Contains(body, f.SourceRef) {
+		!strings.Contains(body, f.Title) {
 		t.Fatalf("unexpected session fact projection: %d %s", session.Code, body)
 	}
 }

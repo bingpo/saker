@@ -1,8 +1,9 @@
 package api
 
-// The executor brief is assembled from fields this package does not author: a
-// commander or an approved proposal writes the title, description, doc and
-// acceptance text, and either may have transcribed a page the target returned.
+// The executor brief is assembled from fields this package does not author: the
+// commander, the operator or an executor who registered the pending intent writes
+// the title, description, doc and acceptance text, and any of them may have
+// transcribed a page the target returned.
 // A newline in one of those fields used to start a new line of the brief, where
 // a leading '#' becomes a section — including a second, forged copy of the
 // untrusted-input boundary itself, which would move every following paragraph
@@ -35,7 +36,7 @@ func TestBriefFieldsCannotForgeSections(t *testing.T) {
 			FromFactIDs: []string{"f_premise"},
 		}},
 		Facts: []model.Fact{
-			{ID: "f_premise", Kind: "host", Status: "verified", Title: "10.0.0.5:8080", Summary: "Tomcat 可达。"},
+			{ID: "f_premise", Kind: "host", Title: "10.0.0.5:8080", Summary: "Tomcat 可达。"},
 		},
 		Runs: []model.Run{{ID: "r_x", IntentID: "in_x"}},
 	}

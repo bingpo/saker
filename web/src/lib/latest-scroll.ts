@@ -13,6 +13,10 @@ export function viewportAtLatest(viewport: HTMLElement | null, threshold = LATES
   return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= threshold
 }
 
+export function countNewRows(previous: ReadonlySet<string>, next: readonly string[]): number {
+  return next.reduce((total, key) => total + Number(!previous.has(key)), 0)
+}
+
 /**
  * Scroll only the viewport itself. `scrollIntoView` would also move ancestor
  * scroll containers and the page, which is wrong for a nested chat pane.
@@ -63,6 +67,10 @@ export function useLatestScroll<T extends HTMLElement>(
   resolveViewport: (node: T) => HTMLElement | null = sameViewport,
   /** Reuse a ref already owned by the caller (e.g. scroll-memory's root). */
   externalRef?: RefObject<T>,
+  /** Bounded streams can add rows while their window length stays constant. */
+  itemKeys?: readonly string[],
+  /** Observe content that can grow without appending a row. */
+  growingContent?: RefObject<HTMLElement>,
 ): LatestScroll<T> {
   const ownRef = useRef<T>(null)
   const ref = externalRef ?? ownRef
@@ -70,10 +78,7 @@ export function useLatestScroll<T extends HTMLElement>(
   const [unread, setUnread] = useState(0)
   const pinnedRef = useRef(true)
   const previousCount = useRef(itemCount)
-  // A smooth jump emits intermediate scroll events that look like the operator
-  // scrolling away; ignore them until the animation settles.
-  const jumpUntil = useRef(0)
-
+  const previousKeys = useRef(new Set(itemKeys))
   const resolve = useCallback(
     () => (ref.current ? resolveViewport(ref.current) : null),
     [resolveViewport],
@@ -82,7 +87,6 @@ export function useLatestScroll<T extends HTMLElement>(
   const jump = useCallback(() => {
     const viewport = resolve()
     if (!viewport) return
-    jumpUntil.current = Date.now() + 600
     pinnedRef.current = true
     setPinned(true)
     setUnread(0)
@@ -97,7 +101,6 @@ export function useLatestScroll<T extends HTMLElement>(
     const viewport = resolve()
     if (!viewport) return
     const update = () => {
-      if (Date.now() < jumpUntil.current) return
       const atLatest = viewportAtLatest(viewport)
       if (atLatest) {
         if (!pinnedRef.current) {
@@ -121,6 +124,7 @@ export function useLatestScroll<T extends HTMLElement>(
   // returns. The frame wait lets the browser lay the new rows out first.
   useLayoutEffect(() => {
     previousCount.current = itemCount
+    previousKeys.current = new Set(itemKeys)
     pinnedRef.current = true
     setPinned(true)
     setUnread(0)
@@ -140,8 +144,9 @@ export function useLatestScroll<T extends HTMLElement>(
 
   // Appends follow the bottom only while pinned; otherwise they count as unread.
   useLayoutEffect(() => {
-    const delta = itemCount - previousCount.current
+    const delta = itemKeys ? countNewRows(previousKeys.current, itemKeys) : itemCount - previousCount.current
     previousCount.current = itemCount
+    if (itemKeys) previousKeys.current = new Set(itemKeys)
     if (delta <= 0) return
     if (pinnedRef.current) {
       const viewport = resolve()
@@ -149,7 +154,19 @@ export function useLatestScroll<T extends HTMLElement>(
       return
     }
     setUnread((current) => current + delta)
-  }, [itemCount, resolve])
+  }, [itemCount, itemKeys, resolve])
+
+  useLayoutEffect(() => {
+    const content = growingContent?.current
+    const viewport = resolve()
+    if (!content || !viewport || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (pinnedRef.current) scrollViewportToLatest(viewport)
+    })
+    observer.observe(content)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [growingContent, resolve])
 
   return { ref, pinned, unread, jump }
 }

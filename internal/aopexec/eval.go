@@ -4,26 +4,31 @@ import (
 	"fmt"
 	"strings"
 
-	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/kksty/saker/internal/aop/pb"
+	types "github.com/kksty/saker/internal/aop/types"
 )
 
 // evalDetailExtensionURL is the harness evaluator's detail extension on status
-// events (state eval_start / eval_end / eval_error). saker decodes the five
-// declared fields by hand instead of linking the harness module just for this
-// message: the wire format is stable and the harness validates the real proto on
-// its side. An unknown or absent extension leaves the status event untouched,
-// which is what an older harness without evaluation detail looks like.
+// events (state eval_start / eval_end / eval_error). Saker decodes the vendored
+// generated cyber.agent.EvalDetail instead of a hand-written copy of the field
+// numbers, so a harness field change is caught by the vendoring gate. An unknown
+// or absent extension leaves the status event untouched, which is what an older
+// harness without evaluation detail looks like.
 const evalDetailExtensionURL = "type.googleapis.com/cyber.agent.EvalDetail"
+
+// evalStateEnd is the only state that means "the round was judged". eval_start
+// and eval_error carry progress or an error, never a verdict.
+const evalStateEnd = "eval_end"
 
 // evalDetail is the subset of cyber.agent.EvalDetail the run journal records.
 type evalDetail struct {
 	Round     int
 	MaxRounds int
 	// Pass is nil when the event carries no verdict (eval_start / eval_error).
-	// "Not judged" must not be recorded as "failed", so presence is tracked
-	// instead of defaulting the bool to false.
+	// "Not judged" must not be recorded as "failed", so presence is derived
+	// from the event state instead of defaulting the bool to false.
 	Pass   *bool
 	Reason string
 	Error  string
@@ -37,7 +42,7 @@ func findEvalDetail(ev *pb.Event) (evalDetail, bool) {
 		if ext == nil || ext.GetTypeUrl() != evalDetailExtensionURL {
 			continue
 		}
-		detail, err := decodeEvalDetail(ext.GetValue())
+		detail, err := decodeEvalDetail(ext.GetValue(), ev.GetStatus().GetState())
 		if err != nil {
 			return evalDetail{Error: "评估详情解码失败：" + err.Error()}, true
 		}
@@ -46,57 +51,26 @@ func findEvalDetail(ev *pb.Event) (evalDetail, bool) {
 	return evalDetail{}, false
 }
 
-// decodeEvalDetail parses cyber.agent.EvalDetail:
-//
-//	1 error (string), 2 max_rounds (uint32), 3 pass (bool),
-//	4 reason (string), 5 round (uint32).
-func decodeEvalDetail(raw []byte) (evalDetail, error) {
-	var out evalDetail
-	for len(raw) > 0 {
-		num, typ, n := protowire.ConsumeTag(raw)
-		if n < 0 {
-			return out, protowire.ParseError(n)
-		}
-		raw = raw[n:]
-		switch {
-		case num == 1 && typ == protowire.BytesType:
-			value, n := protowire.ConsumeString(raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			out.Error, raw = value, raw[n:]
-		case num == 2 && typ == protowire.VarintType:
-			value, n := protowire.ConsumeVarint(raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			out.MaxRounds, raw = int(value), raw[n:]
-		case num == 3 && typ == protowire.VarintType:
-			value, n := protowire.ConsumeVarint(raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			pass := value != 0
-			out.Pass, raw = &pass, raw[n:]
-		case num == 4 && typ == protowire.BytesType:
-			value, n := protowire.ConsumeString(raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			out.Reason, raw = value, raw[n:]
-		case num == 5 && typ == protowire.VarintType:
-			value, n := protowire.ConsumeVarint(raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			out.Round, raw = int(value), raw[n:]
-		default:
-			n := protowire.ConsumeFieldValue(num, typ, raw)
-			if n < 0 {
-				return out, protowire.ParseError(n)
-			}
-			raw = raw[n:]
-		}
+// decodeEvalDetail decodes the generated cyber.agent.EvalDetail. A proto3 bool
+// omits false on the wire, so field presence cannot mean "judged": an eval_end
+// state is the judged marker and its pass value (true or the omitted false) is
+// the verdict. eval_start / eval_error are never verdicts. Reading an absent
+// pass field as "not judged" journaled every failed round as unjudged and could
+// only ever report a 100% evaluator pass rate.
+func decodeEvalDetail(raw []byte, state string) (evalDetail, error) {
+	var decoded types.EvalDetail
+	if err := proto.Unmarshal(raw, &decoded); err != nil {
+		return evalDetail{}, err
+	}
+	out := evalDetail{
+		Round:     int(decoded.GetRound()),
+		MaxRounds: int(decoded.GetMaxRounds()),
+		Reason:    decoded.GetReason(),
+		Error:     decoded.GetError(),
+	}
+	if state == evalStateEnd {
+		pass := decoded.GetPass()
+		out.Pass = &pass
 	}
 	return out, nil
 }

@@ -41,7 +41,6 @@ func TestSettlementFailureDoesNotPublishCompletion(t *testing.T) {
 			callbacks := make(chan string, 3)
 			h.svc.o.WakeDecider = func(string) { wakes.Add(1) }
 			h.svc.o.AfterSettle = func(string, string, string) { callbacks <- "settled" }
-			h.svc.o.ReviewAfterRun = func(string, string) bool { callbacks <- "review"; return false }
 			h.svc.o.AfterProviderFailure = func(string, string, string, executor.Result) { callbacks <- "provider" }
 			h.svc.Finish(run.ID, in.ID, model.RunDone, "completed", executor.Result{}, 0)
 			got, _ := h.store.GetIntent(in.ID)
@@ -65,7 +64,7 @@ func TestSettlementFailureDoesNotPublishCompletion(t *testing.T) {
 				t.Fatalf("settlement could not recover: status=%s wakes=%d", got.Status, wakes.Load())
 			}
 			seen := map[string]bool{}
-			for range 3 {
+			for range 2 {
 				callback := waitChan(t, callbacks, "successful settlement callback")
 				if seen[callback] {
 					t.Fatalf("completion callback %s duplicated", callback)
@@ -112,32 +111,141 @@ func TestStaleFinishDoesNotRunProviderRecovery(t *testing.T) {
 	}
 }
 
-func TestDanglingExplicitCancellationRemainsHeldAfterRecovery(t *testing.T) {
-	for _, cause := range []string{model.CancelCauseOperator, model.CancelCauseStopLoss, model.CancelCauseWorkerKill, model.CancelCauseModelStall} {
-		t.Run(cause, func(t *testing.T) {
-			h := newHarness(t)
-			in := h.createIntent(t, "interrupted stop")
-			_, run, err := h.store.StartIntentRun(in.ID, "local", "", model.Run{})
-			if err != nil {
+// danglingRow is one row of the finish settlement table, built as a crash
+// leaves it: the run row is already terminal (2 minutes old), the intent still
+// says running.
+type danglingRow struct {
+	name      string
+	runStatus string
+	cause     string
+	exit      string
+	// fixture mutates the ledger after StartIntentRun: waits, stop stamps,
+	// action resolutions.
+	fixture func(t *testing.T, h *harness, in model.Intent, runID string)
+}
+
+// M2: the crash sweep must land the direction exactly where finish would have:
+// the mapping lives once, in SettleIntentForRun. Rows a-c of this table are the
+// regressions the hand-written mirror had — a registered wait destroyed as
+// done, a yielded turn mis-read as a stop, and a failure stripped of its
+// reason (which would auto-redispatch after a crash).
+func TestDanglingIntentsSettleLikeFinish(t *testing.T) {
+	rows := []danglingRow{
+		{name: "done clears the stop fields", runStatus: model.RunDone,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				if _, err := h.store.UpdateIntent(in.ID, func(i *model.Intent) {
+					i.StoppedBy, i.StoppedReason = model.StopActorWatchdog, "超时 5s"
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "done with an open wait keeps waiting", runStatus: model.RunDone,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				registerActionWait(t, h, in.ID, runID)
+			}},
+		{name: "operator wait yielded turn keeps waiting", runStatus: model.RunCanceled, cause: model.CancelCauseOperatorWait,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				if _, err := h.store.RegisterOperatorWait(in.ID, runID, model.OperatorWait{Request: "login"}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "action wait yielded turn keeps waiting", runStatus: model.RunCanceled, cause: model.CancelCauseActionWait,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				registerActionWait(t, h, in.ID, runID)
+			}},
+		{name: "failed keeps the failure and stays pending", runStatus: model.RunFailed, exit: "拨号失败"},
+		{name: "a stop stamped before the cancel parks whatever the cause says", runStatus: model.RunCanceled, cause: model.CancelCauseSteer,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				if _, err := h.store.UpdateIntent(in.ID, func(i *model.Intent) {
+					i.StoppedBy, i.StoppedReason = model.StopActorOperator, "操作员停测"
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "watchdog cancel keeps the watchdog stamp pending", runStatus: model.RunCanceled, cause: model.CancelCauseWatchdog,
+			fixture: func(t *testing.T, h *harness, in model.Intent, runID string) {
+				if _, err := h.store.UpdateIntent(in.ID, func(i *model.Intent) {
+					i.StoppedBy, i.StoppedReason = model.StopActorWatchdog, "守卫取消"
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "operator cause derives the actor and parks", runStatus: model.RunCanceled, cause: model.CancelCauseOperator},
+		{name: "park cause derives the actor and parks", runStatus: model.RunCanceled, cause: model.CancelCausePark},
+		{name: "worker kill cause derives the actor and parks", runStatus: model.RunCanceled, cause: model.CancelCauseWorkerKill},
+		{name: "model stall settles to a watchdog-stamped pending", runStatus: model.RunCanceled, cause: model.CancelCauseModelStall},
+		{name: "steer keeps the row pending and untouched", runStatus: model.RunCanceled, cause: model.CancelCauseSteer},
+		{name: "restart keeps the row pending and untouched", runStatus: model.RunCanceled, cause: model.CancelCauseRestart},
+		{name: "an unknown run status is recorded, never guessed", runStatus: "mystery"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			hReap := newDanglingFixture(t, row)
+			hDirect := newDanglingFixture(t, row)
+			hReap.svc.ReapDanglingIntents()
+			if _, err := hDirect.store.SettleIntentForRun(hDirect.intent.ID, hDirect.runID, row.runStatus, row.cause); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := h.store.RegisterOperatorWait(in.ID, run.ID, model.OperatorWait{Request: "obsolete wait"}); err != nil {
-				t.Fatal(err)
+			got, ok := hReap.store.GetIntent(hReap.intent.ID)
+			if !ok {
+				t.Fatal("reaped intent disappeared")
 			}
-			if _, err := h.store.UpdateRun(run.ID, func(r *model.Run) {
-				r.Status, r.CancelCause = model.RunCanceled, cause
-				ended := time.Now().Add(-2 * time.Minute)
-				r.EndedAt = &ended
-			}); err != nil {
-				t.Fatal(err)
+			want, ok := hDirect.store.GetIntent(hDirect.intent.ID)
+			if !ok {
+				t.Fatal("directly settled intent disappeared")
 			}
-			// The process died after persisting the canceled run, before intent
-			// settlement. Recovery must preserve the explicit stop's semantics.
-			h.svc.ReapDanglingIntents()
-			got, _ := h.store.GetIntent(in.ID)
-			if got.Status != model.StatusFailed || !got.Hold || got.Wait != nil || got.Attempts != 0 {
-				t.Fatalf("recovery lost explicit stop: status=%s hold=%v wait=%v attempts=%d", got.Status, got.Hold, got.Wait != nil, got.Attempts)
+			if got.Status != want.Status || got.StoppedBy != want.StoppedBy ||
+				got.StoppedReason != want.StoppedReason || got.Attempts != want.Attempts ||
+				got.ParkReason != want.ParkReason || got.ParkedAt != nil && want.ParkedAt == nil || got.ParkedAt == nil && want.ParkedAt != nil {
+				t.Fatalf("reaped = status:%s by:%q reason:%q attempts:%d park:%q at:%v; want status:%s by:%q reason:%q attempts:%d park:%q",
+					got.Status, got.StoppedBy, got.StoppedReason, got.Attempts, got.ParkReason, got.ParkedAt != nil,
+					want.Status, want.StoppedBy, want.StoppedReason, want.Attempts, want.ParkReason)
+			}
+			if (got.Wait == nil) != (want.Wait == nil) || (got.Wait != nil && got.Wait.WakePending != want.Wait.WakePending) {
+				t.Fatalf("wait mismatch: reaped=%+v want=%+v", got.Wait, want.Wait)
 			}
 		})
+	}
+}
+
+func newDanglingFixture(t *testing.T, row danglingRow) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.intent = h.createIntent(t, "dangling settle")
+	_, run, err := h.store.StartIntentRun(h.intent.ID, "local", "", model.Run{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.fixture != nil {
+		row.fixture(t, h, h.intent, run.ID)
+	}
+	ended := time.Now().Add(-2 * time.Minute)
+	if _, err := h.store.UpdateRun(run.ID, func(r *model.Run) {
+		r.Status = row.runStatus
+		if row.cause != "" {
+			r.CancelCause = row.cause
+		}
+		if row.exit != "" {
+			r.ExitReason = row.exit
+		}
+		r.EndedAt = &ended
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.runID = run.ID
+	t.Cleanup(func() { _ = h.store.Close() })
+	return h
+}
+
+// registerActionWait records one external action and a wait bound to it; the
+// action stays unresolved so the wait is still open when the run ends.
+func registerActionWait(t *testing.T, h *harness, intentID, runID string) {
+	t.Helper()
+	a, _, err := h.store.BeginAction(intentID, runID, "one", "operation one", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.RegisterWait(intentID, runID, model.Wait{Actions: []string{a.ID}}); err != nil {
+		t.Fatal(err)
 	}
 }

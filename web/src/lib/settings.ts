@@ -81,9 +81,7 @@ export function mergeProjectSettings(previous: ProjectSettingsDraft, incoming: P
  *  The brief and the constraint document are not settings any more — they are the
  *  `scope`/`constraints` documents, edited through PUT /api/documents/{kind} with
  *  a revision. The project endpoint rejects those two fields, so a stale caller
- *  could only fail; they are gone from this draft on purpose. Neither retired
- *  field rides along either: verify_auto (no review switch) and premise_policy
- *  (one fixed mode) are rejected by the server, so sending them would fail. */
+ *  could only fail; they are gone from this draft on purpose. */
 export function projectSettingsPatch(previous: ProjectSettingsDraft, draft: ProjectSettingsDraft) {
   const patch: { max_runs?: number | null; round_timeout?: string } = {}
   if (draft.max_runs !== previous.max_runs) patch.max_runs = draft.max_runs.trim() ? nonNegativeInteger(draft.max_runs, '项目并发') : null

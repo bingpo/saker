@@ -252,6 +252,10 @@ func TestExecutorCredentialReadsBattlefieldOnly(t *testing.T) {
 		{http.MethodPost, "/p/prj-1/api/messages"},
 		{http.MethodPut, "/p/prj-1/api/state"},
 		{http.MethodGet, "/p/prj-1/api/state"},
+		// The commander's own deadline is its planning state, like the note.
+		{http.MethodGet, "/p/prj-1/api/commander/deadline"},
+		{http.MethodPut, "/p/prj-1/api/commander/deadline"},
+		{http.MethodDelete, "/p/prj-1/api/commander/deadline"},
 		{http.MethodGet, "/p/prj-1/api/operator-requests"},
 		{http.MethodGet, "/p/prj-1/api/instructions"},
 		{http.MethodGet, "/p/prj-1/api/instructions/instruction_1"},

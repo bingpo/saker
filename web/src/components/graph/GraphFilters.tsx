@@ -567,7 +567,7 @@ export function GraphFilters({
 
             <label
               className="flex cursor-pointer items-center gap-2 text-[12px] text-ink-2 transition-colors hover:text-ink"
-              title="步骤 pill 右上角的原生 subagent 卫星点与“助×N”（父回合内临时助手，不登记 run/usage、不产生事实）"
+              title="显示 Subagent 节点、委派连线和旧运行的聚合标记"
             >
               <input
                 type="checkbox"
@@ -575,7 +575,7 @@ export function GraphFilters({
                 checked={filters.showHelpers !== false}
                 onChange={(e) => patch({ showHelpers: e.target.checked })}
               />
-              显示助手
+              显示 Subagent
             </label>
           </div>
         </details>

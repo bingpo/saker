@@ -27,15 +27,18 @@ func TestWithdrawFactKeepsTheRowAndBindsToTheClaimVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "withdrawn" || got.RetractedBy != "pt_in_1" || got.RetractedRunID != "r_1" ||
+	if !got.Withdrawn() || got.RetractedBy != "pt_in_1" || got.RetractedRunID != "r_1" ||
 		got.RetractionReason == "" || got.RetractedAt == nil || got.RetractedClaimVersion != f.ClaimVersion {
 		t.Fatalf("withdrawn fact = %+v", got)
+	}
+	if got.ClaimVersion != f.ClaimVersion || got.ClaimHash != f.ClaimHash {
+		t.Fatalf("withdrawal changed the claim: v%d %q", got.ClaimVersion, got.ClaimHash)
 	}
 	if _, ok := s.FactByID(f.ID); !ok {
 		t.Fatal("withdrawal removed the row")
 	}
-	if issue := model.PremiseIssue(got, model.PremiseVerifiedOnly); issue != "事实已撤回" {
-		t.Fatalf("premise issue = %q", issue)
+	if !got.Unusable() {
+		t.Fatalf("withdrawn fact still counts as usable: %+v", got)
 	}
 	if _, err := s.ReviewFact(model.Review{FactID: f.ID, Verdict: "needs_evidence", Notes: "补证据"}); err == nil ||
 		!strings.Contains(err.Error(), "已撤回") {
@@ -56,7 +59,7 @@ func TestWithdrawFactKeepsTheRowAndBindsToTheClaimVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if corrected.Status != "unverified" || corrected.ClaimVersion != f.ClaimVersion+1 ||
+	if corrected.Withdrawn() || corrected.ClaimVersion != f.ClaimVersion+1 ||
 		corrected.RetractedAt != nil || corrected.RetractedBy != "" || corrected.RetractionReason != "" ||
 		corrected.RetractedClaimVersion != 0 {
 		t.Fatalf("correction did not clear the withdrawal: %+v", corrected)

@@ -70,7 +70,7 @@ func (s *Server) authorizeRunRead(w http.ResponseWriter, r *http.Request, run mo
 	return true
 }
 
-// runHistory is GET /api/runs/{id}/history?after_cursor=&limit=. It relays the
+// runHistory is GET /api/runs/{id}/history?after_cursor=&limit=&session_id=. It relays the
 // host's canonical ListEvents page; the events are the host's proto JSON, kept
 // raw so a console renderer and an auditor see the same document.
 func (s *Server) runHistory(w http.ResponseWriter, r *http.Request) {
@@ -78,18 +78,28 @@ func (s *Server) runHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	query := r.URL.Query()
+	if expected := query.Get("session_id"); expected != "" && expected != run.SessionID {
+		writeRunHistorySessionChanged(w)
+		return
+	}
+	limit, _ := strconv.Atoi(query.Get("limit"))
 	if limit <= 0 {
 		limit = 100
 	}
 	if limit > 500 {
 		limit = 500
 	}
-	after := strings.TrimSpace(r.URL.Query().Get("after_cursor"))
+	after := strings.TrimSpace(query.Get("after_cursor"))
 	ctx, cancel := context.WithTimeout(r.Context(), 2*hostReadTimeout)
 	defer cancel()
 	base, token, _, _ := s.hostForNode(run.Node)
 	page, err := aop.New(base, token).Events(ctx, run.SessionID, after, limit)
+	current, exists := s.Store.GetRun(run.ID)
+	if !exists || current.Node != run.Node || current.SessionID != run.SessionID {
+		writeRunHistorySessionChanged(w)
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "读取宿主会话历史失败：" + s.redactSecrets(err.Error()),
@@ -108,6 +118,13 @@ func (s *Server) runHistory(w http.ResponseWriter, r *http.Request) {
 		"next_cursor": page.NextCursor,
 		"has_more":    page.NextCursor != "",
 		"source":      "aop.ListEvents",
+	})
+}
+
+func writeRunHistorySessionChanged(w http.ResponseWriter) {
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error": "运行的宿主会话已变更，请刷新运行后从第一页读取历史。",
+		"code":  "native_session_changed",
 	})
 }
 
@@ -169,6 +186,7 @@ func (s *Server) resetGoneSession(ctx context.Context, run model.Run) (string, s
 	if err := aopexec.AdoptSessionForResume(workDir, outcome.Current); err != nil {
 		return "", "ResetSession 已建立新会话，但写入会话标记失败：" + err.Error()
 	}
+	s.persistSessionPointer(run.ID, workDir)
 	return outcome.Current, ""
 }
 

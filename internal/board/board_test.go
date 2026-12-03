@@ -43,16 +43,17 @@ func TestContentDigestIgnoresRunsButNotFacts(t *testing.T) {
 	}
 }
 
-// A direction whose premise was rejected is dead work, not queued work: the
-// frontier says so before the decider proposes the same thing again (D52).
-func TestFrontierMarksRejectedAndMissingPremises(t *testing.T) {
+// The frontier names the mounted facts that no longer stand, so the decider
+// sees them before proposing the same thing again. Ready only says the
+// direction itself can start; the annotation is judgement input, not a refusal.
+func TestFrontierMarksWithdrawnAndMissingPremises(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	good, _ := st.AddFact(model.Fact{Kind: "service", Title: "10.0.0.5:8080"})
-	bad, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "被判不成立"})
-	if _, err := st.ReviewFact(model.Review{FactID: bad.ID, Verdict: "reject", Notes: "复现不了"}); err != nil {
+	bad, _ := st.AddFact(model.Fact{Kind: "vuln", Title: "被撤回的结论"})
+	if _, err := st.WithdrawFact(bad.ID, "operator", "", "fixture 撤回"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -66,16 +67,15 @@ func TestFrontierMarksRejectedAndMissingPremises(t *testing.T) {
 	if got := byID[ready.ID]; !got.Ready || len(got.Blocked) != 0 {
 		t.Fatalf("ready direction = %+v", got)
 	}
-	if got := byID[blocked.ID]; got.Ready || len(got.Blocked) != 2 {
+	if got := byID[blocked.ID]; len(got.Blocked) != 2 {
 		t.Fatalf("blocked direction = %+v", got)
 	}
 }
 
-// A verifier verdict is content, not bookkeeping: rejecting a fact must change
-// the digest, otherwise the "review" wake is skipped as "nothing changed" and
-// the decider never learns its premise died. The report is built from the same
-// digest, so the old report also has to go stale on a reject.
-func TestReviewVerdictChangesTheDigest(t *testing.T) {
+// A review is an append-only record beside a fact: it is not a ledger fact
+// change, so it must not wake the decider (no revision bump, no count change).
+// The report content watermark still moves — that is TestContentDigestSeesReviewRecords.
+func TestReviewRecordDoesNotWakeTheDecider(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +85,8 @@ func TestReviewVerdictChangesTheDigest(t *testing.T) {
 	if _, err := st.ReviewFact(model.Review{FactID: f.ID, Verdict: "reject", Notes: "复现不了"}); err != nil {
 		t.Fatal(err)
 	}
-	if after := Digest(Build(st, 20)); after == before {
-		t.Fatalf("a reject did not change the digest: %s", before)
+	if after := Digest(Build(st, 20)); after != before {
+		t.Fatalf("a review record woke the decider: %s → %s", before, after)
 	}
 }
 
@@ -95,7 +95,7 @@ func TestReviewVerdictChangesTheDigest(t *testing.T) {
 // rewritten, a ref added, or any edit to a row that had already fallen out of
 // the top-N. The commander was awake-able only when the board changed shape, not
 // when it changed meaning (D79). A doc edit below changes facts.total,
-// facts.with_evidence, facts.with_refs and facts.verified by zero, so only the
+// facts.with_evidence, facts.with_refs and facts.withdrawn by zero, so only the
 // ledger's write counter can make this test pass.
 func TestDigestCoversEditsNoCountCanSee(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
@@ -148,39 +148,44 @@ func TestDigestIgnoresLivePulse(t *testing.T) {
 	}
 }
 
-// A canceled direction is pending+Hold; the auto-dispatcher will never take it
-// and only an explicit retry clears Hold. The frontier must say so, or the
+// A stopped direction (operator stamp, watchdog stamp, or the last run's
+// failure) waits in pending; the scheduler will never take it and only an
+// explicit run/retry/continue clears the stop. The frontier must say so, or the
 // decider waits for a direction it has itself stopped.
-func TestHeldDirectionIsNotReady(t *testing.T) {
+func TestStoppedDirectionIsNotReady(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, _ := st.CreateIntent(model.Intent{Title: "被取消的意图"})
-	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) { i.Hold = true }); err != nil {
+	in, _ := st.CreateIntent(model.Intent{Title: "被停止的意图"})
+	if _, err := st.UpdateIntent(in.ID, func(i *model.Intent) {
+		i.StoppedBy, i.StoppedReason = model.StopActorOperator, "操作员停止"
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range Build(st, 20).Frontier {
 		if f.ID == in.ID && f.Ready {
-			t.Fatalf("held direction advertised as ready: %+v", f)
+			t.Fatalf("stopped direction advertised as ready: %+v", f)
 		}
 	}
 }
 
-// A failed direction is not queued work: auto-dispatch skips it and the hard
-// floor must not count it. A held (canceled) direction is also not dispatchable,
-// but it stays visible so the commander can retry it.
-func TestFailedAndHeldAreNotOpen(t *testing.T) {
+// A stopped pending direction is not queued work: the scheduler skips it, and
+// it is counted once in Pending and once in Stopped — it stays visible so the
+// commander can retry it. A parked direction is out of the working view.
+func TestStoppedPendingIsNotOpen(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed, _ := st.CreateIntent(model.Intent{Title: "失败的意图"})
-	if _, err := st.UpdateIntent(failed.ID, func(i *model.Intent) { i.Status = model.StatusFailed }); err != nil {
+	stopped, _ := st.CreateIntent(model.Intent{Title: "停止的意图"})
+	if _, err := st.UpdateIntent(stopped.ID, func(i *model.Intent) {
+		i.StoppedBy, i.StoppedReason = model.StopActorOperator, "操作员停止"
+	}); err != nil {
 		t.Fatal(err)
 	}
-	held, _ := st.CreateIntent(model.Intent{Title: "取消的意图"})
-	if _, err := st.UpdateIntent(held.ID, func(i *model.Intent) { i.Hold = true }); err != nil {
+	parked, _ := st.CreateIntent(model.Intent{Title: "停放的意图"})
+	if _, err := st.UpdateIntent(parked.ID, func(i *model.Intent) { i.Status = model.StatusParked }); err != nil {
 		t.Fatal(err)
 	}
 	pending, _ := st.CreateIntent(model.Intent{Title: "可派的意图"})
@@ -189,16 +194,19 @@ func TestFailedAndHeldAreNotOpen(t *testing.T) {
 	if len(v.Open) != 1 || v.Open[0].ID != pending.ID {
 		t.Fatalf("open = %+v", v.Open)
 	}
-	if len(v.Held) != 1 || v.Held[0].ID != held.ID {
-		t.Fatalf("held = %+v", v.Held)
+	if len(v.Stopped) != 1 || v.Stopped[0].ID != stopped.ID {
+		t.Fatalf("stopped = %+v", v.Stopped)
 	}
-	if v.Intents.Held != 1 || v.Intents.Failed != 1 {
+	if v.Intents.Stopped != 1 || v.Intents.Pending != 2 || v.Intents.Parked != 1 {
 		t.Fatalf("counts = %+v", v.Intents)
 	}
 	for _, f := range v.Frontier {
-		if f.ID == failed.ID && (f.Ready || f.Status != model.StatusFailed) {
-			t.Fatalf("failed frontier must be not-ready: %+v", f)
+		if f.ID == stopped.ID && (f.Ready || f.Status != model.StatusPending) {
+			t.Fatalf("stopped frontier must be not-ready pending: %+v", f)
 		}
+	}
+	if len(v.Frontier) != 2 {
+		t.Fatalf("frontier must exclude parked directions: %+v", v.Frontier)
 	}
 }
 
@@ -350,6 +358,13 @@ func TestBuildAttachesRunPulse(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.NoteEvent(run.ID, time.Now().Add(-7*time.Minute), "", "", "")
+	if _, err := st.UpdateRun(run.ID, func(r *model.Run) {
+		// A long bash command: the start event is the last thing heard, and the
+		// tool is still open. The pulse must say so next to the idle seconds.
+		r.OpenToolCalls = map[string]bool{"call-1": true}
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	v := Build(st, 20)
 	if len(v.Running) != 1 || v.Running[0].Pulse == nil {
@@ -357,6 +372,8 @@ func TestBuildAttachesRunPulse(t *testing.T) {
 	}
 	if p := v.Running[0].Pulse; p.Run != run.ID || p.IdleSeconds < 6*60 || !v.HasIdleRun(5*time.Minute) {
 		t.Fatalf("pulse = %+v", p)
+	} else if p.OpenTools != 1 {
+		t.Fatalf("pulse open tools = %d, want 1", p.OpenTools)
 	}
 }
 
@@ -404,9 +421,9 @@ func TestPulseCarriesLastMeaningfulEvent(t *testing.T) {
 	}
 }
 
-// A verdict changes what a report should say, so it must move the report
+// A review record changes what a report should say, so it must move the report
 // digest even though no count of facts changed (D27/D52).
-func TestContentDigestSeesReviewVerdicts(t *testing.T) {
+func TestContentDigestSeesReviewRecords(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -477,11 +494,11 @@ func TestBoardCountsPlaybooksSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The board counts the derived label, not the writer's declaration: a
-	// confirmed row is confirmed only while its sources are verified and carry
-	// evidence. Without a qualified source it counts as a candidate, exactly like
-	// the playbook list shows it. The evidence row is real: production only ever
-	// cites ids that ingest created (ledger/ingest.go:153-158), and the write gate
-	// refuses a pass that names a row nobody preserved.
+	// confirmed row is confirmed only while its sources are active (not
+	// withdrawn) and carry evidence. Without a qualified source it counts as a
+	// candidate, exactly like the playbook list shows it. The evidence row is
+	// real: production only ever cites ids that ingest created, and the read
+	// side requires the source to have original evidence.
 	proof, err := st.AddEvidence(model.Evidence{URI: "in_1/proof.txt", Name: "proof.txt"})
 	if err != nil {
 		t.Fatal(err)
@@ -490,12 +507,7 @@ func TestBoardCountsPlaybooksSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Verified is a verdict, not a writer's claim: record the pass the way
-	// production does instead of seeding the status.
-	if _, err := st.ReviewFact(model.Review{FactID: src.ID, Verdict: "pass"}); err != nil {
-		t.Fatal(err)
-	}
-	unverified, err := st.AddFact(model.Fact{Kind: "vuln", Title: "未核验来源"})
+	unbacked, err := st.AddFact(model.Fact{Kind: "vuln", Title: "来源无证据"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +517,7 @@ func TestBoardCountsPlaybooksSeparately(t *testing.T) {
 	if _, _, err := st.UpsertPlaybook(model.Playbook{Title: "候选", When: "y", Origin: model.PlaybookFromCommander, Status: model.PlaybookCandidate}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.UpsertPlaybook(model.Playbook{Title: "来源未核验的打法", When: "y2", Origin: model.PlaybookFromExecutor, Status: model.PlaybookConfirmed, FromFactIDs: []string{unverified.ID}}); err != nil {
+	if _, _, err := st.UpsertPlaybook(model.Playbook{Title: "来源无证据的打法", When: "y2", Origin: model.PlaybookFromExecutor, Status: model.PlaybookConfirmed, FromFactIDs: []string{unbacked.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.UpsertPlaybook(model.Playbook{Title: "退役", When: "z", Origin: model.PlaybookFromExecutor, Status: model.PlaybookRetired}); err != nil {
@@ -547,6 +559,12 @@ func TestWithdrawnFactsLeaveTheWorkBoard(t *testing.T) {
 	if b.Facts.Total != 1 {
 		t.Fatalf("board facts = %d, want only the kept row", b.Facts.Total)
 	}
+	// The withdrawn row is audit material: it leaves the work counts and the
+	// recent list, but the board still reports how many rows were withdrawn so
+	// the decider can see the usable fact base shrink.
+	if b.Facts.Withdrawn != 1 {
+		t.Fatalf("board withdrawn count = %d, want 1", b.Facts.Withdrawn)
+	}
 	for _, item := range b.RecentFacts {
 		if item.ID == probe.ID {
 			t.Fatalf("withdrawn fact still listed: %+v", item)
@@ -556,9 +574,8 @@ func TestWithdrawnFactsLeaveTheWorkBoard(t *testing.T) {
 		if item.ID != blocked.ID {
 			continue
 		}
-		if item.Ready {
-			t.Fatal("direction citing a withdrawn premise is ready")
-		}
+		// Ready only says the direction itself can start; the withdrawn mount is
+		// an annotation, not a start refusal.
 		if len(item.Blocked) != 1 || !strings.Contains(item.Blocked[0], "已撤回") {
 			t.Fatalf("blocked reason = %v, want 已撤回", item.Blocked)
 		}

@@ -70,14 +70,13 @@ type hubConfig struct {
 
 	// IOA tails the local host's IOA space and stores v1 application records
 	// for the console. It is read-only and optional (nil when not started).
-	IOA          *ioa.Observer
-	Timeout      time.Duration
-	MaxEvidence  int
-	Scope        string
-	Skills       []string
-	SkillsDir    string
-	ReportSkills []string
-	MaxRuns      int
+	IOA         *ioa.Observer
+	Timeout     time.Duration
+	MaxEvidence int
+	Scope       string
+	Skills      []string
+	SkillsDir   string
+	MaxRuns     int
 	// MaxWorkers caps live intent runs across all projects (0 = uncapped):
 	// the instance-wide counterpart of a per-project run cap (docs/17 §3.5).
 	MaxWorkers  int
@@ -89,13 +88,8 @@ type hubConfig struct {
 	// RoundTimeout bounds one commander round's wall clock (0 = unbounded): the
 	// wake loop serves rounds one at a time, so a round that never ends queues
 	// every decision behind it (D91).
-	RoundTimeout time.Duration
-	NoDecider    bool
-	// NoVerify starts every project with reviews closed: the verifier exists (so
-	// the operator can open reviews at runtime from the project page), but no
-	// review run can start and the prompt shows unverified facts with their text.
-	// It is a general operator setting, not an evaluation-only one.
-	NoVerify       bool
+	RoundTimeout   time.Duration
+	NoDecider      bool
 	DefaultProject string
 }
 
@@ -149,6 +143,7 @@ type hub struct {
 	ioaMu      sync.Mutex
 	ioaClients map[string]*ioa.Client
 	ioaSources map[string]*ioa.Observer
+	ioaChanges ioaChangeSignal
 
 	// modelLimits is what the last /api/models probe learned about each model's
 	// max_output_tokens. It exists so a saved max_tokens is clamped to what the
@@ -334,18 +329,6 @@ func (h *hub) attach(p *project.Project) *kit {
 	return k
 }
 
-// instanceReviewsDisabled is the instance default for the review switch: the
-// value saved in the instance settings, or the --no-verify boot flag when no
-// value was ever saved. It is read when a project attaches (boot, creation,
-// re-open) and reported to the console, so a project with no override and the
-// settings page never disagree about which default is in force.
-func (h *hub) instanceReviewsDisabled() bool {
-	if h.settings != nil {
-		return h.settings.RuntimeSettings().ReviewsDefaultDisabled(h.cfg.NoVerify)
-	}
-	return h.cfg.NoVerify
-}
-
 func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *kit {
 	// Each project gets its own context so a delete can stop its decider and
 	// watchers without touching its siblings. A hub built without a parent
@@ -358,13 +341,6 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	ctx, cancel := context.WithCancel(parent)
 
 	srv := api.New(p.Store, h.cfg.Nodes.Executor(h.cfg.Timeout), p.Dir, p.CaseDir)
-	if h.auxiliaryGate != nil {
-		// Premise reviews are auxiliary runs; let independent directions use
-		// the same operator-tuned capacity instead of one serial pump per
-		// project. The gate's Capacity is live, so a settings save changes it
-		// without rebuilding the pump.
-		srv.ReviewConcurrency = h.auxiliaryGate.Capacity
-	}
 	srv.Ctx = ctx
 	srv.Project = p
 	srv.SetPaused(paused)
@@ -407,22 +383,6 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	}
 	srv.SetContextWindow(h.modelContext())
 	srv.Timeout = h.cfg.Timeout
-	// The project's persisted switch wins over the instance default: a restart
-	// must not re-close a review the operator opened on the project page. With no
-	// stored value the instance default applies — the console's saved setting
-	// when it has one, else the --no-verify boot flag (see instanceReviewsDisabled).
-	reviewsDisabled := h.instanceReviewsDisabled()
-	if v, ok := p.ReviewsDisabledOf(); ok {
-		reviewsDisabled = v
-	}
-	srv.SetReviewsDisabled(reviewsDisabled)
-	srv.SetReviewBootDisabled(h.cfg.NoVerify)
-	if reviewsDisabled {
-		// Boot state only: the project page can open reviews again at runtime
-		// (POST /p/<id>/api/verifier/enable), which is why the switch is runtime
-		// state and not a "no verifier was built" fact.
-		srv.SetReviewsPaused(true)
-	}
 	srv.MaxRuns = h.cfg.MaxRuns
 	srv.MaxWorkers = h.cfg.MaxWorkers
 	srv.GlobalRunning = h.globalRunning
@@ -436,19 +396,25 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	// say is a host-side delivery: the harness already has the inbox, IOA is
 	// just its HTTP face. An audit-only or IOA-less host leaves this nil and
 	// the API returns 503 instead of pretending it can interrupt.
-	srv.Say = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool) (string, error) {
-		return h.say(ctx, p, in, sess, text, interrupt, "", false, nil)
+	srv.Say = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, meta api.DeliveryMeta) (string, error) {
+		return h.say(ctx, p, in, sess, text, interrupt, "", false, nil, "", meta)
 	}
 	// SayEvent carries the message's stable event id into the v1 envelope, so
 	// a retried delivery is deduped by identity instead of by retry count.
-	srv.SayEvent = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string) (string, error) {
-		return h.say(ctx, p, in, sess, text, interrupt, eventID, false, nil)
+	srv.SayEvent = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string, meta api.DeliveryMeta) (string, error) {
+		return h.say(ctx, p, in, sess, text, interrupt, eventID, false, nil, "", meta)
+	}
+	// SayEventReply adds the IOA reply edge (refs.messages) when the ledger can
+	// name the IOA record this message answers. The edge is transport metadata,
+	// so event-id dedupe and the v1 envelope are unchanged.
+	srv.SayEventReply = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID, replyTo string, meta api.DeliveryMeta) (string, error) {
+		return h.say(ctx, p, in, sess, text, interrupt, eventID, false, nil, replyTo, meta)
 	}
 	// A result message with a chain becomes a task.result record instead of a
 	// plain message: the chain is what lets the harness reject cycles and what
 	// the observer uses for cross-restart dedupe.
-	srv.SayResult = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text, eventID string, chain []string) (string, error) {
-		return h.say(ctx, p, in, sess, text, false, eventID, true, chain)
+	srv.SayResult = func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text, eventID string, chain []string, meta api.DeliveryMeta) (string, error) {
+		return h.say(ctx, p, in, sess, text, false, eventID, true, chain, "", meta)
 	}
 	srv.Skills = h.cfg.Skills
 	srv.SkillsDir = h.cfg.SkillsDir
@@ -466,13 +432,8 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 			return h.auxiliaryGate.Acquire(ctx)
 		}
 		vExec := srv.DefaultModelExecutor(h.cfg.Nodes.Executor(h.cfg.Timeout))
-		// The verifier is always built, even under --no-verify: --no-verify is only
-		// the boot state of the runtime review switch, so the operator can open
-		// reviews from the project page without restarting the instance. Nothing
-		// can run while the switch is closed (the endpoint, the pump, the fixed
-		// settlement phase and the prompt all read it).
+		// The verifier handles operator-initiated verification runs on demand.
 		vf := verifier.New(p.Store, vExec, p.CaseDir)
-		vf.Policy = p.PremisePolicyView
 		vf.ScopeFor = srv.Constraints
 		vf.Admit = admitAuxiliary
 		vf.Scope = srv.Constraints()
@@ -510,36 +471,17 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 			}
 			vf.ReleaseRead = h.cfg.Collab.RevokeRun
 		}
+		// Verifier is built for operator-triggered manual fact verification.
 		srv.Verifier = vf
-		// Reviews are fixed, not switched. Every project is verified_only, so a
-		// direction's own conclusions are reviewed in the settlement phase and
-		// the automatic pump exists only for facts a downstream direction cites
-		// as a necessary premise (reviewPolicy().RequiredOnly). SetAutoVerify(false)
-		// is therefore not a configuration read: it records that the optional
-		// broad pump — every reviewable fact, not just cited premises — stays off
-		// in production. Only tests enable that broad mode. The retired
-		// verify_auto manifest key is parsed and ignored (project.Project).
-		// Setting the broad pump off re-reads the effective switch and arms the
-		// durable candidate set: SetAutoVerify calls SchedulePendingReviews. The
-		// switch was applied above from the project's persisted value, so this is
-		// the one arm-at-attach point. A second guard here that read
-		// h.cfg.NoVerify was dead code — reverting it to the boot flag left every
-		// observation unchanged, because this call had already armed the queue from
-		// the effective value. The behaviour is pinned by a review run actually
-		// starting (hub_review_schedule_test.go), not by a boolean.
-		srv.SetAutoVerify(false)
 		srv.Reports = &report.Generator{
-			ScopeFor:        srv.ReportScope,
-			ReviewsDisabled: srv.ReviewsDisabled,
-			Policy:          p.PremisePolicyView,
-			Admit:           admitAuxiliary,
-			Store:           p.Store,
-			Exec:            srv.DefaultModelExecutor(h.cfg.Nodes.Executor(h.cfg.Timeout)),
-			CaseRoot:        p.CaseDir,
-			Scope:           srv.Constraints(),
-			Timeout:         h.cfg.Timeout,
-			Skills:          h.cfg.ReportSkills,
-			Track:           srv.TrackPurposeRun,
+			ScopeFor: srv.ReportScope,
+			Admit:    admitAuxiliary,
+			Store:    p.Store,
+			Exec:     srv.DefaultModelExecutor(h.cfg.Nodes.Executor(h.cfg.Timeout)),
+			CaseRoot: p.CaseDir,
+			Scope:    srv.Constraints(),
+			Timeout:  h.cfg.Timeout,
+			Track:    srv.TrackPurposeRun,
 			// The writing pass is journaled too; it is the most expensive step of
 			// delivery, so it deserves the same audit trail (D138).
 			Log: srv.OpenPurposeRunLog,
@@ -558,9 +500,19 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	}
 
 	// Every vuln fact is mirrored into the instance library the moment it is
-	// written (D34). The hook also fires on review, so a verdict reaches the
-	// library without a second path.
+	// written (D34). Reviews are append-only records that no longer touch the
+	// fact, so the same mirror runs from its own hook: a verdict still reaches
+	// the library without a second write path.
 	p.Store.OnFact(func(f model.Fact, uris []string) {
+		h.recordVuln(p, f, uris)
+	})
+	p.Store.OnReview(func(f model.Fact, _ model.Review) {
+		uris := make([]string, 0, len(f.EvidenceIDs))
+		for _, id := range f.EvidenceIDs {
+			if e, ok := p.Store.EvidenceByID(id); ok {
+				uris = append(uris, e.URI)
+			}
+		}
 		h.recordVuln(p, f, uris)
 	})
 	h.backfill(p)
@@ -570,6 +522,28 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	mux.HandleFunc("GET /{$}", web.Index())
 
 	k := &kit{proj: p, srv: srv, mux: mux, cancel: cancel}
+
+	// IOA-native mail that was saved while a participant had no live run rides
+	// that participant's next prompt. The closure binds this kit: participant
+	// identity is project-scoped, and the hub may carry observations from
+	// several hosts.
+	srv.NativeInbox = func(participant, after string) ([]api.NativeMessage, error) {
+		return h.nativeInbox(k, participant, after)
+	}
+	srv.NativeMessageLookup = func(id string) (api.NativeMessage, bool) {
+		return h.lookupNativeMessage(k, id)
+	}
+	// Send-time IOA writes resolve the recipient through this project's session
+	// markers and runs; a producer that switched off the ledger message service
+	// needs exactly one transport. Only wired when this instance has the IOA
+	// observer that makes the written record readable again (native inbox and
+	// console projection both read it); without it the producer keeps the ledger
+	// path instead of writing a record nobody can consume.
+	if h.cfg.IOA != nil {
+		srv.PostMessage = func(ctx context.Context, req api.PostMessageRequest) (string, error) {
+			return h.postMessage(ctx, k, req)
+		}
+	}
 
 	// One decider per project. It reads only its own ledger, so two
 	// engagements cannot see each other's facts or intents (D33). Post-handoff
@@ -592,7 +566,6 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 		r.Debounce = h.cfg.Debounce
 		r.Heartbeat = h.cfg.Heartbeat
 		r.RoundTimeout = h.commanderRoundTimeout(p)
-		r.ReviewsOff = srv.ReviewsDisabled
 		r.DispatchReady = func() error {
 			if h.cfg.Nodes == nil || h.cfg.Nodes.LocalID() == "" {
 				return errors.New("本机执行宿主未配置，无法派发")
@@ -692,7 +665,7 @@ func (h *hub) recordVuln(p *project.Project, f model.Fact, uris []string) {
 	kept, dropped := h.vulns.KeepEvidence(p.ID, p.CaseDir, uris)
 	in, _ := p.Store.GetIntent(f.IntentID)
 	// The library outlives the project, so it carries the proof mode and the
-	// latest verdict: after a delete there is no ledger left to ask (D105).
+	// latest review record: after a delete there is no ledger left to ask (D105).
 	// Reviews are newest first; an entry with no review is left nil rather than
 	// given an empty verdict.
 	var review *vulnlib.Review
@@ -706,22 +679,22 @@ func (h *hub) recordVuln(p *project.Project, f model.Fact, uris []string) {
 		}
 	}
 	_, err := h.vulns.Upsert(vulnlib.Entry{
-		ProjectID:  p.ID,
-		Project:    p.Name,
-		SourceID:   f.ID,
-		IntentID:   f.IntentID,
-		Intent:     in.Title,
-		Title:      f.Title,
-		Summary:    f.Summary,
-		Doc:        f.Doc,
-		Confidence: f.Confidence,
-		Severity:   f.Severity,
-		Proof:      f.Proof,
-		Status:     f.Status,
-		Review:     review,
-		Evidence:   kept,
-		Dropped:    dropped,
-		CreatedAt:  f.CreatedAt,
+		ProjectID:          p.ID,
+		Project:            p.Name,
+		SourceID:           f.ID,
+		IntentID:           f.IntentID,
+		Intent:             in.Title,
+		Title:              f.Title,
+		Summary:            f.Summary,
+		Doc:                f.Doc,
+		DeclaredConfidence: f.DeclaredConfidence,
+		Severity:           f.Severity,
+		Proof:              f.Proof,
+		Withdrawn:          f.Withdrawn(),
+		Review:             review,
+		Evidence:           kept,
+		Dropped:            dropped,
+		CreatedAt:          f.CreatedAt,
 	})
 	if err != nil {
 		log.Printf("vulnlib: 记录 %s 失败：%v", f.ID, err)
@@ -783,18 +756,33 @@ func (h *hub) scopeOf(p *project.Project) string {
 // say delivers one operator/commander message into the live AOP session of an
 // intent. It refuses a marker that points at another host or agent: sending the
 // note to the wrong machine is worse than failing loudly (D69).
-func (h *hub) say(ctx context.Context, p *project.Project, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string, taskResult bool, chain []string) (string, error) {
+//
+// replyTo, when set, is the IOA message id this note answers; it becomes the
+// record's refs.messages edge. The edge is optional metadata: the caller falls
+// back to a plain event when it cannot prove one. meta is the sender
+// attribution; the IOA record has no source session for a proxied message, so it
+// rides in the record's non-protocol content fields for the projection.
+func (h *hub) say(ctx context.Context, p *project.Project, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string, taskResult bool, chain []string, replyTo string, meta api.DeliveryMeta) (string, error) {
 	if h.cfg.Nodes == nil {
 		return "", api.ErrSayUnavailable
 	}
+	attribution := ioa.MessageAttribution{From: meta.From, Kind: meta.Kind, FactRefs: meta.FactRefs, InReplyTo: meta.InReplyTo}
+	// The envelope source is the sender participant's sentinel: without it a
+	// harness reply targets the IOA node id and never reaches the commander or
+	// operator. The display attribution in content is unchanged.
+	projectID := ""
+	if p != nil {
+		projectID = p.ID
+	}
+	attribution.Source = senderSource(meta.From, projectID)
 	// A result message with a chain is a task.result record; everything else is
 	// a v1 message event.
 	send := func(spec node.Spec) (string, error) {
 		client := h.ioaFor(spec)
 		if taskResult {
-			return client.SendResult(ctx, sess.Session, text, eventID, chain)
+			return client.SendResultAttributed(ctx, sess.Session, text, eventID, chain, attribution)
 		}
-		return client.SendEvent(ctx, sess.Session, text, interrupt, eventID)
+		return client.SendEventReplyAttributed(ctx, sess.Session, text, interrupt, eventID, replyTo, attribution)
 	}
 	nodeID := strings.TrimSpace(in.Node)
 	if nodeID == "" && h.cfg.Nodes != nil {
@@ -856,15 +844,17 @@ func (h *hub) modelName() string {
 
 // modelContext is the context budget the console measures live progress
 // against before the harness reports the model's resolved window: the active
-// harness profile's context_window, or the unknown-model default. Once a run
-// reports usage.detail.context_window, the run's own value wins (D80).
+// harness profile's context_window, or 0 when the profile does not name one.
+// 0 means unknown, never a guessed default: readers that need a percentage
+// render unknown instead of inventing pressure. Once a run reports
+// usage.detail.context_window, the run's own value wins (D80).
 func (h *hub) modelContext() int {
 	if h.settings != nil {
 		if n := h.settings.Effective().ContextWindow; n > 0 {
 			return n
 		}
 	}
-	return 128000
+	return 0
 }
 
 // defaultID is where "/" sends the browser.
@@ -1076,27 +1066,11 @@ func (h *hub) serveSettings(w http.ResponseWriter, r *http.Request) {
 type runtimeSettingsView struct {
 	AuxiliaryConcurrency    int `json:"auxiliary_concurrency"`
 	MaxAuxiliaryConcurrency int `json:"max_auxiliary_concurrency"`
-	// ReviewsDisabled is the instance default for the review switch: what a
-	// project with no override runs with. ReviewsDisabledStored says whether that
-	// value came from a saved setting or is still the --no-verify boot flag, so
-	// the console can label the switch truthfully instead of implying a save that
-	// never happened.
-	ReviewsDisabled       bool `json:"reviews_disabled"`
-	ReviewsDisabledStored bool `json:"reviews_disabled_stored"`
 }
 
 // serveRuntimeSettings edits the instance-level knobs that live outside the
-// harness profile (the review/report concurrency and the review default). It sits
-// on the operator surface, not under /p/<id>/: the gate is process-wide, so the
-// value is not a per-project setting. A PUT persists first and then resizes the
-// live gate; in-flight reviews keep their acquired slot, so the new bound applies
-// to new acquisitions without restarting the instance.
-//
-// The review default is read when a project attaches, not on every dispatch: a
-// PUT here changes what the next boot, creation or re-open inherits, and leaves
-// running projects on the switch they attached with. Changing a live project's
-// review state is the project page's own control — doing it here as a side effect
-// would cancel review runs on projects the operator never touched.
+// harness profile (auxiliary concurrency). It sits on the operator surface, not
+// under /p/<id>/: the gate is process-wide.
 func (h *hub) serveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 	if h.settings == nil || h.auxiliaryGate == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "运行时设置不可用：设置存储或并发闸门未初始化"})
@@ -1107,11 +1081,7 @@ func (h *hub) serveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, h.runtimeSettingsView())
 	case http.MethodPut:
 		var in struct {
-			// RawMessage keeps three cases apart per field: absent (keep the
-			// stored value), null (a 400 — neither setting has a third state to
-			// clear into), and a value to validate.
 			AuxiliaryConcurrency json.RawMessage `json:"auxiliary_concurrency"`
-			ReviewsDisabled      json.RawMessage `json:"reviews_disabled"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
@@ -1140,21 +1110,8 @@ func (h *hub) serveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 			next.AuxiliaryConcurrency = n
 			changed = true
 		}
-		if len(in.ReviewsDisabled) > 0 {
-			if strings.TrimSpace(string(in.ReviewsDisabled)) == "null" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reviews_disabled 不能是 null：要给 true 或 false"})
-				return
-			}
-			var b bool
-			if err := json.Unmarshal(in.ReviewsDisabled, &b); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reviews_disabled 必须是 true / false"})
-				return
-			}
-			next.ReviewsDisabled = &b
-			changed = true
-		}
 		if !changed {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少要修改的字段：auxiliary_concurrency / reviews_disabled"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少要修改的字段：auxiliary_concurrency"})
 			return
 		}
 		if err := next.Validate(); err != nil {
@@ -1165,8 +1122,6 @@ func (h *hub) serveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		// The gate pointer is stable (verifier/report closures capture it), so
-		// this resize is what makes the save live.
 		h.auxiliaryGate.SetCapacity(next.AuxiliaryConcurrency)
 		writeJSON(w, http.StatusOK, h.runtimeSettingsView())
 	default:
@@ -1178,12 +1133,9 @@ func (h *hub) serveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 // maximum a PUT may set.
 func (h *hub) runtimeSettingsView() runtimeSettingsView {
 	rt := h.settings.RuntimeSettings()
-	_, stored := rt.ReviewsDisabledOf()
 	return runtimeSettingsView{
 		AuxiliaryConcurrency:    rt.AuxiliaryConcurrency,
 		MaxAuxiliaryConcurrency: settings.MaxAuxiliaryConcurrency,
-		ReviewsDisabled:         rt.ReviewsDefaultDisabled(h.cfg.NoVerify),
-		ReviewsDisabledStored:   stored,
 	}
 }
 
@@ -1352,10 +1304,10 @@ func (h *hub) applyModelPath(m settings.Model, onlineFirst bool, restartReason s
 // applyModelState refreshes the live projections that do not need a restart:
 // every project's context budget and the commander's model label.
 func (h *hub) applyModelState(m settings.Model) {
+	// The profile may not name a window. Pass 0 through as unknown instead of
+	// inventing a default: the harness reports the resolved window with the
+	// first usage, and the console must show unknown until then.
 	cw := m.ContextWindow
-	if cw <= 0 {
-		cw = 128000
-	}
 	h.mu.RLock()
 	for _, k := range h.kits {
 		k.srv.SetContextWindow(cw)
@@ -1425,28 +1377,7 @@ func (h *hub) servePOCs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 GET"})
 		return
 	}
-	if h.pocs == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "POC 库未配置"})
-		return
-	}
-	// The library is thousands of templates. Search and paging happen here so
-	// opening the page does not ship/render the whole library: total is the
-	// whole library, matched is what q keeps (ignoring offset/limit). No
-	// parameters keeps the old whole-library response for callers that want it.
-	q := r.URL.Query().Get("q")
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit > 500 {
-		limit = 500
-	}
-	all := h.pocs.List()
-	page, matched := pocs.Page(all, q, offset, limit)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"dir":     h.pocs.Dir,
-		"pocs":    page,
-		"total":   len(all),
-		"matched": matched,
-	})
+	h.pocs.ServeCatalog(w, r)
 }
 
 func (h *hub) importPOCs(w http.ResponseWriter, r *http.Request) {
@@ -1454,31 +1385,7 @@ func (h *hub) importPOCs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 POST"})
 		return
 	}
-	if h.pocs == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "POC 库未配置"})
-		return
-	}
-	var req struct {
-		Path string `json:"path"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是 JSON"})
-		return
-	}
-	p := strings.TrimSpace(req.Path)
-	if p == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需要 path：模板文件或目录（相对 <data>）"})
-		return
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(h.cfg.DataDir, filepath.FromSlash(p))
-	}
-	res, err := h.pocs.Import(p)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
+	h.pocs.ServeImport(w, r, h.cfg.DataDir)
 }
 
 // serveKB is the instance-level offline library: world knowledge shared by
@@ -1582,6 +1489,10 @@ func (h *hub) serveProject(w http.ResponseWriter, r *http.Request) {
 		h.serveProjectIOA(w, r2, k)
 		return
 	}
+	if r2.URL.Path == "/api/ioa/stream" {
+		h.serveProjectIOAStream(w, r2, k)
+		return
+	}
 	k.mux.ServeHTTP(w, r2)
 }
 
@@ -1603,27 +1514,6 @@ type projectInfo struct {
 	// string like "15m"); empty means "inherit the instance --round-timeout"
 	// and "0" means unlimited (D91).
 	RoundTimeout string `json:"round_timeout,omitempty"`
-	// There is no verify_auto field here on purpose: the retired per-project
-	// review *policy* is fixed by the premise policy (verified_only), and a legacy
-	// manifest value is parsed and ignored rather than echoed back as if it did
-	// something. The review *switch* below is a different thing and is reported.
-	//
-	// PremisePolicy is the effective admission mode. It has exactly one value
-	// (verified_only); a legacy manifest that says standard or strict is migrated
-	// on load, so there is no instance value to inherit and nothing to choose.
-	PremisePolicy string `json:"premise_policy"`
-	// ReviewsDisabled is the effective switch: the project's own value when the
-	// operator set one, else the instance default.
-	ReviewsDisabled bool `json:"reviews_disabled"`
-	// ReviewsDisabledOverride is the project's own stored value, null when the
-	// project follows the instance default. Without it the console cannot tell
-	// "follows the instance (currently closed)" from "overridden closed" — both
-	// report ReviewsDisabled=true.
-	ReviewsDisabledOverride *bool `json:"reviews_disabled_override"`
-	// ReviewsCanceled is how many live review runs the request that produced this
-	// view canceled (0 elsewhere, omitted). A settings write that closes the
-	// switch reports it instead of letting the console claim nothing was running.
-	ReviewsCanceled int `json:"reviews_canceled,omitempty"`
 }
 
 func (h *hub) info(p *project.Project) projectInfo {
@@ -1639,20 +1529,7 @@ func (h *hub) info(p *project.Project) projectInfo {
 		Evidence:         len(db.Evidence),
 		MaxRunsEffective: h.cfg.MaxRuns,
 	}
-	out.ReviewsDisabled = h.instanceReviewsDisabled()
-	if v, ok := p.ReviewsDisabledOf(); ok {
-		out.ReviewsDisabled = v
-		out.ReviewsDisabledOverride = &v
-	}
-	// A running project reports the switch it actually runs with. The instance
-	// default is read at attach, so after the default changes the two can differ
-	// until the next attach; saying the config-level value here would make the
-	// console claim a switch that has not moved.
-	if k := h.kit(p.ID); k != nil && k.srv != nil {
-		out.ReviewsDisabled = k.srv.ReviewsDisabled()
-	}
 	out.RoundTimeout = p.RoundTimeoutRaw()
-	out.PremisePolicy = p.PremisePolicyView()
 	if v, ok := p.MaxRunsOverride(); ok {
 		out.MaxRuns = &v
 		out.MaxRunsEffective = v
@@ -1702,7 +1579,7 @@ type createProjectRequest struct {
 	// consoles; the current console sends only 起点 + 终点. Kept so
 	// programmatic callers keep working.
 	QuantifiedTarget string `json:"quantified_target"`
-	// The three dispatch/verification options a new project can carry.
+	// The three creation-time dispatch and round options a new project can carry.
 	// They exist so an operator sets them once, at creation, instead of
 	// creating, pausing, opening settings and resuming. Omitted fields
 	// write nothing: the project keeps the instance defaults exactly as
@@ -1714,10 +1591,9 @@ type createProjectRequest struct {
 	// not_started, so no watchdog sweep can turn the freshly written endpoint goal
 	// into a round the operator did not ask for. Absent keeps the historical live
 	// creation for programmatic callers that predate the field.
-	Start           *bool           `json:"start"`
-	ReviewsDisabled *bool           `json:"reviews_disabled"`
-	MaxRuns         json.RawMessage `json:"max_runs"`
-	RoundTimeout    *string         `json:"round_timeout"`
+	Start        *bool           `json:"start"`
+	MaxRuns      json.RawMessage `json:"max_runs"`
+	RoundTimeout *string         `json:"round_timeout"`
 }
 
 func (h *hub) serveProjects(w http.ResponseWriter, r *http.Request) {
@@ -1744,10 +1620,6 @@ func (h *hub) serveProjects(w http.ResponseWriter, r *http.Request) {
 			// The instance default for --round-timeout rides along so the
 			// per-project form can show "inherit …" instead of guessing.
 			"round_timeout_seconds": int(h.cfg.RoundTimeout / time.Second),
-			// The same for the review switch: a project with no override reviews
-			// exactly like this. The new-project form shows it next to 复核 and
-			// the project page uses it for "跟随实例（当前：开/关）".
-			"reviews_disabled_default": h.instanceReviewsDisabled(),
 		})
 	case http.MethodPost:
 		var req createProjectRequest
@@ -1829,12 +1701,7 @@ func (h *hub) serveProjects(w http.ResponseWriter, r *http.Request) {
 // restarted or re-armed for the first round to see them. An omitted option
 // writes nothing: "inherit the instance default" is the manifest's own zero
 // value, not a second stored copy of the instance flag.
-func (h *hub) applyCreateOptions(p *project.Project, reviewsDisabled *bool, maxRuns *int, roundTimeout *string) error {
-	if reviewsDisabled != nil {
-		if err := p.SetReviewsDisabled(*reviewsDisabled); err != nil {
-			return fmt.Errorf("reviews_disabled: %w", err)
-		}
-	}
+func (h *hub) applyCreateOptions(p *project.Project, maxRuns *int, roundTimeout *string) error {
 	if maxRuns != nil {
 		if err := h.mgr.SetMaxRuns(p.ID, maxRuns); err != nil {
 			return fmt.Errorf("max_runs: %w", err)
@@ -1873,24 +1740,17 @@ func (h *hub) commitCreatedProject(p *project.Project, commit func() error) erro
 }
 
 // applyCreateCommit writes everything a new project is created with besides the
-// manager's own manifest: the single admission mode, the operator's prose, the
-// dispatch options, the initial pause and the endpoint goal. Any failure is
-// returned so the whole creation can be rolled back instead of reporting a
-// project the operator did not get. Input was validated before Create, so a
-// failure here is a write.
+// manager's own manifest: the operator's prose, the dispatch options, the
+// initial pause and the endpoint goal. Any failure is returned so the whole
+// creation can be rolled back instead of reporting a project the operator did
+// not get. Input was validated before Create, so a failure here is a write.
 func (h *hub) applyCreateCommit(p *project.Project, req createProjectRequest, maxRuns *int) error {
-	// New engagements are always proof-first: the standard mode is legacy
-	// read-only for projects created before this rule and can only migrate
-	// to verified_only.
-	if _, err := p.SetPremisePolicy(project.PremisePolicyVerifiedOnly); err != nil {
-		return fmt.Errorf("premise_policy: %w", err)
-	}
 	if desc := strings.TrimSpace(req.Description); desc != "" {
 		if err := h.mgr.SetDescription(p.ID, desc); err != nil {
 			return fmt.Errorf("description: %w", err)
 		}
 	}
-	if err := h.applyCreateOptions(p, req.ReviewsDisabled, maxRuns, req.RoundTimeout); err != nil {
+	if err := h.applyCreateOptions(p, maxRuns, req.RoundTimeout); err != nil {
 		return err
 	}
 	// 只创建: the project and its charter are written, but nothing may run until
@@ -2183,21 +2043,13 @@ func (h *hub) importProject(w http.ResponseWriter, r *http.Request) {
 // optional: an omitted one keeps its value, so the concurrency form can save
 // without resending the scope (and vice versa). max_runs additionally accepts
 // null, which restores "inherit the instance --max-runs". Model selectors
-// are rejected; the external gateway owns model routing. premise_policy is not
-// editable here: there is one admission mode and the manifest is normalized to
-// it on load, so a write could only restate the current value.
+// are rejected; the external gateway owns model routing.
 func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Scope        *string         `json:"scope"`
 		Description  *string         `json:"description"`
 		MaxRuns      json.RawMessage `json:"max_runs"`
 		RoundTimeout *string         `json:"round_timeout"`
-		// ReviewsDisabled is the project's own review switch, three states told
-		// apart by the raw JSON: absent leaves it alone, null clears the override
-		// so the project follows the instance default again, true/false stores a
-		// value. A stored value is what the project page shows as "已覆盖"; the
-		// instance default stays visible in the runtime settings.
-		ReviewsDisabled json.RawMessage `json:"reviews_disabled"`
 		// Retired model selectors: parsed only so an old client gets a clear 400
 		// instead of having the field silently ignored by the external gateway.
 		WorkerProfile *string `json:"worker_profile"`
@@ -2205,12 +2057,8 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 		// Retired review switch: parsed only to reject it. Accepting it would
 		// store a value the console cannot show and dispatch ignores, which is
 		// exactly the "looks configurable, does nothing" state this endpoint used
-		// to have. Reviews are fixed by the premise policy.
+		// to have.
 		VerifyAuto json.RawMessage `json:"verify_auto"`
-		// Retired admission switch, same reason: one mode exists and the manifest
-		// is already normalized to it, so every write here was a no-op that looked
-		// like an operator decision.
-		PremisePolicy json.RawMessage `json:"premise_policy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是 JSON"})
@@ -2221,11 +2069,7 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if len(req.VerifyAuto) > 0 {
-		writeJSON(w, 400, map[string]any{"error": "verify_auto 已废弃：复核由前提政策 verified_only 固定，没有开关可设；请移除该字段"})
-		return
-	}
-	if len(req.PremisePolicy) > 0 {
-		writeJSON(w, 400, map[string]any{"error": "premise_policy 已固定为 verified_only：只有一个准入模式，没有可选项；请移除该字段"})
+		writeJSON(w, 400, map[string]any{"error": "verify_auto 已废弃：没有这个设置；请移除该字段"})
 		return
 	}
 	p := h.mgr.Get(id)
@@ -2251,21 +2095,6 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
-	// Three shapes for the review switch, all validated before anything is
-	// written: absent (leave it), null (clear the override), true/false (store it).
-	var reviewOverride *bool
-	reviewsSet := false
-	if len(req.ReviewsDisabled) > 0 {
-		reviewsSet = true
-		if strings.TrimSpace(string(req.ReviewsDisabled)) != "null" {
-			var b bool
-			if err := json.Unmarshal(req.ReviewsDisabled, &b); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reviews_disabled 必须是 true / false / null"})
-				return
-			}
-			reviewOverride = &b
-		}
-	}
 	// Scope and description are the project documents. Editing them here would
 	// bypass the document revision: a console holding an old revision could then
 	// overwrite a newer edit without a conflict. Creation still takes both (a new
@@ -2279,8 +2108,7 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	// A settings save and a delete end at the same manifest and the same kit:
 	// without this lock the save can write project.json into a directory the
-	// delete already removed, or re-arm the review pump of a runtime it already
-	// canceled. It is per project, so two different projects still save
+	// delete already removed. It is per project, so two different projects still save
 	// concurrently. TryLock, not Lock: a delete holds the project for its whole
 	// run (cancelling its runs, waiting for them to settle, removing the tree),
 	// and a save that queued behind it would leave the settings dialog spinning
@@ -2318,47 +2146,11 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
-	// The review switch is persisted and applied in one call: a settings write
-	// that closes reviews must cancel the reviews already running (their verdicts
-	// are gone) and one that opens them must re-arm the queue, exactly like the
-	// project page's own endpoints. Writing only the manifest would leave the
-	// project on the old switch until the next restart.
-	reviewsCanceled := 0
-	if reviewsSet {
-		if k := h.kit(id); k != nil {
-			canceled, err := k.srv.SetReviewsOverride(reviewOverride, h.instanceReviewsDisabled())
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{
-					"error": "保存复核开关失败：" + err.Error(),
-					"code":  "reviews_persist_failed",
-				})
-				return
-			}
-			reviewsCanceled = canceled
-		} else {
-			// Not attached yet: persist only, the next attach reads the manifest.
-			var err error
-			if reviewOverride == nil {
-				err = p.ClearReviewsDisabled()
-			} else {
-				err = p.SetReviewsDisabled(*reviewOverride)
-			}
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{
-					"error": "保存复核开关失败：" + err.Error(),
-					"code":  "reviews_persist_failed",
-				})
-				return
-			}
-		}
-	}
 	if k := h.kit(id); k != nil {
 		// Refresh the project briefing before the next dispatch.
 		k.srv.SetProjectSettings(h.scopeOf(k.proj), k.proj.DescriptionText())
-		// Nothing in this request changes the review mode or the admission mode:
-		// verify_auto and premise_policy are rejected above, so the review pump is
-		// neither reconfigured nor re-armed and no commander wake is owed. A
-		// settings edit that cannot affect either policy must not pretend to.
+		// Nothing in this request changes premise admission, so no commander
+		// wake is owed.
 		if k.dec != nil {
 			// The documents are not re-pushed here: the decider reads them from
 			// the same server every round, so there is no cached copy to refresh.
@@ -2384,9 +2176,7 @@ func (h *hub) updateProject(w http.ResponseWriter, r *http.Request, id string) {
 		})
 		return
 	}
-	out := h.info(cur)
-	out.ReviewsCanceled = reviewsCanceled
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, h.info(cur))
 }
 
 // parseMaxRuns decodes the optional cap: null clears the override, a
@@ -2463,7 +2253,7 @@ func (h *hub) deleteProject(w http.ResponseWriter, r *http.Request, id string) {
 	// A settings save writes the same manifest and pushes into the same kit.
 	// Hold the project's lifecycle lock for the whole delete so the two cannot
 	// interleave: without it the save can write project.json into a directory
-	// this call already removed or re-arm the review pump it just canceled.
+	// this call already removed.
 	// Different projects still delete concurrently, because the lock is per
 	// project; transferMu stays the cross-project queue for export/import.
 	unlock := p.LockLifecycle()
@@ -2578,7 +2368,7 @@ const drainSettleTimeout = 15 * time.Second
 
 // DrainAll is the process-stop wiring point for main.go's shutdown goroutine:
 //
-//  1. seal each project (closing gate + decider pause + review pump stop);
+//  1. seal each project (closing gate + decider pause);
 //  2. api.DrainRunning — deliver the shared evidence-wrap-up notice, wait the
 //     bounded window, then cancel whatever is still running with the restart
 //     cause;

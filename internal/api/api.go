@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kksty/saker/internal/aopexec"
 	"github.com/kksty/saker/internal/assets"
@@ -48,6 +49,51 @@ import (
 	"github.com/kksty/saker/internal/traffic"
 	"github.com/kksty/saker/internal/verifier"
 )
+
+// DeliveryMeta is the sender attribution every live transport seam carries.
+// From is the sender's participant id (operator, commander, an executor's
+// pt_<intent>, or the mechanical ledger) and Kind is the message semantics
+// (question/result/notice/...). The live IOA envelope has no source session for
+// a message Saker proxies, so this is the only place the receiving projection
+// can learn who spoke. Empty fields mean "unattributed", never a guess.
+type DeliveryMeta struct {
+	From string
+	Kind string
+	// FactRefs and InReplyTo are message content (cited fact ids and the
+	// application id this message answers), not ledger state. The live IOA
+	// record carries them so the projection and the receiving prompt read the
+	// same citation.
+	FactRefs  []string
+	InReplyTo string
+}
+
+// PostMessageRequest is one message written to IOA at send time. It carries only
+// participant identity and message content: the hub resolves the address itself
+// (live session or stable sentinel), so a producer cannot send to a session that
+// belongs to someone else by guessing an id.
+type PostMessageRequest struct {
+	// ToParticipantID is the recipient (commander, operator, or pt_<intent>).
+	ToParticipantID string
+	// From is the sender's participant id; it is the projection's only way to
+	// name the speaker of a message Saker proxies.
+	From string
+	// Kind is the message semantics (operator_request_resolved, notice, ...).
+	Kind string
+	// EventID is the stable application identity; a retry reuses it.
+	EventID string
+	// ReplyTo is the IOA message id this one answers, when the sender proved it.
+	ReplyTo string
+	// InReplyTo is the application id the sender quoted (the id the prompt
+	// showed), and FactRefs are cited fact ids. Both ride in the IOA content.
+	InReplyTo string
+	FactRefs  []string
+	// Chain marks a task result: the v1 protocol event becomes task.result and
+	// carries the delegation chain. A result needs a stable EventID.
+	Chain []string
+	// Interrupt asks the harness to stop the current model request.
+	Interrupt bool
+	Text      string
+}
 
 type Server struct {
 	Embedder retrieval.Embedder
@@ -91,7 +137,8 @@ type Server struct {
 	// across projects. Standalone servers use dispatchMu alone.
 	InstanceDispatch *sync.Mutex
 	// IdleTimeout cancels a run that has emitted no event for this long and
-	// holds its intent (the commander can retry). 0 disables the sweep.
+	// stamps its intent stopped (an explicit retry clears the stamp). 0
+	// disables the sweep.
 	IdleTimeout time.Duration
 	// ModelStallLimit is how many consecutive "empty assistant reply, then
 	// llm_request again, no tool call / turn end" cycles cancel a run with
@@ -116,14 +163,59 @@ type Server struct {
 	// Say injects text into a live AOP session. The hub wires it to the host's
 	// embedded IOA server; nil means this instance has no say channel (audit
 	// only, or a harness without IOA).
-	Say func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool) (string, error)
+	//
+	// Every seam carries DeliveryMeta: the sender's participant id and the
+	// message semantics. The live transport has no source session for a message
+	// Saker proxies, so without this the console could not tell operator,
+	// commander and executor apart; the hub writes them into the IOA record's
+	// non-protocol content fields and the projection reads them back.
+	Say func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, meta DeliveryMeta) (string, error)
 	// SayEvent is Say with the message's stable event id, which becomes the v1
 	// envelope id so a retried delivery is deduped by identity. Nil falls back
 	// to Say.
-	SayEvent func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string) (string, error)
+	SayEvent func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID string, meta DeliveryMeta) (string, error)
+	// SayEventReply is SayEvent with the IOA reply edge (refs.messages) pointing
+	// at the IOA message this event answers. The edge is transport metadata, not
+	// envelope identity, so event-id dedupe is unchanged. Nil falls back to
+	// SayEvent/Say: the text is delivered without the edge rather than not at
+	// all.
+	SayEventReply func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text string, interrupt bool, eventID, replyTo string, meta DeliveryMeta) (string, error)
 	// SayResult delivers a result as a v1 task.result event with its chain, when
 	// the message kind is result. Nil falls back to the plain message event.
-	SayResult func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text, eventID string, chain []string) (string, error)
+	SayResult func(ctx context.Context, in model.Intent, sess aopexec.SessionInfo, text, eventID string, chain []string, meta DeliveryMeta) (string, error)
+	// NativeInbox supplies the IOA-native messages addressed to one participant
+	// that the harness could not deliver when they were created (the target
+	// session had no live run). The hub projects them from IOA; the API only
+	// renders them and advances the per-participant cursor.
+	//
+	// Only status "saved" rows for this participant are returned, oldest first.
+	// after is the participant cursor: an empty value starts from the oldest
+	// retained record. nil means this instance has no IOA projection (bare test
+	// host or audit-only instance), so no native section is built.
+	NativeInbox func(participant, after string) ([]NativeMessage, error)
+	// NativeMessageLookup resolves one IOA-native message by the identity the
+	// prompt showed (the v1 envelope event id) or by its IOA transport id. Native
+	// mail has no ledger row, so the ledger alone cannot verify a reply's
+	// in_reply_to or render the quoted request; this seam lets the projection
+	// answer instead. nil means this instance has no IOA projection, and such a
+	// quote stays unverifiable (the write is refused) rather than accepted blind.
+	NativeMessageLookup func(id string) (NativeMessage, bool)
+	// PostMessage writes one message into IOA at send time, replacing the
+	// "ledger row + delivery worker" pair for producers that have completed the
+	// switch. The hub owns addressing: the participant's live session when one
+	// exists, its stable sentinel otherwise, so the same record serves live
+	// delivery, the console projection and the target's next prompt. EventID is
+	// the stable application identity (the IOA server dedupes a retried write on
+	// it). nil means this instance has no IOA projection; a producer that can
+	// fall back to the ledger message service must do so rather than drop the
+	// message.
+	PostMessage func(ctx context.Context, req PostMessageRequest) (string, error)
+	// ReplayTrackedSession probes the run's tracked host session at boot. It
+	// returns the folded Result of the run's turn, whether that turn has a
+	// terminal, the delivery cursor the probe reached, and an error. New wires
+	// the AOP implementation; nil keeps boot behavior (every orphan row goes to
+	// ReconcileAfterRestart). Tests inject a fake so no host is needed.
+	ReplayTrackedSession func(ctx context.Context, loc aopexec.SessionInfo) (executor.Result, bool, string, error)
 	// Ctx is the project's lifetime context. Report and verifier runs inherit
 	// it, so the same switch that stops the decider and the watchers on delete
 	// also reaches work that dispatch never started.
@@ -132,24 +224,13 @@ type Server struct {
 	Verifier *verifier.Verifier
 	// Reports writes the deliverable directory; nil disables it.
 	Reports *report.Generator
-	// POCs is the neutron template directory shared with the executor.
+	// POCs is the shared template file inventory and console catalog.
 	POCs *pocs.Store
 	// KBDir is the offline knowledge-base directory (entries/*.json). It is
 	// pointed at in the executor brief; the decider gets a read tool over the
 	// same entries.
 	KBDir string
 	KB    *kb.Library
-	// AutoVerify selects the broad review pump: every reviewable fact, not only
-	// the premises a downstream direction cites. It is not an operator setting —
-	// reviews are fixed by the premise policy, so every production hub passes
-	// false and the pump serves required candidates only; tests turn it on to
-	// exercise the broad path. The retired verify_auto key never reaches here.
-	AutoVerify bool
-	// ReviewConcurrency is how many directions may have an automatic premise
-	// review in flight at once. The hub wires it to the auxiliary-concurrency
-	// gate; nil/<=0 keeps the historical serial pump. One direction is still
-	// reviewed serially, so its cursor and cooldown remain per-direction.
-	ReviewConcurrency func() int
 	// ArsenalDirs are the arsenal roots ("<dir>/bin" + manifest.json) this
 	// instance reports. Empty means instance + user defaults (tools.go).
 	ArsenalDirs []string
@@ -258,30 +339,6 @@ type Server struct {
 	// this only keeps two pumps from scanning the same queue and logging the
 	// same capacity errors.
 	pumpMu sync.Mutex
-	// reviewsPaused is the review kill switch, independent of the project pause
-	// (D124/D137): an operator can stop reviews without resuming the commander,
-	// or keep reviewing while the engagement is paused.
-	reviewsPaused atomic.Bool
-	// verifyDisabled is the runtime review switch: no review run can start, so no
-	// verdict can ever arrive. It starts as --no-verify at boot, but the operator
-	// can open and close it per project at runtime (POST /api/verifier/disable and
-	// /api/verifier/enable), which is why it is atomic rather than a boot-time
-	// field. It is deliberately distinct from reviewsPaused (a temporary pause):
-	// only this state relaxes premise admission and shows unverified text, because
-	// a pause is reversible and a direction dispatched under it would otherwise be
-	// frozen without the review it was promised.
-	verifyDisabled atomic.Bool
-	// reviewBootDisabled is the instance's boot value (--no-verify), kept apart
-	// from the runtime switch: the project may close or open reviews later, and
-	// an export has to be able to say both "how it was started" and "how it stood
-	// when the archive was written". It never changes at runtime.
-	reviewBootDisabled bool
-	// reviewPhases tracks the fixed-review phases currently running, keyed by
-	// intent id. A review pause suspends the phase (it must not publish a
-	// verdict), and resuming re-arms the directions that were left in reviewing;
-	// this registry is what keeps a resume from starting a second phase on a
-	// direction whose goroutine is still alive.
-	reviewPhases sync.Map
 	// recent records the successful ledger mutations made through the API
 	// (intent/steer/say/park/cancel/retry/complete/playbook). A commander round
 	// takes the ones recorded while it ran, so the console shows what actually
@@ -302,32 +359,24 @@ type Server struct {
 	// encoder. journalsMu guards the map only, never the Encode call.
 	journalsMu sync.Mutex
 	journals   map[string]*runJournal
+	// observations is the one durable-projection consumer per settled run
+	// (observation.go). The map value cancels it; the mutex only guards the map.
+	obsMu        sync.Mutex
+	observations map[string]context.CancelFunc
 	// verifyBatchMu guards verifyBatch: a project runs at most one batch review
-	// at a time, so a second click cannot double the token bill (D100).
-	verifyBatchMu     sync.Mutex
-	verifyBatch       bool
-	autoReviewMu      sync.RWMutex
-	reviewPumpMu      sync.Mutex
-	reviewPumpRunning bool
-	reviewPumpEpoch   uint64
-	reviewPumpDue     map[string]time.Time
-	reviewPumpWake    chan struct{}
-	reviewPumpCancel  context.CancelFunc
-	// reviewPassMu guards reviewPasses: one automatic review pass per direction
-	// at a time. The pump already keeps one pass per direction in flight, but the
-	// pass is reachable directly too (a wake racing the pump, a test), and its
-	// cursor is a read-modify-write. Two passes would interleave cursor updates
-	// and leave a candidate neither of them reviewed — the starvation the cursor
-	// exists to prevent. The lock makes the single-writer claim structural
-	// instead of a property of the caller (auto_verify.go).
-	reviewPassMu sync.Mutex
-	reviewPasses map[string]*sync.Mutex
+	// at a time, so a second click cannot double the token bill.
+	verifyBatchMu sync.Mutex
+	verifyBatch   bool
 	// slimRetryMu guards slimRetryFor: the one automatic context-limit recovery
 	// hands "build the degraded brief" to the next dispatch of this direction.
 	// In-process only: the retry starts in the same process right after the
 	// failed run settles (context_limit.go).
 	slimRetryMu  sync.Mutex
 	slimRetryFor map[string]bool
+	// reserved holds the in-process preparation windows of explicit retries,
+	// continues and handoffs (reserve.go). The scheduler, auto-resume and
+	// redispatch skip a reserved direction.
+	reserved intentReservations
 }
 
 // runWarningEvent is the synthetic journal line for one handoff warning. It uses
@@ -366,9 +415,9 @@ func configuredModelStallLimit() int {
 
 // modelStallWarning is the structured warning a stall writes onto an intent run.
 // It is operator-facing advice, not a task verdict: the run is canceled because
-// it made no progress, and the direction is held for an explicit retry.
+// it made no progress, and the direction waits for an explicit retry.
 const modelStallWarning = "模型连续空回复（model_stall）：本轮被看门狗取消（模型多次只回空内容、随后又请求 LLM，却没有工具调用/回合结束）。" +
-	"意图已置 failed+Hold，不会自动重派；建议检查外部模型网关及工具调用响应，再用 retry 显式重试。"
+	"意图已停止自动派发，不会自动重派；建议检查外部模型网关及工具调用响应，再用 retry 显式重试。"
 
 // purposeStallWarning is modelStallWarning for a purpose run (commander,
 // verifier, report). Those runs have no intent to hold, so the warning must not
@@ -448,11 +497,11 @@ func (s *Server) newRunStallDetector() *modelStallDetector {
 
 // noteModelStall is the liveness stop for one run: record the structured
 // warning on the run (flushed to the journal as kind=warning at settle), then
-// cancel it with the model_stall cause. finish() holds the intent as
-// failed+Hold, so the pump cannot immediately re-dispatch the same stalled
-// direction; a human/decision retry is the explicit way back. A purpose run
-// (commander/verifier/report) has no intent to hold, so it gets the variant that
-// does not claim a direction was (D108).
+// cancel it with the model_stall cause. Settlement stamps the intent as
+// watchdog-stopped pending, so the pump and auto-resume cannot immediately
+// re-dispatch the same stalled direction; a human/decision retry is the
+// explicit way back. A purpose run (commander/verifier/report) has no intent to
+// stamp, so it gets the variant that does not claim a direction was (D108).
 //
 // It does not touch project state and does not judge the task: it says "no
 // progress", never "the task failed" (docs/17 §3.6, AGENTS.md §1).
@@ -477,15 +526,14 @@ func (s *Server) SetContextWindow(n int) {
 	s.contextWindow.Store(int64(n))
 }
 
-// ModelContext is the context budget used before the harness reports the
-// model's real window. The harness resolves it (usage.detail.context_window)
-// and the run records that; this value is only the fallback for a profile left
-// on "auto" and for the console before the first report (D80).
+// ModelContext is the context budget the settings page resolved, or 0 when it
+// is unknown (a profile left on "auto" before the harness reports one). The
+// harness owns window resolution and reports it as usage.detail.context_window;
+// Saker records that per run. 0 is the honest value for "not reported yet", not
+// a guess at 128000: readers that need a percentage must render unknown instead
+// of dividing by an invented window (D80/D152).
 func (s *Server) ModelContext() int {
-	if n := int(s.contextWindow.Load()); n > 0 {
-		return n
-	}
-	return 128000
+	return int(s.contextWindow.Load())
 }
 
 func New(st *store.Store, ex executor.Executor, dataDir, caseRoot string) *Server {
@@ -520,6 +568,10 @@ func New(st *store.Store, ex executor.Executor, dataDir, caseRoot string) *Serve
 	}
 	s.Embedder = configuredEmbedder()
 	s.Lifecycle = newLifecycle(s, st)
+	// Boot-time reattachment reads the host timeline of a run that a previous
+	// process left recorded as running; New wires it so a real instance always
+	// tries, while a bare test server can replace it.
+	s.ReplayTrackedSession = s.probeTrackedSession
 	s.agentMux = http.NewServeMux()
 	s.registerAgent(s.agentMux)
 	return s
@@ -537,10 +589,9 @@ func newLifecycle(s *Server, st *store.Store) *lifecycle.Service {
 	return lifecycle.New(lifecycle.Options{
 		Store: st,
 		Gates: lifecycle.Gates{
-			Closing:       &s.closing,
-			Paused:        &s.paused,
-			Deleting:      &s.deleting,
-			ReviewsPaused: &s.reviewsPaused,
+			Closing:  &s.closing,
+			Paused:   &s.paused,
+			Deleting: &s.deleting,
 		},
 		InstanceDispatch:   func() *sync.Mutex { return s.InstanceDispatch },
 		ProjectLimit:       s.maxRunsLimit,
@@ -552,9 +603,8 @@ func newLifecycle(s *Server, st *store.Store) *lifecycle.Service {
 			}
 			return s.GlobalRunning()
 		},
-		BlockedPremises: s.blockedPremises,
-		PlanRun:         s.planRun,
-		Dispatch:        s.dispatch,
+		PlanRun:  s.planRun,
+		Dispatch: s.dispatch,
 		RevokeRun: func(runID string) {
 			if s.Collab != nil {
 				s.Collab.RevokeRun(runID)
@@ -566,7 +616,6 @@ func newLifecycle(s *Server, st *store.Store) *lifecycle.Service {
 		WakeDecider: func(reason string) {
 			s.wakeCommanderIfNeeded(reason)
 		},
-		ReviewAfterRun:       s.reviewAfterRun,
 		AfterProviderFailure: s.afterProviderFailure,
 		Pump:                 s.pump,
 		PauseDecider: func(reason string) {
@@ -584,16 +633,6 @@ func newLifecycle(s *Server, st *store.Store) *lifecycle.Service {
 
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/intents/{id}/context", s.updateTaskContext)
-	// Proposals: executors suggest a next intent, the commander/operator decides,
-	// dispatch starts the run (proposal.go). An approved proposal is not a run.
-	mux.HandleFunc("POST /api/proposals", s.createProposal)
-	mux.HandleFunc("GET /api/proposals", s.listProposals)
-	mux.HandleFunc("GET /api/proposals/{id}", s.getProposal)
-	mux.HandleFunc("GET /api/proposals/{id}/related", s.relatedProposalIntents)
-	mux.HandleFunc("POST /api/proposals/{id}/withdraw", s.withdrawProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/approve", s.approveProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/reject", s.rejectProposal)
-	mux.HandleFunc("POST /api/proposals/{id}/dispatch", s.dispatchProposal)
 	mux.HandleFunc("GET /api/instructions", s.listInstructions)
 	mux.HandleFunc("POST /api/instructions", s.createInstruction)
 	mux.HandleFunc("GET /api/instructions/{id}", s.getInstruction)
@@ -623,6 +662,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/operator-requests/{id}", s.updateOperatorRequest)
 	mux.HandleFunc("POST /api/operator-requests/{id}/resolve", s.resolveOperatorRequest)
 	mux.HandleFunc("POST /api/operator-requests/{id}/request-details", s.requestOperatorDetails)
+	mux.HandleFunc("GET /api/commander/deadline", s.getCommanderDeadline)
+	mux.HandleFunc("PUT /api/commander/deadline", s.setCommanderDeadline)
+	mux.HandleFunc("DELETE /api/commander/deadline", s.clearCommanderDeadline)
 	mux.HandleFunc("POST /api/intents/{id}/operator", s.requestOperator)
 	mux.HandleFunc("POST /api/intents/{id}/operator/complete", s.completeOperator)
 	mux.HandleFunc("GET /api/nodes", s.listNodes)
@@ -648,7 +690,6 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/intents/{id}/steer", s.steerIntent)
 	mux.HandleFunc("POST /api/intents/{id}/say", s.sayIntent)
 	mux.HandleFunc("POST /api/intents/{id}/park", s.parkIntent)
-	mux.HandleFunc("POST /api/intents/{id}/cancel", s.cancelIntent)
 	mux.HandleFunc("POST /api/intents/{id}/retry", s.retryIntent)
 	mux.HandleFunc("GET /api/intents/{id}/retry-preview", s.retryPreview)
 	mux.HandleFunc("POST /api/intents/{id}/reopen", s.reopenIntent)
@@ -682,20 +723,11 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/playbooks/{id}/kb-candidate", s.nominatePlaybookKB)
 	mux.HandleFunc("POST /api/playbooks/nominate", s.nominatePlaybook)
 	mux.HandleFunc("POST /api/playbooks/{id}/retire", s.retirePlaybook)
-	mux.HandleFunc("POST /api/facts/{id}/verify", s.verifyFact)
-	// The operator's "review everything before the report" path: one batch,
-	// serial, so it does not compete with itself for the node (D100).
+	// Reviews are optional operator-run independent checks. They append a record
+	// (who, when, which assertion version, verdict, notes); they never change the
+	// fact and never wake a direction.
 	mux.HandleFunc("POST /api/facts/verify-pending", s.verifyPendingFacts)
-	// The review switch is independent of the project pause (D137): it stops or
-	// permits verifier runs without touching commander or executor dispatch.
-	mux.HandleFunc("GET /api/verifier", s.verifierStatus)
-	mux.HandleFunc("POST /api/verifier/pause", s.verifierPause)
-	mux.HandleFunc("POST /api/verifier/resume", s.verifierResume)
-	// The runtime review switch (--no-verify is only its boot state): closing it
-	// cancels live reviews and hides the unverified-text gate; opening it re-arms
-	// the pending candidates and the suspended fixed phases.
-	mux.HandleFunc("POST /api/verifier/disable", s.verifierDisable)
-	mux.HandleFunc("POST /api/verifier/enable", s.verifierEnable)
+	mux.HandleFunc("POST /api/facts/{id}/verify", s.verifyFact)
 	mux.HandleFunc("POST /api/facts/{id}/review", s.reviewFact)
 	// Withdrawal is a state change, not a delete: the authoring direction or the
 	// operator says the record should not stand, and the ledger keeps it for
@@ -749,29 +781,18 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/project/append-goal", s.appendGoalAndContinue)
 	mux.HandleFunc("GET /api/decisions", s.listDecisions)
 	mux.HandleFunc("GET /api/runs", s.listRuns)
-	mux.HandleFunc("GET /api/messages", s.listMessages)
-	mux.HandleFunc("GET /api/operator-messages", s.operatorMessages)
-	mux.HandleFunc("POST /api/operator-messages/seen", s.operatorMessagesSeen)
 	// Operator scope is the operator's own append-only record (authorization /
-	// stop) plus the read-only consumption observation; both are operator-only
-	// and answered 404 to any harness session (new file operator_scope.go).
-	// Operator-only read surfaces with no console client: the new console never
-	// calls them (web/src mentions operator-scope only in a comment; history has
-	// no call for operator-consumption), they exist for a direct operator/curl
-	// read. Kept deliberately — see sweep-2. If a console screen is ever added,
-	// drop this note.
+	// stop). It is operator-only and answered 404 to any harness session
+	// (new file operator_scope.go).
 	mux.HandleFunc("GET /api/operator-scope", s.operatorScopeList)
 	mux.HandleFunc("POST /api/operator-scope", s.operatorScopeCreate)
-	mux.HandleFunc("GET /api/operator-consumption", s.operatorConsumption)
 	mux.HandleFunc("POST /api/messages", s.agentSendMessage)
-	mux.HandleFunc("POST /api/messages/{id}/retract", s.retractMessage)
 	mux.HandleFunc("GET /api/participants", s.listParticipants)
 	// Peer policy: the operator's message-authorization rules (default open,
 	// allowlist restricts who may message whom). Participant reads are on the
 	// agent mux; this is the console's edit/read surface.
 	mux.HandleFunc("GET /api/peers", s.getPeerPolicy)
 	mux.HandleFunc("PUT /api/peers", s.updatePeerPolicy)
-	mux.HandleFunc("GET /api/premise-policy", s.getPremisePolicy)
 	// Spawn/workers/kill for the operator. Same implementation as the participant
 	// routes (workers.go), operator identity and whole-project visibility.
 	mux.HandleFunc("GET /api/workers", s.consoleWorkers)
@@ -789,7 +810,6 @@ func (s *Server) Register(mux *http.ServeMux) {
 	s.registerActions(mux)
 	s.registerResourceRoutes(mux)
 	s.registerFocusRoutes(mux)
-	s.registerCommunicationRoutes(mux)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "executor": s.Exec.Name()})
 	})
@@ -805,6 +825,7 @@ type createIntentReq struct {
 	Description        string   `json:"description"`
 	Doc                string   `json:"doc"`
 	Eval               string   `json:"eval"`
+	EvalRounds         string   `json:"eval_rounds"`
 	MaxTurns           int      `json:"max_turns"`
 	FromFactIDs        []string `json:"from_fact_ids"`
 	Skills             []string `json:"skills"`
@@ -813,6 +834,38 @@ type createIntentReq struct {
 	// Profile is retired (the external gateway owns model routing). It is still
 	// parsed so an old client gets an explicit 400 instead of a silent default.
 	Profile string `json:"profile"`
+}
+
+// maxEvalRoundsRunes bounds the evaluator pacing spec. It is prose (or a
+// number) the harness hands its evaluator as a "keep going" judgement, not a
+// program; 500 runes is far beyond any useful pacing sentence and stops a
+// runaway field from riding every evaluation round.
+const maxEvalRoundsRunes = 500
+
+// checkEvalRounds trims the pacing spec and reports whether it fits the cap.
+func checkEvalRounds(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(trimmed) > maxEvalRoundsRunes {
+		return trimmed, false
+	}
+	return trimmed, true
+}
+
+// unmountableFactRef names the first mounted fact an intent may not cite:
+// absent from the ledger, or withdrawn at its current assertion. Every other
+// recorded fact — a note or a conclusion alike — mounts. Dispatch does not
+// re-check.
+func unmountableFactRef(st *store.Store, ids []string) (id, code, message string) {
+	for _, id := range ids {
+		f, ok := st.FactByID(id)
+		if !ok {
+			return id, "fact_ref_missing", "引用的事实不存在：" + id
+		}
+		if f.Withdrawn() {
+			return id, "fact_ref_unusable", fmt.Sprintf("引用的事实 %s 已撤回（断言 v%d），不能挂载", id, f.ClaimVersion)
+		}
+	}
+	return "", "", ""
 }
 
 func (s *Server) createIntent(w http.ResponseWriter, r *http.Request) {
@@ -830,6 +883,12 @@ func (s *Server) createIntent(w http.ResponseWriter, r *http.Request) {
 	if req.Title == "" {
 		req.Title = firstLine(req.Description)
 	}
+	evalRounds, ok := checkEvalRounds(req.EvalRounds)
+	if !ok {
+		writeErr(w, 400, fmt.Sprintf("eval_rounds 超过 %d 个字符：它是给评估器的节奏口径，不是第二份说明", maxEvalRoundsRunes))
+		return
+	}
+	req.EvalRounds = evalRounds
 	req.Node = strings.TrimSpace(req.Node)
 	if req.MaxTurns < 0 || req.MaxTurns > executor.MaxTurnsCap {
 		// The value goes to the AOP turn request as a uint32 and to the harness
@@ -856,20 +915,24 @@ func (s *Server) createIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "模型选择由外部网关管理，请移除 profile")
 		return
 	}
-	if err := s.checkPremiseRefs(req.FromFactIDs); err != nil {
-		writePremiseError(w, err)
+	if _, code, message := unmountableFactRef(s.Store, req.FromFactIDs); code != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": message, "code": code})
 		return
 	}
 	// A no-premise direction is a genuine first touch: it runs, and the graph
-	// anchors it to the project node. Holding it for operator confirmation was a
-	// patch for unverified facts reaching a decision; the decision surface now
-	// carries only verified facts, so there is nothing left for the hold to
-	// protect, and it blocked authorized targets for no review reason.
+	// anchors it to the project node.
+	//
+	// Who registered it is recorded, not enforced: the operator and the commander
+	// share the console credential (D86), and an executor reaches this same
+	// handler through the participant face, where the hub resolved its per-run
+	// identity. The row it writes is a pending intent like any other:
+	// registration is plan and trace, not a dispatch, so no run starts here.
 	in, err := s.Store.CreateIntent(model.Intent{
 		Title:              req.Title,
 		Description:        req.Description,
 		Doc:                req.Doc,
 		Eval:               strings.TrimSpace(req.Eval),
+		EvalRounds:         req.EvalRounds,
 		MaxTurns:           req.MaxTurns,
 		FromFactIDs:        req.FromFactIDs,
 		ContextFactIDs:     req.ContextFactIDs,
@@ -877,10 +940,7 @@ func (s *Server) createIntent(w http.ResponseWriter, r *http.Request) {
 		InterestEntityRefs: req.InterestEntityRefs,
 		Skills:             req.Skills,
 		Node:               req.Node,
-		// Who created this direction is recorded, not enforced: the operator
-		// and the commander share the console credential (D86), and ownership
-		// checks use the authenticated participant identity.
-		CreatedBy: actorOf(r),
+		CreatedBy:          senderOf(r),
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrFactRefMissing) {
@@ -891,9 +951,6 @@ func (s *Server) createIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAction("intent", in.ID, in.Title)
-	if s.premisePolicy() == model.PremiseVerifiedOnly {
-		s.SchedulePendingReviews()
-	}
 	writeJSON(w, 201, in)
 }
 
@@ -913,27 +970,25 @@ type chatItem struct {
 	Title         string `json:"title,omitempty"`
 	Status        string `json:"status,omitempty"`
 	MessageID     string `json:"message_id,omitempty"`
-	// Code is the machine-readable reason when the direction was skipped. A
-	// full recipient queue is "message_backpressure" so a client retries with
-	// the same idempotency key instead of parsing Chinese prose.
+	// Code is the machine-readable reason when the direction was skipped (for
+	// example message_transport_unavailable). It never describes a ledger queue:
+	// messages are IOA-only.
 	Code   string `json:"code,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
 // chat is the operator's side of the project conversation: one sentence typed in
 // the 通信 page, addressed either to the commander alone or to the commander and
-// every executor that can still receive it. It is the same message service the
-// participants use, so the thread, its delivery state and the run journals stay
-// one record — a chat turn adds no second channel.
+// every executor that can still receive it. It writes IOA records only; the
+// ledger keeps no message row and there is no delivery state to track.
 //
-//   - commander: one ledger row + deliverToCommander. A running round gets it
-//     over IOA, an idle project queues it for the next round's inbox section, a
-//     paused project keeps it queued without waking anyone;
-//   - all: that row plus one row per direction that is not finished. Running
-//     directions get it live; pending/claimed directions carry it in their next
-//     run's inbox. Done/failed/parked directions are skipped, not revived: the
-//     receipt names them, and reopening one first is the explicit way to include
-//     it in a later chat.
+//   - commander: one IOA record. A running round gets it live, an idle project
+//     keeps it saved for the next round's native inbox, a paused project does
+//     not wake anyone;
+//   - all: that record plus one record per live direction. Pending/claimed
+//     directions read it in their next run; done/failed/parked directions are
+//     skipped, not revived. The receipt names them, and reopening one first is
+//     the explicit way to include it in a later chat.
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		To             string `json:"to"`
@@ -972,29 +1027,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return req.IdempotencyKey + ":" + suffix
 	}
 
-	commanderMsg, isNew, err := s.Store.AddMessage(model.Message{
-		ProjectID:         projectID,
-		FromParticipantID: collab.OperatorID,
-		ToParticipantID:   collab.CommanderID,
-		Kind:              "say",
-		Text:              text,
-		IdempotencyKey:    idem("commander"),
-		Status:            model.MessageQueued,
+	commanderMsg, err := s.sendOutgoing(r.Context(), outgoingMessage{
+		To: collab.CommanderID, From: collab.OperatorID, Kind: "say", Text: text,
+		EventID: messageEventID("chat\x00" + projectID + "\x00commander\x00" + idem("commander")),
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrIdempotencyConflict) {
-			writeErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		if errors.Is(err, store.ErrMessageBackpressure) {
-			s.writeBackpressure(w, collab.CommanderID, err)
-			return
-		}
-		writeErr(w, 500, err.Error())
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
-	}
-	if isNew {
-		commanderMsg = s.deliverToCommander(r.Context(), commanderMsg)
 	}
 	out := map[string]any{
 		"to":        to,
@@ -1010,10 +1049,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, out)
 }
 
-// chatToExecutors stores and delivers the executor half of one chat turn. It is
-// deliberately the participant message path, not an interjection API: a queued
-// row is what a direction that has not started yet will read in its next prompt,
-// and a live run gets the same row delivered over IOA.
+// chatToExecutors writes the executor half of one chat turn into IOA. A message
+// to a direction that has not started yet is a sentinel record its next prompt
+// reads; a running direction gets the same record through its live session.
 func (s *Server) chatToExecutors(ctx context.Context, text, projectID, idemBase string) ([]chatItem, []chatItem) {
 	delivered := make([]chatItem, 0)
 	skipped := make([]chatItem, 0)
@@ -1025,7 +1063,7 @@ func (s *Server) chatToExecutors(ctx context.Context, text, projectID, idemBase 
 			Status:        in.Status,
 		}
 		switch in.Status {
-		case model.StatusDone, model.StatusFailed, model.StatusReviewFailed, model.StatusParked:
+		case model.StatusDone, model.StatusParked:
 			item.Reason = "意图已结束/停放：消息不会复活它；要它收到请先 reopen 再发"
 			skipped = append(skipped, item)
 			continue
@@ -1034,26 +1072,15 @@ func (s *Server) chatToExecutors(ctx context.Context, text, projectID, idemBase 
 		if idemBase != "" {
 			key = idemBase + ":" + in.ID
 		}
-		msg, isNew, err := s.Store.AddMessage(model.Message{
-			ProjectID:         projectID,
-			FromParticipantID: collab.OperatorID,
-			ToParticipantID:   collab.ParticipantID(in.ID),
-			ToGeneration:      in.Attempts,
-			Kind:              "say",
-			Text:              text,
-			IdempotencyKey:    key,
-			Status:            model.MessageQueued,
+		msg, err := s.sendOutgoing(ctx, outgoingMessage{
+			To: collab.ParticipantID(in.ID), From: collab.OperatorID, Kind: "say", Text: text,
+			EventID: messageEventID("chat\x00" + projectID + "\x00" + in.ID + "\x00" + key),
 		})
 		if err != nil {
 			item.Reason = err.Error()
-			if errors.Is(err, store.ErrMessageBackpressure) {
-				item.Code = "message_backpressure"
-			}
+			item.Code = "message_transport_unavailable"
 			skipped = append(skipped, item)
 			continue
-		}
-		if isNew {
-			msg = s.deliverMessage(ctx, in, msg)
 		}
 		item.MessageID = msg.ID
 		item.Status = msg.Status
@@ -1083,13 +1110,13 @@ func (s *Server) getIntent(w http.ResponseWriter, r *http.Request) {
 		retrievalError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"intent": in, "facts": page.Facts, "facts_total": page.Total, "facts_has_more": page.HasMore, "facts_next_cursor": page.NextCursor, "facts_query": "/api/facts?intent=" + in.ID})
+	writeJSON(w, 200, map[string]any{"intent": in, "facts": factJSONList(page.Facts), "facts_total": page.Total, "facts_has_more": page.HasMore, "facts_next_cursor": page.NextCursor, "facts_query": "/api/facts?intent=" + in.ID})
 }
 
 func (s *Server) runIntent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if msg, blocked := s.operatorHoldRefusal(r, id); blocked {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "held_by_operator"})
+	if msg, blocked := s.operatorStopRefusal(r, id); blocked {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "stopped_by_operator"})
 		return
 	}
 	runID, err := s.StartRun(id)
@@ -1122,6 +1149,7 @@ func (s *Server) startRunAfterInterruption(id, autoRedispatchedFrom string) (str
 			if placementErr != nil {
 				return "", placementErr
 			}
+			s.ensureSessionFile(previous, work)
 			if executor.CanResume(s.Exec, nodeID, work) {
 				prompt := s.continuePrompt(in, previous, "项目暂停或进程重启后恢复；按当前有效指令核对断点，再继续未完成工作", s.readWorkerNote(work))
 				return start(prompt, previous.ID, true)
@@ -1152,8 +1180,13 @@ func (s *Server) SetPaused(paused bool) {
 }
 
 // SetDeleting closes dispatch for a project that is being removed. It is set
-// before CancelAll and cleared only when deletion is aborted.
+// before CancelAll and cleared only when deletion is aborted. Sealing the gate
+// also drops the in-process preparation reservations: a retry or handoff whose
+// direction is being deleted has nowhere to commit.
 func (s *Server) SetDeleting(deleting bool) {
+	if deleting {
+		s.clearIntentReservations()
+	}
 	if s.Lifecycle != nil {
 		s.Lifecycle.SetDeleting(deleting)
 		return
@@ -1209,32 +1242,6 @@ func (s *Server) startRunOwned(id, prompt, continuedFrom string, resume, keepPro
 	// owned by the lifecycle service; this wrapper keeps the API's start helpers
 	// (and their tests) unchanged.
 	return s.Lifecycle.Start(id, prompt, continuedFrom, resume, keepPrompt, owner)
-}
-
-// blockedPremises lists from_facts that cannot be a necessary premise right now:
-// gone, withdrawn/rejected, a kind no review can establish, an assertion without
-// a current verdict, or a producer that has not settled. They are why a queued
-// direction cannot run.
-//
-// It reads the readiness rule instead of a shorter copy of it, because readiness
-// is the same judgement the input freeze applies (store.PrepareRunInput). The
-// earlier version read only the verdict half: a direction citing a producer that
-// was still running passed this gate, the run row was built, and the refusal
-// arrived later inside the run at the freeze — a 409 turned into a 202 plus a
-// failed run.
-func (s *Server) blockedPremises(in model.Intent) []string {
-	if s.Store == nil || len(in.FromFactIDs) == 0 {
-		return nil
-	}
-	ready := s.readiness(s.Store.Snapshot(), in, s.premisePolicy(), false)
-	var out []string
-	for _, p := range ready.Premises {
-		if p.Usable {
-			continue
-		}
-		out = append(out, p.ID+"（"+p.Reason+"）")
-	}
-	return out
 }
 
 // ErrNoSession means the case has no trajectory to continue. Callers fall back
@@ -1300,46 +1307,39 @@ func (s *Server) sayIntent(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, err.Error())
 		case errors.Is(err, ErrNoSaySession), errors.Is(err, ErrSayNotRunning):
 			writeErr(w, 409, err.Error())
-		case errors.Is(err, ErrSayUnavailable):
+		case errors.Is(err, ErrSayUnavailable), errors.Is(err, ErrMessageTransportUnavailable):
 			writeErr(w, 503, err.Error())
-		case errors.Is(err, store.ErrMessageBackpressure):
-			s.writeBackpressure(w, collab.ParticipantID(id), err)
 		default:
 			writeErr(w, 500, err.Error())
 		}
 		return
 	}
 	s.recordAction("say", id, req.Text)
-	status := model.MessageAccepted
-	if m, ok := s.Store.MessageByID(msgID); ok {
-		status = m.Status
-	}
 	writeJSON(w, 202, map[string]any{
 		"message_id": msgID,
 		"intent_id":  id,
-		"delivery":   status,
-		"accepted":   status != model.MessageQueued,
+		"delivery":   model.MessageAccepted,
+		"accepted":   true,
 	})
 }
 
 // SayIntent injects text into an intent that is currently running. It is the
-// message service's live-only mode, not a separate history: the sentence is
-// stored as one Message row and delivered through the same path as a peer
-// message (D86). A successful return means the row exists; its Status says
-// whether IOA took it ("accepted") or it is still "queued" for the next run.
+// live-only mode of the message service, not a second channel: the sentence is
+// written into IOA addressed at the intent's live session (D86). A successful
+// return means IOA stored the record; no ledger row is written.
 func (s *Server) SayIntent(ctx context.Context, id, text, refFact string, interrupt bool) (string, error) {
 	return s.sayFrom(ctx, id, text, refFact, interrupt, collab.OperatorID, "")
 }
 
 // sayFrom is SayIntent with the sender and idempotency key explicit: a say from
-// the commander is the same row shape as one from the operator, and a retry with
-// a key must not deliver twice.
+// the commander has the same record shape as one from the operator, and a retry
+// with a key reuses the same event id.
 func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrupt bool, from, idemKey string) (string, error) {
 	in, ok := s.Store.GetIntent(id)
 	if !ok {
 		return "", fmt.Errorf("%w：%s", ErrSayNotFound, id)
 	}
-	if in.Status != model.StatusRunning && in.Status != model.StatusClaimed {
+	if in.Status != model.StatusRunning {
 		return "", fmt.Errorf("%w：%s 当前 %s", ErrSayNotRunning, id, in.Status)
 	}
 	text = strings.TrimSpace(text)
@@ -1349,7 +1349,7 @@ func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrup
 	if len([]rune(text)) > 500 {
 		return "", fmt.Errorf("%w：插话超过 500 字", ErrSayInvalid)
 	}
-	if s.Say == nil && s.SayEvent == nil {
+	if s.PostMessage == nil {
 		return "", ErrSayUnavailable
 	}
 	if in.RunID == "" {
@@ -1366,44 +1366,22 @@ func (s *Server) sayFrom(ctx context.Context, id, text, refFact string, interrup
 		}
 		refs = []string{refFact}
 	}
-	if _, ok := aopexec.ReadSession(filepath.Join(s.CaseRoot, in.ID)); !ok {
+	if _, ok := s.readSession(filepath.Join(s.CaseRoot, in.ID)); !ok {
 		return "", ErrNoSaySession
 	}
-	projectID := ""
-	if s.Project != nil {
-		projectID = s.Project.ID
-	}
-	msg, isNew, err := s.Store.AddMessage(model.Message{
-		ProjectID:         projectID,
-		FromParticipantID: from,
-		ToParticipantID:   collab.ParticipantID(id),
-		ToGeneration:      in.Attempts,
-		Kind:              "say",
-		Text:              text,
-		FactRefs:          refs,
-		Interrupt:         interrupt,
-		IdempotencyKey:    idemKey,
-		Status:            model.MessageQueued,
+	msg, err := s.sendOutgoing(ctx, outgoingMessage{
+		To: collab.ParticipantID(id), From: from, Kind: "say", Text: text,
+		EventID:  messageEventID("say\x00" + in.ID + "\x00" + from + "\x00" + idemKey),
+		FactRefs: refs, Interrupt: interrupt,
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrIdempotencyConflict) {
-			return "", fmt.Errorf("%w：%s", ErrSayInvalid, err.Error())
-		}
 		return "", err
 	}
-	if !isNew {
-		// A retry of an accepted say must not deliver the same sentence twice.
-		return msg.ID, nil
-	}
-	delivered := s.deliverMessage(ctx, in, msg)
-	if delivered.Status == model.MessageUnknown {
-		return delivered.ID, fmt.Errorf("消息已记录（%s），但投递结果未知：%s", delivered.ID, delivered.Error)
-	}
 	if _, err := s.Store.UpdateIntent(id, func(i *model.Intent) { i.SayCount++ }); err != nil {
-		log.Printf("say: 消息 %s 已投递，但计数失败：%v", delivered.ID, err)
-		return delivered.ID, fmt.Errorf("消息已投递，但台账记录失败：%w", err)
+		log.Printf("say: 消息 %s 已写入 IOA，但计数失败：%v", msg.ID, err)
+		return msg.ID, fmt.Errorf("消息已写入 IOA，但台账记录失败：%w", err)
 	}
-	return delivered.ID, nil
+	return msg.ID, nil
 }
 
 // SteerIntent stops the turn that is running on an intent and starts a
@@ -1421,7 +1399,7 @@ func (s *Server) SteerIntent(id, note, refFact string) (string, error) {
 	if note == "" {
 		return "", errors.New("续话必须带指示：没有指示的续话等于重派")
 	}
-	if in.Status != model.StatusRunning && in.Status != model.StatusClaimed {
+	if in.Status != model.StatusRunning {
 		return "", fmt.Errorf("意图 %s 没在运行（%s），续话无处可去", id, in.Status)
 	}
 	// Count continuations for observation; it does not impose a fee limit.
@@ -1440,7 +1418,11 @@ func (s *Server) SteerIntent(id, note, refFact string) (string, error) {
 	}
 	// Whether the case left something to continue is the transport's answer:
 	// a host keeps a session for it, audit has nothing to continue (D42/D43).
-	// Ask the executor that would run the next turn.
+	// Ask the executor that would run the next turn, rebuilding the case marker
+	// from the run row when the file is gone.
+	if prev, ok := s.Store.GetRun(prevRun); ok {
+		s.ensureSessionFile(prev, filepath.Join(s.CaseRoot, in.ID))
+	}
 	if !executor.CanResume(s.Exec, in.Node, filepath.Join(s.CaseRoot, in.ID)) {
 		return "", ErrNoSession
 	}
@@ -1479,7 +1461,7 @@ func steerPrompt(in model.Intent, note, refFact string) string {
 	if refFact != "" {
 		b.WriteString("\n\n依据事实：" + refFact)
 	}
-	b.WriteString("\n\n运行中仍按原交接契约及时追加 `.saker/facts.jsonl`；上一轮已经记过的事实不要重复声明。")
+	b.WriteString("\n\n运行中需要把结论写入账本时按任务书「事实写入」节的写法；上一轮已经记过的事实不要重复声明。")
 	return b.String()
 }
 
@@ -1604,19 +1586,42 @@ func (s *Server) parkIntent(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r.Body, &req) {
 		return
 	}
-	in, err := s.ParkIntent(id, req.Reason)
+	// Same actor derivation as the stop surfaces: an operator token is the
+	// operator, a harness session on the project mux can only be the commander.
+	actor := model.StopActorOperator
+	if harnessSession(r) {
+		actor = model.StopActorCommander
+	}
+	in, err := s.ParkIntentBy(id, req.Reason, actor)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
 	}
 	s.recordAction("park", id, req.Reason)
+	// A park of a live run answers 202: the run was cancelled with the park
+	// cause and settlement owns the parked transition, so the row may still
+	// read running for a moment. A quiet park is done when this returns.
+	if in.Status == model.StatusRunning {
+		writeJSON(w, 202, in)
+		return
+	}
 	writeJSON(w, 200, in)
 }
 
-// ParkIntent sets a direction aside. It refuses a live run: writing parked now
-// would be overwritten by finish() when the run ends, and the operator's
-// decision would silently disappear. Cancel first, then park.
+// ParkIntent sets a direction aside. A live run is no longer a refusal: the
+// stop fields go down first (so settlement cannot read the cancelled run as
+// pending work), then the run is cancelled with the park cause, and settlement
+// maps the direction to parked. An actorless park stays for internal callers
+// and tests; the HTTP surface uses ParkIntentBy so the stop records who
+// decided.
 func (s *Server) ParkIntent(id, reason string) (model.Intent, error) {
+	return s.ParkIntentBy(id, reason, "")
+}
+
+// ParkIntentBy is the park with a known actor. Two steps for a live run, one
+// write for a quiet one: "park" is the settlement outcome either way, not a
+// cancelled-then-abandoned leftover.
+func (s *Server) ParkIntentBy(id, reason, actor string) (model.Intent, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return model.Intent{}, errors.New("停放必须写理由：没有理由的停放等于丢工作")
@@ -1625,18 +1630,63 @@ func (s *Server) ParkIntent(id, reason string) (model.Intent, error) {
 	if !ok {
 		return model.Intent{}, fmt.Errorf("意图 %s 不存在", id)
 	}
-	if in.Status == model.StatusRunning || in.Status == model.StatusClaimed {
-		return model.Intent{}, errors.New("意图正在运行：先 cancel，等它回到 pending，再 park")
+	if model.Settled(in.Status) {
+		return model.Intent{}, fmt.Errorf("意图 %s 已结束（%s）：用 reopen 或 retry，不要停放改写终态", id, in.Status)
 	}
-	// Snapshot the premises that are not usable now. The park reason is prose
-	// and goes stale when a review later passes; this snapshot is the machine
-	// input for the "premise is ready now" notice and the commander attention.
+	if in.Status == model.StatusRunning {
+		// The stop is recorded before the run is cancelled; settlement sees the
+		// stop fields and parks the direction whatever the cancel cause says.
+		if _, err := s.Store.UpdateIntent(id, func(i *model.Intent) {
+			i.StoppedBy = actor
+			i.StoppedReason = reason
+			i.Wait = nil // a parked direction is not waiting for anybody
+		}); err != nil {
+			return model.Intent{}, err
+		}
+		cur, ok := s.Store.GetIntent(id)
+		if !ok {
+			return model.Intent{}, fmt.Errorf("意图 %s 不存在", id)
+		}
+		// The scheduler may have claimed the direction between the read above
+		// and this write; decide what to stop from the row as it is now.
+		if cur.Status == model.StatusRunning {
+			if cur.RunID != "" {
+				if err := s.CancelRunWithCause(cur.RunID, model.CancelCausePark, reason); err != nil {
+					// The run may have finished between the status read and the
+					// cancel. If the direction is no longer live, fall through
+					// to the quiet park below; otherwise the cancel failed for
+					// real.
+					if after, ok := s.Store.GetIntent(id); !ok || after.Status != model.StatusRunning {
+						in = after
+						if !ok {
+							return model.Intent{}, fmt.Errorf("意图 %s 不存在", id)
+						}
+					} else {
+						return model.Intent{}, err
+					}
+				} else {
+					// Settlement owns the parked transition for a cancelled run;
+					// writing parked here would race finish(). Report the
+					// stopped row; the run's finish makes it parked.
+					after, _ := s.Store.GetIntent(id)
+					return after, nil
+				}
+			}
+		} else {
+			in = cur
+		}
+	}
+	// Snapshot the mounted facts that do not stand now (missing or withdrawn).
+	// The park reason is prose and goes stale when a fact is later corrected;
+	// this snapshot is the machine input for the "premise is ready now" notice
+	// and the commander attention.
 	blocked, claims := s.parkedBlockedPremises(in)
 	parkedAt := time.Now()
 	updated, applied, err := s.Store.UpdateIntentIfCurrent(id, in.Status, in.RunID, func(i *model.Intent) {
 		i.Status = model.StatusParked
 		i.ParkReason = reason
-		i.Hold = true
+		i.StoppedBy = actor
+		i.StoppedReason = reason
 		i.Wait = nil
 		i.ParkedPremiseFactIDs = blocked
 		i.ParkedPremiseClaims = claims
@@ -1656,23 +1706,26 @@ func (s *Server) ParkIntent(id, reason string) (model.Intent, error) {
 	return updated, nil
 }
 
-// parkedBlockedPremises is the park-time snapshot of unready hard premises.
-// It deliberately skips byte verification: the point is which assertions were
-// blocked, not re-hashing every original file on a park click. The dispatch
-// gate still performs the full readiness check before a run.
+// parkedBlockedPremises is the park-time snapshot of mounted facts that do not
+// stand: missing rows and withdrawn rows. It deliberately skips byte
+// verification: the point is which assertions were blocked, not re-hashing
+// every original file on a park click.
 func (s *Server) parkedBlockedPremises(in model.Intent) ([]string, map[string]uint64) {
 	if s.Store == nil || len(in.FromFactIDs) == 0 {
 		return nil, nil
 	}
-	ready := s.readiness(s.Store.Snapshot(), in, s.premisePolicy(), false)
 	var ids []string
 	claims := map[string]uint64{}
-	for _, p := range ready.Premises {
-		if p.Usable {
+	for _, id := range in.FromFactIDs {
+		f, ok := s.Store.FactByID(id)
+		if !ok {
+			ids = append(ids, id)
 			continue
 		}
-		ids = append(ids, p.ID)
-		claims[p.ID] = p.ClaimVersion
+		if f.Unusable() {
+			ids = append(ids, id)
+			claims[id] = f.ClaimVersion
+		}
 	}
 	if len(ids) == 0 {
 		return nil, nil
@@ -1682,6 +1735,13 @@ func (s *Server) parkedBlockedPremises(in model.Intent) ([]string, map[string]ui
 
 func (s *Server) reopenIntent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Reopen clears the stop fields, so it is one of the restart-like writes the
+	// operator's stop fences: a commander session must not reopen its way past
+	// the operator and then run the direction.
+	if msg, blocked := s.operatorStopRefusal(r, id); blocked {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "stopped_by_operator"})
+		return
+	}
 	in, err := s.ReopenIntent(id)
 	if err != nil {
 		writeErr(w, 409, err.Error())
@@ -1709,112 +1769,6 @@ func (s *Server) ReopenIntent(id string) (model.Intent, error) {
 	return s.Store.ReopenIntent(id)
 }
 
-// cancelIntent is the sticky stop. The actor is derived from the authenticated
-// surface, not from a request field: an operator token is the operator, and a
-// harness session on the project mux can only be the commander (executors have
-// no write route there). HeldBy is what later decides whether a restart may
-// override this stop.
-func (s *Server) cancelIntent(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req struct {
-		Reason string `json:"reason"`
-	}
-	if !decodeOptionalJSON(w, r.Body, &req) {
-		return
-	}
-	actor := model.HoldActorOperator
-	if harnessSession(r) {
-		actor = model.HoldActorCommander
-	}
-	runID, err := s.CancelIntentBy(id, req.Reason, actor)
-	if err != nil {
-		writeErr(w, 409, err.Error())
-		return
-	}
-	s.recordAction("cancel", id, req.Reason)
-	writeJSON(w, 202, map[string]any{"intent_id": id, "run_id": runID, "held": true, "held_by": actor})
-}
-
-// CancelIntent is the sticky stop without a known actor (internal callers and
-// tests). The HTTP surface must use CancelIntentBy so the hold records who made
-// the decision.
-func (s *Server) CancelIntent(id, reason string) (string, error) {
-	return s.CancelIntentBy(id, reason, model.HoldActorUnknown)
-}
-
-// CancelIntentBy is the sticky stop: it holds the direction before stopping the
-// run, so finish()'s "canceled -> pending" (D19) cannot be picked up by the
-// next dispatchPending. An explicit retry/run is what clears Hold.
-func (s *Server) CancelIntentBy(id, reason, actor string) (string, error) {
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return "", errors.New("取消必须写理由：没有理由的停止等于丢工作")
-	}
-	if actor == "" {
-		actor = model.HoldActorUnknown
-	}
-	in, ok := s.Store.GetIntent(id)
-	if !ok {
-		return "", fmt.Errorf("意图 %s 不存在", id)
-	}
-	if in.Status == model.StatusDone || in.Status == model.StatusParked || in.Status == model.StatusFailed || in.Status == model.StatusReviewFailed {
-		return "", fmt.Errorf("意图 %s 已经是 %s：用 retry 或 park，不要 cancel", id, in.Status)
-	}
-	if _, err := s.Store.UpdateIntent(id, func(i *model.Intent) {
-		i.Hold = true
-		i.HeldBy = actor
-		i.HoldReason = reason
-		i.Wait = nil // a cancelled direction is not waiting for anybody
-		if i.Status == model.StatusWaiting {
-			// Waiting has no run to cancel; failed+Hold is the shape an explicit
-			// retry later picks up. It says "stopped by a human", not "the work
-			// failed on its own", and the hold stops the pump from re-opening it.
-			i.Status = model.StatusFailed
-		}
-		if i.Status == model.StatusReviewing {
-			// The review phase must not publish done/failed over an explicit
-			// operator stop. Its final CAS sees a non-reviewing status and backs
-			// off; the original run already settled successfully, so this is a
-			// human-held failure, not a harness failure.
-			i.Status = model.StatusFailed
-		}
-	}); err != nil {
-		return "", err
-	}
-	// The scheduler may have claimed the direction between the read above and
-	// this hold. Decide what to stop from the row as it is now: the old snapshot
-	// said "pending, nothing to cancel", so a cancel that raced dispatch reported
-	// success and left the run it had just started going.
-	cur, ok := s.Store.GetIntent(id)
-	if !ok {
-		return "", fmt.Errorf("意图 %s 不存在", id)
-	}
-	// Canceling a direction cancels its whole subtree: a child writing into a
-	// case nobody watches is exactly the orphan this operation must not leave.
-	if cur.Status == model.StatusRunning || cur.Status == model.StatusClaimed {
-		if cur.RunID != "" {
-			// The console labels this stop "止损取消" from the structured cause,
-			// so the reason only needs the prefix when the caller did not already
-			// write one. Stacking it produced "止损：止损：…" in run.exit_reason.
-			stopReason := reason
-			if !strings.HasPrefix(stopReason, "止损：") {
-				stopReason = "止损：" + stopReason
-			}
-			if err := s.CancelRunWithCause(cur.RunID, model.CancelCauseStopLoss, stopReason); err != nil {
-				// The run may have finished between the status read and the
-				// cancel; Hold is already set, so there is nothing left to stop.
-				if after, ok := s.Store.GetIntent(id); !ok || (after.Status != model.StatusRunning && after.Status != model.StatusClaimed) {
-					return cur.RunID, nil
-				}
-				return "", err
-			}
-		}
-		return cur.RunID, nil
-	}
-	// pending / failed: there is no run to stop; holding it is the whole effect.
-	return "", nil
-}
-
 // retryError carries a machine-readable reason for a refused retry. The console
 // reacts to the code: resume_unavailable must switch the dialog to "重派新会话";
 // retry_conflict means the direction cannot be retried at all right now.
@@ -1825,17 +1779,18 @@ type retryError struct {
 
 func (e *retryError) Error() string { return e.msg }
 
-// operatorHoldRefusal refuses a commander's restart-like write on a direction
-// the operator stopped. The commander's own stops, automatic liveness stops and
-// legacy rows are not blocked here; an operator stop is a human decision that a
-// retry must not silently undo (the operator may retry, or the commander may
-// register an operator request first). The operator path is exempt.
-func (s *Server) operatorHoldRefusal(r *http.Request, intentID string) (string, bool) {
+// operatorStopRefusal refuses a commander's restart-like write on a direction
+// the operator stopped (parked, or pending with the operator's stamp). The
+// commander's own stops, automatic liveness stops and last-run failures are not
+// blocked here; an operator stop is a human decision that a restart must not
+// silently undo (the operator may retry, or the commander may register an
+// operator request first). The operator path is exempt.
+func (s *Server) operatorStopRefusal(r *http.Request, intentID string) (string, bool) {
 	if !harnessSession(r) {
 		return "", false
 	}
 	in, ok := s.Store.GetIntent(intentID)
-	if !ok || !in.Hold || in.HeldBy != model.HoldActorOperator {
+	if !ok || in.StoppedBy != model.StopActorOperator {
 		return "", false
 	}
 	return "意图已由操作员停止：请让操作员重试，或先发 operator request 说明为什么需要再跑", true
@@ -1850,8 +1805,8 @@ func (s *Server) retryIntent(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r.Body, &req) {
 		return
 	}
-	if msg, blocked := s.operatorHoldRefusal(r, id); blocked {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "held_by_operator"})
+	if msg, blocked := s.operatorStopRefusal(r, id); blocked {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": "stopped_by_operator"})
 		return
 	}
 	runID, redelivered, err := s.retryIntentRun(id, req.Note, req.Resume)
@@ -1881,24 +1836,23 @@ func (s *Server) retryPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "意图不存在")
 		return
 	}
-	counts := s.Store.RedeliveryCounts(collab.ParticipantID(id))
 	out := map[string]any{
 		"intent_id":             in.ID,
 		"status":                in.Status,
 		"can_resume":            false,
 		"resume_error":          "",
 		"resume_session":        "",
-		"resume_redeliver":      counts.Resume,
-		"new_session_redeliver": counts.Fresh,
+		"resume_redeliver":      0,
+		"new_session_redeliver": 0,
 	}
 	switch {
-	case in.Status != model.StatusFailed && in.Status != model.StatusPending && in.Status != model.StatusReviewFailed:
+	case in.Status != model.StatusPending && in.Status != model.StatusParked:
 		out["resume_error"] = "当前状态 " + in.Status + " 不能重试"
 	case in.RunID == "":
 		out["resume_error"] = "没有可续的上一次 run"
 	default:
 		run, found := s.Store.GetRun(in.RunID)
-		sess, hasSession := aopexec.ReadSession(filepath.Join(s.CaseRoot, id))
+		sess, hasSession := s.readSession(filepath.Join(s.CaseRoot, id))
 		switch {
 		case !found:
 			out["resume_error"] = "上一次 run 记录不存在"
@@ -1914,25 +1868,25 @@ func (s *Server) retryPreview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// RetryIntent re-dispatches a failed or held direction. It is the explicit
+// RetryIntent re-dispatches a stopped or failed direction. It is the explicit
 // "walk this path again" that replaces automatic retry. resume=true continues
 // the previous harness session (its brief, tool results and reasoning are still
 // there) instead of starting a fresh one; the prompt then carries only the
-// structured failure of the last run and what changed.
+// structured failure of the last run and what changed. From parked it starts
+// directly: the claim clears the park and stop fields.
 func (s *Server) RetryIntent(id, note string, resume bool) (string, error) {
 	runID, _, err := s.retryIntentRun(id, note, resume)
 	return runID, err
 }
 
 func (s *Server) retryIntentRun(id, note string, resume bool) (string, int, error) {
-
 	in, ok := s.Store.GetIntent(id)
 	if !ok {
 		return "", 0, &retryError{"retry_conflict", fmt.Sprintf("意图 %s 不存在", id)}
 	}
-	if in.Status != model.StatusFailed && in.Status != model.StatusPending && in.Status != model.StatusReviewFailed {
+	if in.Status != model.StatusPending && in.Status != model.StatusParked {
 		return "", 0, &retryError{"retry_conflict",
-			fmt.Sprintf("意图 %s 是 %s，只有 failed / review_failed / pending 的意图可以 retry", id, in.Status)}
+			fmt.Sprintf("意图 %s 是 %s，只有 pending / parked 的意图可以 retry", id, in.Status)}
 	}
 	// The note is the decider's commentary for the operator and the next
 	// decision, not an executor constraint. It goes into Intent.Notes, which
@@ -1962,6 +1916,14 @@ func (s *Server) retryIntentRun(id, note string, resume bool) (string, int, erro
 				"原 harness 会话已不存在（宿主重启或会话被清理）：请改选「重派新会话」"}
 		}
 	}
+	// Reserve the direction in memory while the prompt is built and the run
+	// started: the scheduler must not win the claim with a fresh dispatch. The
+	// row itself is not pre-written — status changes once, at the claim, and
+	// the claim clears the stop and park fields. The only ledger change here is
+	// the appended note, kept as the record that a retry was decided; a start
+	// that never happens therefore leaves a parked row with its reason intact.
+	release := s.reserveIntent(id)
+	defer release()
 	_, prepared, err := s.Store.UpdateIntentIfCurrent(id, in.Status, in.RunID, func(i *model.Intent) {
 		if note != "" {
 			i.Notes = append(i.Notes, model.IntentNote{
@@ -1970,16 +1932,6 @@ func (s *Server) retryIntentRun(id, note string, resume bool) (string, int, erro
 				Text: note,
 			})
 		}
-		i.Status = model.StatusPending
-		i.Hold = true // Reserve preparation for this explicit retry, not the pump.
-		i.ClaimedBy = ""
-		// A retry is a fresh judgement; the old park snapshot and the previous
-		// declared completion are no longer statements about this attempt.
-		i.ParkReason = ""
-		i.ParkedPremiseFactIDs = nil
-		i.ParkedPremiseClaims = nil
-		i.ParkedAt = nil
-		i.ClearDoneDeclared()
 	})
 	if err != nil {
 		return "", 0, err
@@ -1991,57 +1943,20 @@ func (s *Server) retryIntentRun(id, note string, resume bool) (string, int, erro
 		prompt := s.retryResumePrompt(in, prev, note)
 		runID, startErr := s.startRunWith(id, prompt, prev.ID, true, true)
 		if startErr != nil {
-			// Do not leave a pending direction behind: the pump would turn an
-			// explicit resume into a silent fresh dispatch. Only undo the
-			// transition this call made: a concurrent retry/continue may have
-			// claimed the direction while this one was starting, and
-			// overwriting that would show a live run as failed (and a later
-			// retry could then claim it again as a second run).
-			s.rollbackRetryReserve(in)
 			return "", 0, &retryError{"retry_refused", "续跑未能启动：" + startErr.Error()}
 		}
-		counts := s.Store.RedeliveryCounts(collab.ParticipantID(id))
-		return runID, counts.Resume, nil
+		// A saved IOA record is read by the next prompt's native inbox; there is
+		// no ledger queue and therefore nothing to count as "redelivered".
+		return runID, 0, nil
 	}
-	// A fresh session has no conversation memory at all. The failed run already
-	// put its possibly-unread messages back (finish), but a message carried by
-	// an older run of this direction is not in the new session either, so the
-	// whole unconfirmed tail is requeued here and rides the new brief.
-	redelivered := 0
-	if n, err := s.Store.RedeliverAllUnconfirmed(collab.ParticipantID(id)); err != nil {
-		log.Printf("retry %s: 重投未确认消息失败：%v", id, err)
-	} else {
-		redelivered = n
-	}
+	// A fresh session has no conversation memory at all. Messages are IOA
+	// records now: whatever was not delivered live is still saved and the new
+	// run reads it from the native inbox, so no ledger requeue is needed.
 	runID, err := s.startRunWith(id, "", "", false, false)
 	if err != nil {
-		// Same rule as the resume branch: a retry that never started must not
-		// leave a reserved pending+Hold row (which would also read as an
-		// unknown-holder stop to the worker restart rule).
-		s.rollbackRetryReserve(in)
 		return "", 0, err
 	}
-	return runID, redelivered, nil
-}
-
-// rollbackRetryReserve restores the row a retry reserved for its start attempt.
-// It only undoes this call's transition: if a concurrent stop changed the hold,
-// that newer decision stays. The appended retry note is kept as the record that
-// a retry was decided.
-func (s *Server) rollbackRetryReserve(prev model.Intent) {
-	_, _ = s.Store.UpdateIntent(prev.ID, func(i *model.Intent) {
-		if i.RunID != prev.RunID || i.Status != model.StatusPending {
-			return
-		}
-		if i.HeldBy != prev.HeldBy || i.HoldReason != prev.HoldReason {
-			return
-		}
-		i.Status = prev.Status
-		i.Hold = prev.Hold
-		i.HeldBy, i.HoldReason = prev.HeldBy, prev.HoldReason
-		i.ParkReason, i.ParkedPremiseFactIDs = prev.ParkReason, prev.ParkedPremiseFactIDs
-		i.ParkedPremiseClaims, i.ParkedAt = prev.ParkedPremiseClaims, prev.ParkedAt
-	})
+	return runID, 0, nil
 }
 
 // retryResumePrompt is the whole prompt of a resumed retry: the session already
@@ -2073,7 +1988,7 @@ func (s *Server) retryResumePrompt(in model.Intent, prev model.Run, note string)
 	b.WriteString("\n## 继续的方式\n")
 	// The rebuilt brief supplies the current run's input pointer after publication.
 	b.WriteString("- 按本轮输入清单与账本核对已完成项。\n")
-	b.WriteString("- 按交接契约把新结论登记成事实/证据；失败原因只是历史，换不换路自己判断。\n")
+	b.WriteString("- 新结论写成事实/证据时按任务书「事实写入」节的写法；失败原因只是历史，换不换路自己判断。\n")
 	if scope := s.scopeText(); scope != "" {
 		fmt.Fprintf(&b, "- 当前有效指令与账本版本（以操作员最新一条消息/下发为准）：%s\n", scope)
 	}
@@ -2091,6 +2006,11 @@ func (s *Server) retryResumePrompt(in model.Intent, prev model.Run, note string)
 // so a corrected summary is visible immediately instead of at settle. A
 // duplicate identical line writes nothing (no claim-version bump, no second
 // wake); the finish re-read dedupes on identity.
+//
+// Dispatch no longer starts this watcher: new runs declare through
+// POST /api/declarations, which commits with the same routing and wake. The
+// file channel remains the import path for declarations written before the
+// switch (and for a resumed old prompt), so the reader stays testable here.
 func (s *Server) watchFacts(ctx context.Context, intentID, workDir string, runIDs ...string) func() {
 	sourceRun := ""
 	if len(runIDs) > 0 {
@@ -2255,7 +2175,16 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		s.finish(runID, in.ID, model.RunFailed, "log: "+err.Error(), executor.Result{}, 0)
 		return
 	}
-	defer s.closeJournal(runID)
+	// The journal stays the one live writer for the whole dispatch. The
+	// projection consumer starts only after it is closed: it appends late child
+	// events as a second, settled-run writer, never concurrently with dispatch.
+	var observed *executor.Result
+	defer func() {
+		s.closeJournal(runID)
+		if observed != nil {
+			s.startObservation(runID, *observed)
+		}
+	}()
 	// First line, before the harness starts: a dispatch that dies in the dial phase
 	// must still leave an attributable run (see noteRunStarted).
 	s.noteRunStarted(runID, in.ID, "dispatch", workDir)
@@ -2278,8 +2207,6 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		s.finish(runID, in.ID, model.RunFailed, "记录声明边界失败："+err.Error(), executor.Result{}, 0)
 		return
 	}
-	stopFacts := s.watchFacts(ctx, in.ID, workDir, runID)
-	defer stopFacts()
 
 	started := time.Now()
 	skillPaths, skillErr := skills.Resolve(
@@ -2290,18 +2217,20 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		s.finish(runID, in.ID, model.RunFailed, "准备技能失败："+skillErr.Error(), executor.Result{}, 0)
 		return
 	}
-	policy := s.premisePolicy()
-	db, gaps, inputErr := s.Store.PrepareRunInput(runID, in, policy, store.DispatchGate{
-		ReviewsOff: s.ReviewsDisabled(),
-	})
+	stagedSkills, stageErr := stageRunSkills(workDir, s.SkillsDir, skillPaths)
+	if stageErr != nil {
+		s.finish(runID, in.ID, model.RunFailed, "准备技能失败："+stageErr.Error(), executor.Result{}, 0)
+		return
+	}
+	db, gaps, inputErr := s.Store.PrepareRunInput(runID, in)
 	if inputErr != nil {
 		s.finish(runID, in.ID, model.RunFailed, "准备输入失败："+inputErr.Error(), executor.Result{}, 0)
 		return
 	}
-	// Admission is recorded, not enforced: an engagement is not stopped because a
-	// premise cannot be cited yet. The gap goes to the board glance and the
-	// journal now, while the file is open, so later readers see which direction
-	// ran thin instead of a silent veto.
+	// Integrity gaps are recorded, not enforced: an engagement is not stopped
+	// because an evidence chain is thin. The gap goes to the board glance and
+	// the journal now, while the file is open, so later readers see which
+	// direction ran thin instead of a silent veto.
 	if len(gaps) > 0 {
 		s.noteDispatchGaps(runID, in.ID, gaps)
 	}
@@ -2361,17 +2290,17 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 	probes := s.probeSection(in, db)
 	switch {
 	case slimPrompt:
-		prompt = buildPromptWithoutOptionalSummaries(db, in, brief, s.pocDir(), s.KBDir, s.Timeout, graphOK, focusOK, probes, s.ReviewsDisabled())
+		prompt = buildPromptWithoutOptionalSummaries(db, in, brief, s.pocDir(), s.KBDir, s.Timeout, graphOK, focusOK, probes)
 		if in.Handoff != nil {
-			prompt += handoffSection(db, in, *in.Handoff, handoffAuth, s.ReviewsDisabled()) + "\n\n" + handoffIndexNote
+			prompt += handoffSection(db, in, *in.Handoff, handoffAuth) + "\n\n" + handoffIndexNote
 		}
 		s.noteContextSlimRetry(runID,
-			"harness 报告上下文超限：本次改用精简任务书（可选摘要省略，硬约束与交接契约保留；按本轮输入清单与 fact ID 读取）")
+			"harness 报告上下文超限：本次改用精简任务书（可选摘要省略，硬约束与「事实写入」规则保留；按本轮输入清单与 fact ID 读取）")
 	case !keepPrompt:
 		prompt = buildDispatchPrompt(db, in, brief, s.pocDir(), s.KBDir, s.Timeout, graphOK, focusOK,
-			s.readWorkerNote(workDir), probes, s.ReviewsDisabled())
+			s.readWorkerNote(workDir), probes)
 		if in.Handoff != nil {
-			prompt += handoffSection(db, in, *in.Handoff, handoffAuth, s.ReviewsDisabled()) + "\n\n" + handoffIndexNote
+			prompt += handoffSection(db, in, *in.Handoff, handoffAuth) + "\n\n" + handoffIndexNote
 		}
 	default:
 		// A continued session still holds the task it was started with, and that
@@ -2382,9 +2311,9 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		// from outside. The current brief is rebuilt and re-sent, declared
 		// authoritative over history; the continuation text follows it.
 		current := buildDispatchPrompt(db, in, brief, s.pocDir(), s.KBDir, s.Timeout, graphOK, focusOK,
-			s.readWorkerNote(workDir), probes, s.ReviewsDisabled())
+			s.readWorkerNote(workDir), probes)
 		if in.Handoff != nil {
-			current += handoffSection(db, in, *in.Handoff, handoffAuth, s.ReviewsDisabled()) + "\n\n" + handoffIndexNote
+			current += handoffSection(db, in, *in.Handoff, handoffAuth) + "\n\n" + handoffIndexNote
 		}
 		prompt = continuationBriefHeader + current + "\n\n## 本轮续跑\n" + prompt
 	}
@@ -2433,13 +2362,7 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 	// nobody opens. The section marks what it shows as accepted, so a message is
 	// injected exactly once (D86). Its own caps (row count, byte budget) bound
 	// it; Saker does not shrink it against a window it cannot predict.
-	if section := s.inboxSection(collab.ParticipantID(in.ID), "prompt:"+runID, runID, "", 0); section != "" {
-		prompt += section
-		// The prompt is not part of the ledger, so the injection itself is:
-		// the run log can answer "this turn received N bytes of peer messages"
-		// even after the session is gone (docs/17 §3.3).
-		s.NoteInjected(runID, "message", "", len(section), "inbox")
-	}
+	prompt += s.startupInbox(collab.ParticipantID(in.ID), runID, "", "")
 	// Every dispatch archives the mission text it was actually given, a first
 	// dispatch and a continuation alike: after the fact, that file is the only
 	// way to answer "what did this run believe it was asked". A continuation's
@@ -2503,16 +2426,19 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 	stopCleanup := s.startCleanupWindow(ctx, runID, in.ID, workDir)
 	defer stopCleanup()
 	s.appendEventLogged(runID, "input", map[string]any{"kind": "input", "at": time.Now(), "text": prompt, "prompt_section": "task_brief"})
+	observeChild, clearLiveChildren := s.liveChildObserver(runID)
+	defer clearLiveChildren()
 	res, runErr := s.Exec.Run(ctx, executor.Request{
-		IntentID: in.ID,
-		Prompt:   prompt,
-		Goal:     strings.TrimSpace(in.Title),
-		WorkDir:  workDir,
-		Node:     nodeID,
-		Resume:   resume,
-		Skills:   skillPaths,
-		Eval:     in.Eval,
-		MaxTurns: in.MaxTurns,
+		IntentID:   in.ID,
+		Prompt:     prompt,
+		Goal:       strings.TrimSpace(in.Title),
+		WorkDir:    workDir,
+		Node:       nodeID,
+		Resume:     resume,
+		Skills:     stagedSkills,
+		Eval:       in.Eval,
+		EvalRounds: in.EvalRounds,
+		MaxTurns:   in.MaxTurns,
 	}, func(ev executor.Event) {
 		// The first event is the confirmable node that proves the executor's
 		// session started this turn, including the wait results the archived
@@ -2526,10 +2452,23 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		if ev.Kind == executor.KindToolCall || ev.Kind == executor.KindToolResult || ev.NativeOperation != nil {
 			executionObserved.Store(true)
 		}
+		// Journal and run row must carry the same child-session state: the mark
+		// happens before the line is written, the persistence right after.
+		s.markNativeSubagentObservation(runID, &ev)
 		if err := s.appendRunEvent(runID, ev); err != nil {
 			// The journal is opened before Exec.Run and closed after it, so a
 			// failure here is a real write problem, not the settle race.
 			log.Printf("run %s: 写事件失败：%v", runID, err)
+		}
+		s.noteSessionActivity(runID, ev)
+		// A subagent event is journaled under the run (appendRunEvent), but its
+		// session, context pressure and terminal are the child's, not the
+		// parent's. Only the pulse moves the run row; feeding it to the root
+		// turn/tool state would make a child turn_ended look like the run's own.
+		if strings.TrimSpace(ev.ParentSessionID) != "" {
+			observeChild(ev)
+			s.Store.TouchRunEvent(runID, time.Now())
+			return
 		}
 		// If the harness still exposes its native delegation tool, the ledger
 		// cannot see the child session; record that once for the operator
@@ -2559,6 +2498,11 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 			s.noteModelStall(runID)
 		}
 	})
+	// The case marker is the live cache; the run row is the durable locator.
+	// Persist it after the executor's cursor write and before settlement.
+	s.persistSessionPointer(runID, workDir)
+	resultForObservation := res
+	observed = &resultForObservation
 
 	// A turn that made at least one model call or produced a tool event has
 	// certainly received its prompt. Without this confirmation the next claim
@@ -2587,16 +2531,17 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		// "recognise a word, patch the symptom" shape AGENTS.md forbids.
 		s.setCancelCause(runID, model.CancelCauseWatchdog)
 		// A timeout must not resubmit itself: with --timeout shorter than the
-		// work, cancel -> pending -> dispatchPending would loop forever. Hold it
-		// and let the commander retry with a different budget/angle. A failed
-		// write here silently restores that loop, so it is logged: the direction
-		// would otherwise be re-dispatched every tick with nothing saying why.
+		// work, cancel -> pending -> dispatchPending would loop forever. Stamp
+		// the stop so settlement keeps the direction pending, stamped by the
+		// watchdog and out of automatic dispatch, and let the commander
+		// retry with a different budget/angle. A failed write here silently
+		// restores that loop, so it is logged: the direction would otherwise be
+		// re-dispatched every tick with nothing saying why.
 		if _, err := s.Store.UpdateIntent(in.ID, func(i *model.Intent) {
-			i.Hold = true
-			i.HeldBy = model.HoldActorWatchdog
-			i.HoldReason = reason
+			i.StoppedBy = model.StopActorWatchdog
+			i.StoppedReason = reason
 		}); err != nil {
-			log.Printf("run %s 超时后 Hold 未写入：%v；意图 %s 会回到待派发，可能被反复重派", runID, err, in.ID)
+			log.Printf("run %s 超时后停止字段未写入：%v；意图 %s 会回到待派发，可能被反复重派", runID, err, in.ID)
 		}
 	case runErr != nil || res.ExitCode != 0:
 		status = model.RunFailed
@@ -2624,10 +2569,9 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 		log.Printf("run %s（%s）：%s", runID, in.ID, s.redactSecrets(strings.TrimSpace(res.Output)))
 	}
 
-	// The live watcher stops before the finish path settles the same rows: from
-	// here on OnFinish is the only writer, so its update-by-title cannot race
-	// with the watcher's add-by-title.
-	stopFacts()
+	// Declarations are already committed through the structured entry (or were
+	// written by an old prompt and are settled here). The settlement is still
+	// the only writer from this point on, so nothing can race with it.
 	settled := s.Ingest.Settle(runID, in.ID, s.CaseRoot, workDir, started)
 	declared := settled.Declared
 	// The finish ingest writes the authoritative fact set; route its changes
@@ -2681,10 +2625,18 @@ func (s *Server) dispatch(base context.Context, in model.Intent, runID, nodeID s
 // including why ResetSession could not help, is recorded on the old run
 // (warning + `resume_fallback` journal event) before the new dispatch.
 func (s *Server) fallbackToFreshSession(oldRunID, intentID string) {
+	// The failed run still owns the direction: pending, no stop actor, and the
+	// failure reason of this run. A stop that landed after settlement means
+	// somebody decided; the fallback must not override it.
 	cur, ok := s.Store.GetIntent(intentID)
-	if !ok || cur.Status != model.StatusFailed || cur.RunID != oldRunID {
+	if !ok || cur.Status != model.StatusPending || cur.StoppedBy != "" || cur.StoppedReason == "" || cur.RunID != oldRunID {
 		return // a newer run already took the direction
 	}
+	// Hold the same preparation window retryWithSlimPrompt holds: until the
+	// claim commits, the scheduler, auto-resume and redispatch must not take
+	// the direction this fallback is about to restart.
+	release := s.reserveIntent(intentID)
+	defer release()
 	oldRun, _ := s.Store.GetRun(oldRunID)
 	replacement, resetReason := s.resetGoneSession(context.Background(), oldRun)
 	warning := "续跑失败：宿主已没有原会话（marker 失效）；"
@@ -2711,28 +2663,15 @@ func (s *Server) fallbackToFreshSession(oldRunID, intentID string) {
 	}); err != nil {
 		log.Printf("run %s: 记录续跑回退事件失败：%v", oldRunID, err)
 	}
-	if n, err := s.Store.RedeliverAllUnconfirmed(collab.ParticipantID(intentID)); err != nil {
-		log.Printf("续跑回退 %s: 重投未确认消息失败：%v", intentID, err)
-	} else if n > 0 {
-		log.Printf("续跑回退 %s: %d 条未确认消息回队", intentID, n)
-	}
+	// A saved IOA record is read by the next prompt's native inbox; a fallback
+	// to a fresh session needs no ledger requeue.
 	// The retry after a successful ResetSession continues the replacement
 	// session with the full brief (keepPrompt=false): the replacement is empty,
-	// so the resumed turn must carry the task material, not just a delta.
+	// so the resumed turn must carry the task material, not just a delta. The
+	// row is already the failed-pending shape the claim accepts, so nothing is
+	// pre-written here; the claim clears the failure record.
 	resume := replacement != ""
-	prepared, err := s.Store.UpdateIntent(intentID, func(i *model.Intent) {
-		if i.RunID != oldRunID || i.Status != model.StatusFailed {
-			return
-		}
-		i.Status = model.StatusPending
-		i.Hold = false
-		i.ClaimedBy = ""
-	})
-	if err != nil {
-		log.Printf("续跑回退 %s: 准备新会话失败：%v", intentID, err)
-		return
-	}
-	runID, err := s.startRunWith(prepared.ID, "", "", resume, false)
+	runID, err := s.startRunWith(intentID, "", "", resume, false)
 	if err != nil {
 		log.Printf("续跑回退 %s: 新会话启动失败：%v", intentID, err)
 		return
@@ -2751,8 +2690,8 @@ func (s *Server) fallbackToFreshSession(oldRunID, intentID string) {
 // case — an observer could pick up a credential for a run that was over.
 func (s *Server) finish(runID, intentID, status, reason string, res executor.Result, declared int) {
 	// Settlement is one transaction sequence owned by the lifecycle service:
-	// revoke identity, write the run outcome, settle the intent, hold explicit
-	// stops, requeue possibly-unread messages, then wake the hooks.
+	// revoke identity, write the run outcome, settle the intent, requeue
+	// possibly-unread messages, then wake the hooks.
 	s.Lifecycle.Finish(runID, intentID, status, reason, res, declared)
 	// Declared facts from this run's last ingest may have committed after the
 	// live watcher stopped; notify related directions now instead of waiting for
@@ -2775,14 +2714,20 @@ func (s *Server) finish(runID, intentID, status, reason string, res executor.Res
 	}
 }
 
-// holdExplicitlyCanceledIntent and the canceled-run semantics it protects live
-// in the lifecycle service: an explicit stop settles failed+Hold (final-e2e E7)
-// while continuation causes keep their old settlement.
+// The canceled-run settlement table (stop fields -> parked, model_stall ->
+// watchdog-stopped pending, the rest -> pending) lives in the store's
+// SettleIntentForRun; the lifecycle service owns when it runs.
 
 // Recover repairs what a crash leaves behind. At startup no goroutine owns any
 // run, so a run recorded as running is necessarily an orphan.
 //
-// Recover settles rows only. The AOP session pointers (`.saker/aop-session.json`)
+// Recover settles rows only. Before the crash sweep cancels an orphan, it asks
+// the host whether that run's tracked turn already ended (reattachTrackedRunsLocked);
+// a locally hosted turn can outlive the control plane that started it, and
+// settling its real terminal prevents a later replay. Rows without a known
+// terminal still converge to canceled/restart.
+//
+// The AOP session pointers (`.saker/aop-session.json`)
 // that a restart invalidates are not its job: they belong to the host layer and
 // are swept once at startup (and once per endpoint change) by
 // host.SweepStaleSessions, before projects attach — see watchdog-liveness §4.2
@@ -2795,6 +2740,10 @@ func (s *Server) Recover() (int, error) {
 }
 
 func (s *Server) recoverLocked() (int, error) {
+	// A host can outlive this process: a turn it finished has its real terminal
+	// in Hub history while the row still says running. Settle those rows first;
+	// the crash sweep below then cancels only what has no known terminal.
+	s.reattachTrackedRunsLocked()
 	// Crash repair is owned by the lifecycle service. Snapshot the orphan rows
 	// first so the Phase 1 sidecar sees the same restart cancels the ledger does:
 	// the lifecycle sweep writes rows directly and has no recorder handle.
@@ -2833,6 +2782,12 @@ func (s *Server) recoverLocked() (int, error) {
 			s.Metrics.Cancel(before.ID, model.CancelCauseRestart, cur.ExitReason, before.StopReason)
 		}
 	}
+	if err == nil {
+		// Incomplete subagent projections resume from the journal and their last
+		// committed cursor. They are best effort: a host that is not up yet is
+		// retried by the consumer, and a permanent failure stays a recorded gap.
+		go s.resumeObservations()
+	}
 	if err == nil && !s.paused.Load() {
 		go s.pump()
 	}
@@ -2858,7 +2813,6 @@ func (s *Server) Watch(ctx context.Context) {
 	t := time.NewTicker(watchInterval)
 	defer t.Stop()
 	s.watchOnce(func() {
-		s.sweepMessages()
 		s.routeAndDeliver()
 	})
 	for {
@@ -2869,10 +2823,8 @@ func (s *Server) Watch(ctx context.Context) {
 			s.watchOnce(func() {
 				s.reapOrphans()
 				s.reapIdle()
-				s.reapClaims()
 				s.reapDanglingIntents()
 				s.pump()
-				s.sweepMessages()
 				s.routeAndDeliver()
 			})
 		}
@@ -2905,20 +2857,14 @@ func (s *Server) reapOrphans() {
 	s.Lifecycle.ReapOrphans()
 }
 
-// reapIdle cancels a run that has emitted nothing for IdleTimeout. It holds the
-// intent before cancelling, so the "canceled -> pending" transition (D19) does
-// not immediately restart the same stuck direction; the commander sees a held
-// direction with the idle reason and chooses retry/park.
+// reapIdle cancels a run that has emitted nothing for IdleTimeout. It stamps
+// the stop before cancelling, so settlement keeps the direction pending with
+// the watchdog's stamp instead of handing it back to the scheduler; the
+// commander sees the stopped direction with the idle reason and an explicit
+// retry is what clears it.
 func (s *Server) reapIdle() {
 	// The idle timeout is the API's setting; the sweep is lifecycle's.
 	s.Lifecycle.ReapIdle(s.IdleTimeout)
-}
-
-// reapClaims returns a claimed intent whose dispatcher vanished (AddRun or the
-// goroutine failed after the claim) to pending. A claim with a live run is left
-// alone: that is the normal running transition.
-func (s *Server) reapClaims() {
-	s.Lifecycle.ReapClaims()
 }
 
 // reapDanglingIntents repairs the other half of a crash between finish's two
@@ -2941,11 +2887,13 @@ func (s *Server) listFacts(w http.ResponseWriter, r *http.Request) {
 		retrievalError(w, err)
 		return
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, factPageView(out))
 }
 
 // getFact is the depth path for one fact: the board carries only title and
-// summary, so reading doc + evidence is an explicit act.
+// summary, so reading doc + evidence is an explicit act. The row carries no
+// verification status; the view adds the derived withdrawal bit, since
+// "withdrawn or not" is the only state a fact has.
 func (s *Server) getFact(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	f, version, ok := s.Store.FactVersion(id)
@@ -2955,15 +2903,8 @@ func (s *Server) getFact(w http.ResponseWriter, r *http.Request) {
 	}
 	if harnessSession(r) {
 		facts := []model.Fact{f}
-		if s.ReviewsDisabled() {
-			// Reviews are closed at runtime (--no-verify at boot, or the operator's
-			// switch): an unverified claim keeps its text. Withdrawn, rejected,
-			// missing and re-stated rows are still redacted.
-			s.Store.ProjectSessionFactsVisible(facts)
-		} else {
-			s.Store.ProjectSessionFacts(facts)
-		}
-		writeJSON(w, 200, map[string]any{"fact": facts[0], "version": version, "evidence": []model.Evidence{}, "reviews": []model.Review{}})
+		s.Store.ProjectSessionFacts(facts)
+		writeJSON(w, 200, map[string]any{"fact": factJSONOf(facts[0]), "version": version, "evidence": []model.Evidence{}, "reviews": []model.Review{}})
 		return
 	}
 	want := make(map[string]bool, len(f.EvidenceIDs))
@@ -2976,7 +2917,7 @@ func (s *Server) getFact(w http.ResponseWriter, r *http.Request) {
 			evs = append(evs, e)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"fact": f, "version": version, "evidence": evs, "reviews": s.Store.Reviews(id)})
+	writeJSON(w, 200, map[string]any{"fact": factJSONOf(f), "version": version, "evidence": evs, "reviews": s.Store.Reviews(id)})
 }
 
 // listPlaybooks is the console's read view of the project's knowledge table.
@@ -3002,14 +2943,6 @@ func (s *Server) retirePlaybook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, p)
-}
-
-func (s *Server) listEvidence(w http.ResponseWriter, r *http.Request) {
-	if harnessSession(r) {
-		http.NotFound(w, r)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"evidence": s.Store.Evidence()})
 }
 
 // evidenceDocumentType is the evidence package's answer for one ledger row: the
@@ -3057,6 +2990,7 @@ func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "证据路径越界")
 		return
 	case err != nil:
+		w.Header().Set("X-Saker-Evidence-Integrity", "missing")
 		writeErr(w, 404, "证据文件已不存在："+e.URI)
 		return
 	}
@@ -3067,16 +3001,22 @@ func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request) {
 	if err := evidence.Verify(s.CaseRoot, e); err != nil {
 		switch {
 		case errors.Is(err, evidence.ErrDigestMismatch), errors.Is(err, evidence.ErrCorrupt):
+			w.Header().Set("X-Saker-Evidence-Integrity", "mismatch")
 			writeErr(w, http.StatusConflict, "证据内容与登记摘要不符，已拒绝提供："+err.Error())
 		case errors.Is(err, evidence.ErrMissing):
+			w.Header().Set("X-Saker-Evidence-Integrity", "missing")
 			writeErr(w, 404, "证据文件已不存在："+e.URI)
 		case errors.Is(err, evidence.ErrOutside):
 			writeErr(w, 403, "证据路径越界")
+		case errors.Is(err, evidence.ErrNoDigest):
+			w.Header().Set("X-Saker-Evidence-Integrity", "no_digest")
+			writeErr(w, 500, "读取证据失败："+err.Error())
 		default:
 			writeErr(w, 500, "读取证据失败："+err.Error())
 		}
 		return
 	}
+	w.Header().Set("X-Saker-Evidence-Integrity", "verified")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.Query().Get("download") == "1" {
 		// FormatMediaType is the single writer of this header: it emits
@@ -3106,25 +3046,16 @@ func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request) {
 // ---- reviews ----
 
 // verifyFact starts one review asynchronously: a verifier run is a real
-// executor run and can take minutes, so the caller gets 202 and watches the
-// fact status change.
+// executor run and can take minutes, so the caller gets 202. The verdict is
+// appended as a review record; the fact itself is never changed and no
+// direction is woken.
 func (s *Server) verifyFact(w http.ResponseWriter, r *http.Request) {
-	if s.ReviewsDisabled() {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "复核已关闭：不会再有复核 run，未核验事实按原文可见", "code": "verify_disabled",
-		})
-		return
-	}
 	if s.Verifier == nil {
 		writeErr(w, 503, "复核未启用")
 		return
 	}
 	if s.deleting.Load() {
 		writeErr(w, http.StatusConflict, "项目正在删除：不能复核")
-		return
-	}
-	if s.ReviewsPaused() {
-		writeErr(w, http.StatusConflict, "复核已暂停：先点「继续复核」，项目暂停不影响复核")
 		return
 	}
 	id := r.PathValue("id")
@@ -3133,56 +3064,38 @@ func (s *Server) verifyFact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "fact not found")
 		return
 	}
-	// Say what is missing instead of the generic policy refusal: the operator can
-	// fix "no evidence" by attaching the material, not by changing the policy.
-	if reason := s.Store.ReviewPassBlocked(f); reason != "" {
-		writeErr(w, 409, reason)
-		return
-	}
-	if !s.Verifier.CanReview(f) {
-		writeErr(w, 409, "当前政策不支持复核此类事实，或该断言已有核验结论")
-		return
-	}
 	if s.Verifier.Busy(id) {
 		writeErr(w, 409, "这条事实正在复核中")
 		return
 	}
+	// Admission is one rule: a vuln/cred conclusion that is still in the ledger
+	// and not withdrawn. A fact has no verdict state to protect, so an earlier
+	// record does not stop a later review.
+	if !s.Verifier.CanReview(f) {
+		writeErr(w, 409, "只复核未撤回的 vuln/cred 结论；其他类别或已撤回的记录不可复核")
+		return
+	}
 	// Start claims before returning, so a concurrent request cannot also get 202
 	// and then lose the race inside the verifier.
-	if err := s.Verifier.Start(s.Ctx, id, func() {
-		// A verdict moves the frontier: a rejected fact can block the direction
-		// that derives from it, so the next round has to see it (D52).
-		if s.Decider != nil {
-			s.wakeCommanderIfNeeded("review")
-		}
-	}); err != nil {
+	if err := s.Verifier.Start(s.Ctx, id, nil); err != nil {
 		writeErr(w, 409, err.Error())
 		return
 	}
 	writeJSON(w, 202, map[string]any{"queued": true, "fact_id": id})
 }
 
-// verifyPendingFacts queues every assertion admitted by the current review
-// policy, still unverified and not already being reviewed. Manual batches and
-// automatic passes share the auxiliary model admission gate. This is the
-// operator's explicit batch path alongside automatic background review.
+// verifyPendingFacts is the operator's batch entry point: it queues every
+// vuln/cred conclusion the verifier admits (not withdrawn, not already in
+// flight) and reports the rows it skipped because a review was already running.
+// The verdicts are appended records, so the batch changes no fact and does not
+// wake any direction.
 func (s *Server) verifyPendingFacts(w http.ResponseWriter, r *http.Request) {
-	if s.ReviewsDisabled() {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "复核已关闭：不会再有复核 run，未核验事实按原文可见", "code": "verify_disabled",
-		})
-		return
-	}
 	if s.Verifier == nil {
 		writeErr(w, 503, "复核未启用")
 		return
 	}
 	if s.deleting.Load() {
 		writeErr(w, http.StatusConflict, "项目正在删除：不能复核")
-		return
-	}
-	if s.ReviewsPaused() {
-		writeErr(w, http.StatusConflict, "复核已暂停：先点「继续复核」，项目暂停不影响复核")
 		return
 	}
 	s.verifyBatchMu.Lock()
@@ -3194,14 +3107,15 @@ func (s *Server) verifyPendingFacts(w http.ResponseWriter, r *http.Request) {
 	ids := make([]string, 0, 8)
 	skipped := 0
 	for _, f := range s.Store.ListFacts("", 0) {
-		if !s.Verifier.CanReview(f) {
+		if s.Verifier.CanReview(f) {
+			ids = append(ids, f.ID)
 			continue
 		}
-		if s.Verifier.Busy(f.ID) {
+		// A fact that qualifies but is already in flight is one the operator
+		// should see as skipped, not as silently absent from the batch count.
+		if store.ReviewEligible(f) && s.Verifier.Busy(f.ID) {
 			skipped++
-			continue
 		}
-		ids = append(ids, f.ID)
 	}
 	if len(ids) == 0 {
 		s.verifyBatchMu.Unlock()
@@ -3218,11 +3132,7 @@ func (s *Server) verifyPendingFacts(w http.ResponseWriter, r *http.Request) {
 			s.verifyBatchMu.Unlock()
 		}()
 		for _, id := range ids {
-			// Review pause is the review's own switch, not the project's: a
-			// paused engagement can still run the reviews an operator asked for.
-			// Delete/shutdown stops everything; a live review is canceled through
-			// reviewRuns, the rest never start.
-			if s.ReviewsPaused() || s.ReviewsDisabled() || s.deleting.Load() || s.closing.Load() {
+			if s.deleting.Load() || s.closing.Load() {
 				return
 			}
 			if s.Ctx != nil && s.Ctx.Err() != nil {
@@ -3230,253 +3140,25 @@ func (s *Server) verifyPendingFacts(w http.ResponseWriter, r *http.Request) {
 			}
 			_, _ = s.Verifier.Run(s.Ctx, id)
 		}
-		if s.Decider != nil {
-			s.wakeCommanderIfNeeded("review")
-		}
 	}()
 	writeJSON(w, 202, map[string]any{"queued": len(ids), "skipped": skipped})
 }
 
-// ReviewsPaused reports the review kill switch.
-func (s *Server) ReviewsPaused() bool { return s.reviewsPaused.Load() }
-
-// ReviewsDisabled reports the runtime review switch. It starts as --no-verify at
-// boot and the operator can open/close it per project while the instance runs
-// (POST /api/verifier/disable, /api/verifier/enable). It is not the temporary
-// pause: a pause refuses review runs for now, a disabled review cannot run at all
-// — no verdict will arrive, so unverified text stays readable and premise
-// admission relaxes.
-func (s *Server) ReviewsDisabled() bool { return s.verifyDisabled.Load() }
-
-// SetReviewsDisabled flips the runtime review switch. Opening it is the
-// operator's decision, so the caller re-arms the pending work (verifierEnable);
-// closing it also cancels live reviews (verifierDisable).
-func (s *Server) SetReviewsDisabled(disabled bool) { s.verifyDisabled.Store(disabled) }
-
-// SetReviewBootDisabled records the instance boot value (--no-verify). It is
-// evidence for exports, not a second switch: ReviewsDisabled stays the only
-// thing that governs whether a verifier may run.
-func (s *Server) SetReviewBootDisabled(disabled bool) { s.reviewBootDisabled = disabled }
-
-// ReviewBootDisabled reports the boot value as recorded by SetReviewBootDisabled.
-func (s *Server) ReviewBootDisabled() bool { return s.reviewBootDisabled }
-
-// persistReviewsDisabled records the operator's switch in the project manifest.
-// The runtime atomic is the live value; the manifest is what survives a restart,
-// so a project whose review the operator opened does not fall back to the
-// instance boot flag on the next start.
-func (s *Server) persistReviewsDisabled(disabled bool) error {
-	if s.Project == nil {
-		return nil
-	}
-	if err := s.Project.SetReviewsDisabled(disabled); err != nil {
-		log.Printf("保存项目复核开关失败：%v", err)
-		return err
-	}
-	return nil
-}
-
-// reviewsOff is the one read for "no review run can start here": the runtime
-// switch is closed, or a bare test server has no verifier at all. A temporary
-// pause is deliberately not part of it — admission and prompt visibility only
-// relax when no verdict can ever arrive.
-func (s *Server) reviewsOff() bool { return s.ReviewsDisabled() || s.Verifier == nil }
-
-// SetReviewsPaused flips the review kill switch. It is independent of the
-// project pause: a paused project can still review, and reviews can be paused
-// while the commander keeps working (D137). A pause suspends the fixed-review
-// phases (they publish no verdict), so turning the switch back on must re-arm the
-// directions that were left in reviewing — otherwise an operator's emergency
-// stop would silently strand every direction the phase owned.
-func (s *Server) SetReviewsPaused(paused bool) {
-	if s.Lifecycle != nil {
-		s.Lifecycle.SetReviewsPaused(paused)
-	} else {
-		s.reviewsPaused.Store(paused)
-	}
-	if !paused {
-		s.resumeReviewPhases()
-	}
-}
-
-func (s *Server) verifierStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		// enabled keeps its old meaning ("a review run can start here"); disabled
-		// says why when it is false — the runtime switch, not a temporary pause.
-		"enabled":  !s.reviewsOff(),
-		"paused":   s.ReviewsPaused(),
-		"disabled": s.ReviewsDisabled(),
-	})
-}
-
-// verifierDisable closes reviews for this project at runtime. Every live review
-// run is canceled, the automatic pump and the fixed settlement review stop, and
-// unverified facts keep their text (the same relaxed admission --no-verify always
-// had). Idempotent: closing a closed switch answers 200 with canceled=0.
-func (s *Server) verifierDisable(w http.ResponseWriter, r *http.Request) {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	// Persist first: a switch the operator is told succeeded must survive a
-	// restart, so a write failure is reported instead of being logged and lost.
-	// The state named in the error is the one that actually remains — an
-	// idempotent click on a closed switch must not claim it is still open.
-	already := s.ReviewsDisabled()
-	if err := s.persistReviewsDisabled(true); err != nil {
-		state := "复核仍是开启状态"
-		if already {
-			state = "复核仍为关闭状态"
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"error": "保存复核开关失败，" + state + "：" + err.Error(),
-			"code":  "reviews_persist_failed",
-		})
-		return
-	}
-	canceled := s.closeReviewsLocked()
-	writeJSON(w, http.StatusOK, map[string]any{"disabled": true, "canceled": canceled})
-}
-
-// verifierEnable opens the switch again and re-arms what the close suspended: the
-// durable candidate set is scheduled and every direction left in reviewing
-// resumes its fixed phase. Idempotent: enabling an open switch touches nothing,
-// in particular it must not clear an operator's temporary pause.
-func (s *Server) verifierEnable(w http.ResponseWriter, r *http.Request) {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	if err := s.persistReviewsDisabled(false); err != nil {
-		state := "复核仍是关闭状态"
-		if !s.ReviewsDisabled() {
-			state = "复核仍为开启状态"
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"error": "保存复核开关失败，" + state + "：" + err.Error(),
-			"code":  "reviews_persist_failed",
-		})
-		return
-	}
-	if s.ReviewsDisabled() {
-		s.SetReviewsDisabled(false)
-		// Closing the switch suspended reviews; opening it clears that suspension
-		// so "开启复核" means reviews run again instead of staying paused.
-		s.SetReviewsPaused(false)
-	}
-	s.SchedulePendingReviews()
-	s.wakeReviewPump()
-	writeJSON(w, http.StatusOK, map[string]any{"disabled": false})
-}
-
-// closeReviewsLocked is the runtime half of closing the review switch, shared by
-// the project page's disable endpoint and the project settings write so both mean
-// the same thing: the switch closes, the pump and the fixed-review phases are
-// suspended, and live review runs are canceled with the review-pause cause. A
-// canceled review must not publish review_failed — no verdict arrived. The caller
-// holds controlMu and has persisted the choice already.
-func (s *Server) closeReviewsLocked() int {
-	already := s.ReviewsDisabled()
-	s.SetReviewsDisabled(true)
-	// The pump, the fixed-review phases and the crash reaper read the pause gate:
-	// closing it is a suspension, never a verdict. Resume is refused while
-	// disabled, so this pause cannot be cleared behind the close's back.
-	if !already {
-		s.SetReviewsPaused(true)
-	}
-	canceled := 0
-	if s.Lifecycle != nil {
-		canceled = s.CancelReviewsWithCause(model.CancelCauseReviewPause, "复核已关闭：取消正在跑的复核")
-	}
-	s.wakeReviewPump()
-	return canceled
-}
-
-// openReviewsLocked is the runtime half of opening it: the switch opens, the
-// suspension the close set is cleared (only when it was closed, so an operator's
-// temporary pause survives an unrelated save), the durable candidate set is
-// re-armed and the pump is woken. Caller holds controlMu.
-func (s *Server) openReviewsLocked() {
-	if s.ReviewsDisabled() {
-		s.SetReviewsDisabled(false)
-		s.SetReviewsPaused(false)
-	}
-	s.SchedulePendingReviews()
-	s.wakeReviewPump()
-}
-
-// SetReviewsOverride persists the operator's per-project review switch and moves
-// the live switch in the same call. disabled==nil clears the project's own value,
-// so the project follows the instance default again; the runtime then takes
-// defaultDisabled — the value the instance resolved right now — so clearing the
-// override cannot leave the project running the value it just stopped storing.
-// It is the settings-write half of the project page's enable/disable endpoints:
-// closing cancels live reviews and records the cause, opening re-arms the queue.
-func (s *Server) SetReviewsOverride(disabled *bool, defaultDisabled bool) (int, error) {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	if s.Project == nil {
-		return 0, errors.New("没有项目上下文，无法保存复核开关")
-	}
-	var err error
-	if disabled == nil {
-		err = s.Project.ClearReviewsDisabled()
-	} else {
-		err = s.Project.SetReviewsDisabled(*disabled)
-	}
-	if err != nil {
-		// Same contract as the endpoints: the switch the console is told about
-		// must survive a restart, so a failed write is reported, not swallowed.
-		log.Printf("保存项目复核开关失败：%v", err)
-		return 0, err
-	}
-	live := defaultDisabled
-	if disabled != nil {
-		live = *disabled
-	}
-	if live {
-		return s.closeReviewsLocked(), nil
-	}
-	s.openReviewsLocked()
-	return 0, nil
-}
-
-// verifierPause stops reviews without stopping the engagement: live verifier
-// runs are canceled with the review cause, the commander and executor runs are
-// untouched, and the next verify request is refused until resume.
-func (s *Server) verifierPause(w http.ResponseWriter, r *http.Request) {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	s.SetReviewsPaused(true)
-	canceled := s.CancelReviewsWithCause(model.CancelCauseReviewPause, "复核暂停：取消正在跑的复核")
-	writeJSON(w, http.StatusOK, map[string]any{"paused": true, "canceled": canceled})
-}
-
-// verifierResume re-arms reviews. It is explicit and does not wake the
-// commander: the two switches are separate.
-func (s *Server) verifierResume(w http.ResponseWriter, r *http.Request) {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
-	if s.reviewsOff() {
-		// Reviews are closed (--no-verify at boot, or the operator's disable
-		// switch): there is nothing to resume. Re-opening the pause would flip the
-		// prompt back to hiding unverified text while no review can ever run, so
-		// the two states would disagree. Opening reviews is the enable endpoint.
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "复核已关闭（实例默认或本项目关闭）：没有可恢复的复核", "code": "verify_disabled",
-		})
-		return
-	}
-	s.SetReviewsPaused(false)
-	s.SchedulePendingReviews()
-	writeJSON(w, http.StatusOK, map[string]any{"paused": false})
-}
-
-// reviewFact records a human verdict. A person may only say "this does not
-// hold" (reject) or "put it back" (needs_evidence): confirmed is earned by a
-// verifier rerun, never asserted (docs/07, D41). A verdict without a reason is
-// how work silently disappears, so notes are required.
+// reviewFact appends a human verdict. It is a record, not a ledger state: the
+// person may judge the claim passed, failed, or still lacking evidence, and the
+// entry says who judged which assertion version with what notes. The fact row,
+// its version and its evidence stay exactly as written; nothing is re-routed,
+// delivered or woken. Notes are required: a verdict without a reason is how work
+// silently disappears.
 func (s *Server) reviewFact(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	f, ok := s.Store.FactByID(id)
 	if !ok {
 		writeErr(w, 404, "fact not found")
+		return
+	}
+	if f.Withdrawn() {
+		writeErr(w, http.StatusConflict, "事实已撤回：撤回的记录不再判定")
 		return
 	}
 	if f.Kind != "vuln" && f.Kind != "cred" {
@@ -3497,9 +3179,9 @@ func (s *Server) reviewFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch body.Verdict {
-	case "reject", "needs_evidence":
+	case "pass", "reject", "needs_evidence":
 	default:
-		writeErr(w, 400, "人工只能判定不成立（reject）或退回未验证（needs_evidence）；已证实必须由复核重跑得出")
+		writeErr(w, 400, "判定只能是 pass（通过）、reject（不成立）或 needs_evidence（证据不足）；它只追加一条记录，不改事实")
 		return
 	}
 	notes := strings.TrimSpace(body.Notes)
@@ -3508,9 +3190,8 @@ func (s *Server) reviewFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The verdict is a judgement about the text the operator read, so it names the
-	// version that page showed. Without it the store binds the verdict to whatever
-	// version is current at write time (store.go:1145): a page left open while the
-	// executor re-states the claim would then reject an assertion nobody read.
+	// version that page showed. A page left open while the executor re-states the
+	// claim would otherwise label an assertion nobody read.
 	claimVersion, claimHash := f.ClaimVersion, f.ClaimHash
 	if body.ClaimVersion != 0 && body.ClaimVersion != f.ClaimVersion {
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -3537,9 +3218,6 @@ func (s *Server) reviewFact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// A verdict changes the fact row; related directions should learn the new
-	// version now rather than on the next watch tick.
-	s.routeAndDeliver()
 	writeJSON(w, 200, map[string]any{"review": rev})
 }
 
@@ -3567,12 +3245,12 @@ func (s *Server) createReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // listReports returns every report, with the staleness recomputed: a report is
-// only as good as the ledger it was written from (docs/08, D27).
+// only as good as the ledger it was written from.
 func (s *Server) listReports(w http.ResponseWriter, r *http.Request) {
-	cur, scope, revisedAt := s.contentDigest(), report.ScopeDigest(s.ReportScope()), s.reportDocumentRevision()
+	cur, scope := s.contentDigest(), report.ScopeDigest(s.ReportScope())
 	list := report.List(s.CaseRoot)
 	for i := range list {
-		list[i].Status = effectiveStatus(list[i], cur, scope, revisedAt)
+		list[i].Status = effectiveStatus(list[i], cur, scope)
 	}
 	writeJSON(w, 200, map[string]any{"reports": list})
 }
@@ -3581,15 +3259,13 @@ func (s *Server) listReports(w http.ResponseWriter, r *http.Request) {
 // the report was generated. A report written against a ledger that has since
 // moved no longer matches it, and that is stale from then on. The list, the
 // detail view and the file handler read this one function, so a report cannot be
-// listed as stale and still be served as fresh.
-func effectiveStatus(m report.Meta, digest, scope string, revisedAt time.Time) string {
+// listed as stale and still be served as fresh. Only a content-digest difference
+// makes a ready report stale; time alone does not.
+func effectiveStatus(m report.Meta, digest, scope string) string {
 	if m.Status == report.StatusReady {
 		ledgerChanged := m.SourceDigest != "" && m.SourceDigest != digest
 		scopeChanged := m.ScopeDigest != "" && m.ScopeDigest != scope
-		// Reports written before scope fingerprints can still be invalidated
-		// by a later project-document revision.
-		legacyScopeChanged := m.ScopeDigest == "" && !m.CreatedAt.IsZero() && revisedAt.After(m.CreatedAt)
-		if ledgerChanged || scopeChanged || legacyScopeChanged {
+		if ledgerChanged || scopeChanged {
 			return report.StatusStale
 		}
 	}
@@ -3609,18 +3285,6 @@ func (s *Server) ReportScope() string {
 	return strings.Join(parts, "\n\n")
 }
 
-func (s *Server) reportDocumentRevision() time.Time {
-	var latest time.Time
-	if s.Store != nil {
-		for _, doc := range s.Store.Documents() {
-			if (doc.Kind == store.DocumentScope || doc.Kind == store.DocumentConstraints) && doc.UpdatedAt.After(latest) {
-				latest = doc.UpdatedAt
-			}
-		}
-	}
-	return latest
-}
-
 // contentDigest is the ledger fingerprint reports are compared against.
 func (s *Server) contentDigest() string {
 	return board.ContentDigest(board.Build(s.Store, 20))
@@ -3631,16 +3295,16 @@ func (s *Server) contentDigest() string {
 const unreportedLimit = 20
 
 // unreportedNote states the boundary where the data is produced, because the
-// figure is easy to over-read: a report cites a fact id, not a claim version, so
+// figure is easy to over-read: a report cites a fact id and its claim version, so
 // a conclusion re-declared after the report still counts as cited, and a stale
 // report still counts. Only a report that passed its own checks counts: a draft
 // or a report whose validation failed is not a delivered citation, and letting
 // it vouch for its facts would hide exactly the gap this view exists to show.
 // The projection is a set difference, not a coverage claim.
-const unreportedNote = "按「事实 ID + 断言版本」算差：只有已通过校验（status=ready）报告里的 fact_claim_version 与当前断言版本相同才算已收录；旧报告引用过 v1、事实已是 v2 时，本清单仍列出该事实并给出历史引用。没有版本信息的历史报告标为版本未知，不用当前状态倒推历史。没通过校验的报告的引用不算已入，单独列在 uncounted；没出现在名单里不代表结论未复核或报告有误。"
+const unreportedNote = "按「事实 ID + 断言版本」算差：报告引用绑定的是事实 ID 与该行的 fact_claim_version，只有已交付报告里的版本与当前断言版本相同才算已收录；旧报告引用过 v1、事实已是 v2 时，本清单仍列出该事实并给出历史引用。没有版本信息的历史报告标为版本未知，不用当前状态倒推历史；没通过交付门的报告引用不算已入，单独列在 uncounted。没出现在名单里不代表结论有误，只说明交付的报告没有覆盖当前断言。"
 
-// unreportedFact is one verified conclusion no delivered report cites at its
-// current claim version.
+// unreportedFact is one live conclusion no delivered report cites at its current
+// claim version.
 type unreportedFact struct {
 	ID    string `json:"fact"`
 	Title string `json:"title"`
@@ -3658,40 +3322,32 @@ type reportCitationRef struct {
 }
 
 // reportPrecheck answers "what would the report contain right now" without
-// spending a model run: how many findings have been verified, how many are still
-// unverified, and which verified ones no report cites yet. The console asks
-// before writing a report that would carry candidates — the report is still
-// legal, but the operator should choose that knowingly (D100).
+// spending a model run: how many conclusions are live, how many are withdrawn,
+// how many live ones a delivered report already cites at their current
+// assertion, and which live ones are still uncovered. The console asks before
+// writing a report so the operator can see the coverage shape; the report itself
+// is still legal either way.
 func (s *Server) reportPrecheck(w http.ResponseWriter, r *http.Request) {
 	db := s.Store.Snapshot()
-	reportable, unverified, rejected, withdrawn := 0, 0, 0, 0
-	verified := make([]model.Fact, 0, len(db.Facts))
+	reportable, withdrawn := 0, 0
+	live := make([]model.Fact, 0, len(db.Facts))
 	for _, f := range db.Facts {
 		switch f.Kind {
 		case "vuln", "cred":
 		default:
 			continue
 		}
-		switch f.Status {
-		case "withdrawn":
+		if f.Withdrawn() {
 			withdrawn++
-			continue
-		case "rejected":
-			rejected++
 			continue
 		}
 		reportable++
-		switch f.Status {
-		case "unverified":
-			unverified++
-		case "verified":
-			verified = append(verified, f)
-		}
+		live = append(live, f)
 	}
 	citations, unreadable, uncounted := s.reportFactCitations()
-	sort.Slice(verified, func(i, j int) bool { return verified[i].ID < verified[j].ID })
-	unreported := make([]unreportedFact, 0, len(verified))
-	for _, f := range verified {
+	sort.Slice(live, func(i, j int) bool { return live[i].ID < live[j].ID })
+	unreported := make([]unreportedFact, 0, len(live))
+	for _, f := range live {
 		if citedAtClaim(citations[f.ID], f.ClaimVersion) {
 			continue
 		}
@@ -3700,6 +3356,7 @@ func (s *Server) reportPrecheck(w http.ResponseWriter, r *http.Request) {
 		unreported = append(unreported, unreportedFact{ID: f.ID, Title: f.Title, Previous: previous})
 	}
 	total := len(unreported)
+	cited := len(live) - total
 	if len(unreported) > unreportedLimit {
 		unreported = unreported[:unreportedLimit]
 	}
@@ -3713,13 +3370,11 @@ func (s *Server) reportPrecheck(w http.ResponseWriter, r *http.Request) {
 		evidence = &evidencePrecheck{Checked: true, Missing: missing, Conflicts: conflicts}
 	}
 	writeJSON(w, 200, map[string]any{
-		"reportable":       reportable,
-		"unverified":       unverified,
-		"rejected":         rejected,
-		"withdrawn":        withdrawn,
-		"running":          s.Reports != nil && s.Reports.Busy(),
-		"reviews_disabled": s.ReviewsDisabled(),
-		"evidence":         evidence,
+		"reportable": reportable,
+		"withdrawn":  withdrawn,
+		"cited":      cited,
+		"running":    s.Reports != nil && s.Reports.Busy(),
+		"evidence":   evidence,
 		"unreported": map[string]any{
 			"total":                   total,
 			"limit":                   unreportedLimit,
@@ -3833,7 +3488,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "report not found")
 		return
 	}
-	m.Status = effectiveStatus(m, s.contentDigest(), report.ScopeDigest(s.ReportScope()), s.reportDocumentRevision())
+	m.Status = effectiveStatus(m, s.contentDigest(), report.ScopeDigest(s.ReportScope()))
 	writeJSON(w, 200, m)
 }
 
@@ -3867,7 +3522,7 @@ func (s *Server) serveReportFile(w http.ResponseWriter, r *http.Request) {
 	}
 	status := meta.Status
 	if meta.Status == report.StatusReady && s.Store != nil {
-		status = effectiveStatus(meta, s.contentDigest(), report.ScopeDigest(s.ReportScope()), s.reportDocumentRevision())
+		status = effectiveStatus(meta, s.contentDigest(), report.ScopeDigest(s.ReportScope()))
 	}
 	if status != report.StatusReady && filepath.Clean(rel) != report.ChecksFile {
 		writeErr(w, 409, reportNotDeliverable(meta, status))
@@ -4024,7 +3679,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		return h
 	}
 	for _, f := range s.Store.ListFacts("", 0) {
-		// A withdrawn or rejected service is not part of the observed surface.
+		// A withdrawn host or service is not part of the observed surface.
 		if f.Unusable() {
 			continue
 		}
@@ -4062,60 +3717,12 @@ func splitService(title string) (string, string, bool) {
 
 // ---- pocs ----
 
-// listPOCs is the template library view. Templates are just files in one
-// directory: the executor points neutron at it with -t (docs/13-pocs.md).
-// q/offset/limit page the library server-side; without them the whole list is
-// returned for older callers.
 func (s *Server) listPOCs(w http.ResponseWriter, r *http.Request) {
-	if s.POCs == nil {
-		writeErr(w, 503, "POC 库未配置")
-		return
-	}
-	q := r.URL.Query().Get("q")
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit > 500 {
-		limit = 500
-	}
-	all := s.POCs.List()
-	page, matched := pocs.Page(all, q, offset, limit)
-	writeJSON(w, 200, map[string]any{
-		"dir":     s.POCs.Dir,
-		"pocs":    page,
-		"total":   len(all),
-		"matched": matched,
-	})
+	s.POCs.ServeCatalog(w, r)
 }
 
-// importPOCs copies a nuclei/neutron template file or directory into the
-// library. Relative paths resolve against the case root, like every other
-// import (docs/13-pocs.md).
 func (s *Server) importPOCs(w http.ResponseWriter, r *http.Request) {
-	if s.POCs == nil {
-		writeErr(w, 503, "POC 库未配置")
-		return
-	}
-	var req struct {
-		Path string `json:"path"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid json: "+err.Error())
-		return
-	}
-	req.Path = strings.TrimSpace(req.Path)
-	if req.Path == "" {
-		writeErr(w, 400, "需要 path：模板文件或目录（相对案例目录）")
-		return
-	}
-	if !filepath.IsAbs(req.Path) {
-		req.Path = filepath.Join(s.CaseRoot, filepath.FromSlash(req.Path))
-	}
-	res, err := s.POCs.Import(req.Path)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	writeJSON(w, 200, res)
+	s.POCs.ServeImport(w, r, s.CaseRoot)
 }
 
 // pocDir returns the library path for the dispatch brief, or "" when empty.
@@ -4138,14 +3745,7 @@ func (s *Server) exportBundle(w http.ResponseWriter, r *http.Request) {
 	dir := filepath.Join(s.DataDir, "bundles")
 	name := "case-" + time.Now().Format("20060102-150405") + ".zip"
 	out := filepath.Join(dir, name)
-	// The archive carries the instance state that is invisible in project data:
-	// a project can be premise_policy=verified_only while this instance runs no
-	// verifier at all, and reading only the policy afterwards would claim a
-	// stricter run than happened (2026-11-22 export).
-	m, err := bundle.ExportLedger(s.CaseRoot, s.Store, out, bundle.RuntimeFacts{
-		ReviewEnabled:      !s.ReviewsDisabled(),
-		ReviewBootDisabled: s.ReviewBootDisabled(),
-	})
+	m, err := bundle.ExportLedger(s.CaseRoot, s.Store, out)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -4198,121 +3798,6 @@ func (s *Server) getBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	http.ServeFile(w, r, p)
-}
-
-// autoVerify starts at most one batch of automatic reviews for one intent. The
-// candidate set is the enumerable store queue (ReviewCandidates), not "the
-// newest 50 facts": a direction with more than 50 observations would otherwise
-// push an old vuln/cred out of every automatic pass (F11).
-//
-// The batch is a per-call bound; the durable cursor plus wrap-around keeps every
-// candidate reachable across calls and restarts. The cursor is the last candidate
-// this pass handled, so a pause/delete/shutdown leaves it there and a resume
-// starts with the first untouched candidate; a busy fact is skipped (the ring
-// revisits it), and a review that ends without a usable verdict records a short
-// cooldown instead of spending another model run on every wake.
-func (s *Server) autoVerify(intentID string) {
-	ctx := s.Ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.autoVerifyWithContext(ctx, intentID)
-}
-
-// autoVerifyWithContext is the pump's form: the pump owns the review context,
-// so a pause/close can cancel the verifier run instead of waiting for it.
-func (s *Server) autoVerifyWithContext(ctx context.Context, intentID string) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	// The review switch also covers the automatic path: a paused review set
-	// must not spend tokens just because a run happened to finish.
-	if s.Store == nil || s.reviewsOff() || !s.automaticReviewsEnabled() || s.ReviewsPaused() || s.deleting.Load() || s.closing.Load() {
-		return
-	}
-	// One pass per direction: the cursor below is a read-modify-write, and two
-	// passes that interleave it can move it past a candidate neither reviewed.
-	unlock := s.lockReviewPass(intentID)
-	defer unlock()
-	start := s.Store.ReviewCursor(intentID)
-	facts, _ := s.Store.ReviewCandidates(intentID, start, autoVerifyBatch, s.reviewPolicy())
-	if len(facts) == 0 {
-		return
-	}
-	cursor := start
-	reviewed, busy, cooling, blocked, failed := 0, 0, 0, 0, 0
-	for _, f := range facts {
-		// Stop before the first candidate this pass did not reach: the cursor
-		// stays on the last handled candidate, so a resumed pass continues with
-		// this one instead of skipping it.
-		if !s.automaticReviewsEnabled() || s.ReviewsPaused() || s.reviewsOff() || s.deleting.Load() || s.closing.Load() || ctx.Err() != nil {
-			break
-		}
-		previous := cursor
-		cursor = f.ID
-		if s.Verifier.Busy(f.ID) {
-			busy++
-			continue
-		}
-		if a, isBlocked := s.reviewBlocked(f); isBlocked {
-			blocked++
-			log.Printf("自动复核 %s（%s）：%s，等待断言或证据变化（%s）",
-				f.ID, clipRunes(f.Title, 60), a.Outcome, clipRunes(a.Reason, 200))
-			continue
-		}
-		now := time.Now()
-		if wait, ok := s.reviewCoolingDown(f, now); ok {
-			cooling++
-			log.Printf("自动复核 %s（%s）：上次运行失败，冷却中（约 %s 后重试）",
-				f.ID, clipRunes(f.Title, 60), wait.Round(time.Second))
-			continue
-		}
-		review, err := s.Verifier.Run(ctx, f.ID)
-		if err != nil {
-			if s.ReviewsPaused() || s.reviewsOff() || s.deleting.Load() || s.closing.Load() || ctx.Err() != nil {
-				cursor = previous
-				break
-			}
-			failed++
-			retry := time.Now().Add(reviewRetryCooldown)
-			s.recordReviewAttempt(f, store.ReviewAttemptRunFailed, err.Error(), "", time.Now(), &retry)
-			log.Printf("自动复核 %s（%s）失败，进入冷却：%v", f.ID, clipRunes(f.Title, 60), err)
-			continue
-		}
-		switch review.Verdict {
-		case "pass":
-			s.clearReviewFailure(f)
-			reviewed++
-		case "reject":
-			// An independent veto is a verdict, not a broken run: it is shown
-			// separately and is not retried on a timer.
-			failed++
-			s.recordReviewAttempt(f, store.ReviewAttemptRejected, review.Notes, review.VerifierRun, time.Now(), nil)
-			log.Printf("自动复核 %s（%s）：独立复核否决（%s）", f.ID, clipRunes(f.Title, 60), clipRunes(review.Notes, 200))
-			reviewed++
-		default:
-			// needs_evidence: the run happened but the material did not support a
-			// verdict. Retrying the same assertion/evidence set would only pay for
-			// the same answer again; wait for a material change.
-			failed++
-			s.recordReviewAttempt(f, store.ReviewAttemptNeedsEvidence, review.Notes, review.VerifierRun, time.Now(), nil)
-			log.Printf("自动复核 %s（%s）：%q，等待补充材料或更正断言（%s）",
-				f.ID, clipRunes(f.Title, 60), review.Verdict, clipRunes(review.Notes, 200))
-		}
-	}
-	if err := s.Store.SetReviewCursor(intentID, cursor); err != nil {
-		log.Printf("自动复核 %s：记录复核游标失败：%v", intentID, err)
-	}
-	if reviewed+busy+cooling+blocked+failed > 0 {
-		log.Printf("自动复核 %s：本批 %d 个候选，%d 个得到结论，%d 个未得结论，%d 个忙碌跳过，%d 个冷却跳过，%d 个等待材料",
-			intentID, len(facts), reviewed, failed, busy, cooling, blocked)
-	}
-	if reviewed > 0 && s.Decider != nil {
-		s.wakeCommanderIfNeeded("review")
-	}
-	if reviewed > 0 {
-		go s.pump()
-	}
 }
 
 // ---- goals ----
@@ -4374,14 +3859,15 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.wakeAfterOperatorWrite(r, "goal")
 	writeJSON(w, 201, g)
 }
 
-// pinGoal is the operator's manual seal: one evidence row plus the reason, with
-// no citation requirement beyond verified_only's admission. It is deliberately
-// operator-only — a session closes its goal through completeGoal, which enforces
-// the ledger's citation rules — so a guessed intent id cannot hand-stamp the
-// operator's endpoint (cmd/saker auth also 404s /met for the harness credential).
+// pinGoal is the operator's manual seal: one evidence row plus the reason. It
+// is deliberately operator-only — a session closes its goal through
+// completeGoal, which enforces the ledger's citation rules — so a guessed
+// intent id cannot hand-stamp the operator's endpoint (cmd/saker auth also
+// 404s /met for the harness credential).
 func (s *Server) pinGoal(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if harnessSession(r) {
@@ -4399,10 +3885,12 @@ func (s *Server) pinGoal(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r.Body, &req) {
 		return
 	}
-	policy := s.premisePolicy()
-	if policy == model.PremiseVerifiedOnly && len(req.From) == 0 {
+	if len(req.From) == 0 {
+		// The evidence names the receipt; the facts citing it make the citation
+		// list. The first usable one is enough — the operator pinned by proof,
+		// not by fact id.
 		for _, f := range s.Store.ListFacts("", 0) {
-			if model.PremiseIssue(f, policy) != "" {
+			if f.Unusable() || !model.ReviewableKind(f.Kind) || len(f.EvidenceIDs) == 0 {
 				continue
 			}
 			for _, eid := range f.EvidenceIDs {
@@ -4416,15 +3904,11 @@ func (s *Server) pinGoal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if policy == model.PremiseVerifiedOnly {
-		ready := s.readiness(s.Store.Snapshot(), model.Intent{FromFactIDs: req.From}, policy, true)
-		if !ready.Ready {
-			writeErr(w, 400, "支持证据或当前断言未通过核验，请先检查前提")
-			return
-		}
+	if problem := s.goalEvidenceProblem(req.From); problem != "" {
+		writeErr(w, 400, "支持证据未通过校验，请先检查："+problem)
+		return
 	}
-	g, err := s.Store.PinGoalByRunGate(id, req.EvidenceID, req.Note, req.From, "",
-		store.GoalGate{ReviewsOff: s.ReviewsDisabled()}, policy)
+	g, err := s.Store.PinGoalByRun(id, req.EvidenceID, req.Note, req.From, "")
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -4435,6 +3919,7 @@ func (s *Server) pinGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "目标已盖章，但操作员审计写入失败："+err.Error())
 		return
 	}
+	s.wakeAfterOperatorWrite(r, "goal")
 	writeJSON(w, 200, g)
 }
 
@@ -4499,6 +3984,7 @@ func (s *Server) reopenGoal(w http.ResponseWriter, r *http.Request) {
 			stampedBy, stampedAt, goal.Note, err))
 		return
 	}
+	s.wakeAfterOperatorWrite(r, "goal")
 	writeJSON(w, 200, g)
 }
 
@@ -4651,6 +4137,7 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 			if supportPurpose(run.Purpose) {
 				continue
 			}
+			run.LiveObservation = nil
 			visible = append(visible, run)
 		}
 		runs = visible
@@ -4740,12 +4227,6 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 		guard = &g
 	}
 	// Review/report queue state is operator-side post-processing: the commander
-	// and executors only see facts and their review verdicts, not the queue that
-	// produces reports. A zeroed summary keeps the response shape stable.
-	reviews := reviewSummary{}
-	if !harnessSession(r) {
-		reviews = s.reviewSummary()
-	}
 	// Pause kind is a machine code, not prose: the console must not infer "who
 	// paused" from the reason text. The operator board also carries the whole
 	// action contract (available pause/resume/append-goal plus the counters they
@@ -4772,11 +4253,7 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 	digest := board.Digest(v)
 	if harnessSession(r) {
 		deciderView = sessionDeciderStatus{Enabled: st.Enabled, Paused: st.Paused, PausedReason: st.PausedReason}
-		if s.ReviewsDisabled() {
-			v = board.ForSessionOpen(v)
-		} else {
-			v = board.ForSession(v)
-		}
+		v = board.ForSession(v)
 	}
 	writeJSON(w, 200, struct {
 		board.View
@@ -4800,7 +4277,6 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 		// evidence paths that could not be registered). Bounded; the full list
 		// is on each run in /api/runs (task-17).
 		HandoffWarnings  []boardRunWarnings     `json:"handoff_warnings,omitempty"`
-		Reviews          reviewSummary          `json:"reviews"`
 		OperatorFrontier []operatorFrontierItem `json:"operator_frontier,omitempty"`
 	}{View: v, Decider: deciderView, ProjectPaused: projectPaused, ProjectPauseKind: pauseKind,
 		OperatorFrontier: operatorFrontier,
@@ -4809,7 +4285,7 @@ func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
 
 		Usage:           board.Tokens(s.Store, time.Now()),
 		Digest:          digest,
-		HandoffWarnings: recentHandoffWarnings(s.Store, 5, harnessSession(r)), Reviews: reviews})
+		HandoffWarnings: recentHandoffWarnings(s.Store, 5, harnessSession(r))})
 }
 
 func (s *Server) triggerDecide(w http.ResponseWriter, r *http.Request) {
@@ -5410,11 +4886,9 @@ func (s *Server) wasCanceled(runID string) bool {
 // This is transient lifetime state, independent of the durable project pause.
 func (s *Server) BeginShutdown() int {
 	n := s.Lifecycle.BeginShutdown()
-	s.reviewPumpMu.Lock()
-	if s.reviewPumpCancel != nil {
-		s.reviewPumpCancel()
-	}
-	s.reviewPumpMu.Unlock()
+	// No preparation can outlive shutdown: admission is sealed above, so a
+	// reserved direction would only stay invisible to the sweeps for nothing.
+	s.clearIntentReservations()
 	// The commander's session credential belongs to this runtime. The collab
 	// registry is process-wide, so leaving it resolvable after shutdown would
 	// keep a live commander token for a project that no longer runs.
@@ -5453,11 +4927,6 @@ func (s *Server) CancelProjectWorkExcept(cause, reason, skipRunID string) int {
 	return s.Lifecycle.CancelProjectWorkExcept(cause, reason, skipRunID)
 }
 
-// CancelReviewsWithCause stops the live reviews only; project work is untouched.
-func (s *Server) CancelReviewsWithCause(cause, reason string) int {
-	return s.Lifecycle.CancelReviewsWithCause(cause, reason)
-}
-
 // TrackPurposeRun hands one report run to the control plane. The returned func
 // unregisters it and reports the structured cancel cause ("" when nobody
 // stopped it); report.Generate calls it exactly once, after the executor
@@ -5470,9 +4939,9 @@ func (s *Server) TrackPurposeRun(runID string, cancel context.CancelFunc) func()
 // TrackReviewRun hands one verifier run to the control plane. It is the review
 // half of TrackPurposeRun, with one deliberate difference: the project pause
 // does not cancel it. An operator may re-prove a finding while the engagement
-// is paused; only delete/shutdown, or the explicit review switch, stop it
-// (D137). Registering under reviewRuns is also what keeps CancelAllWithCause
-// (shutdown/delete) complete while CancelProjectWorkWithCause stays selective.
+// is paused; only delete or shutdown stops it. Registering under reviewRuns is
+// also what keeps CancelAllWithCause (shutdown/delete) complete while
+// CancelProjectWorkWithCause stays selective.
 func (s *Server) TrackReviewRun(runID string, cancel context.CancelFunc) func() string {
 	return s.Lifecycle.TrackReviewRun(runID, cancel)
 }

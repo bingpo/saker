@@ -372,7 +372,7 @@
   }
 
   .saker-page-header {
-    background: color-mix(in oklab, var(--card) 72%, var(--background));
+    background: linear-gradient(115deg, color-mix(in oklab, var(--primary) 6%, var(--card)), var(--card) 48%);
   }
 
 
@@ -390,7 +390,26 @@
   .saker-panel-header {
     border-start-start-radius: inherit;
     border-start-end-radius: inherit;
-    background: color-mix(in oklab, var(--surface-2) 27%, var(--card));
+    background: color-mix(in oklab, var(--surface-2) 42%, var(--card));
+  }
+
+  .saker-conversation [aria-label="对话记录"],
+  .saker-conversation-composer {
+    scrollbar-gutter: stable;
+  }
+
+  .saker-conversation [aria-label="对话记录"] {
+    background: color-mix(in oklab, var(--background) 60%, var(--card));
+  }
+
+  .saker-conversation-composer,
+  .saker-run-summary {
+    background: color-mix(in oklab, var(--surface-2) 22%, var(--card));
+  }
+
+  .saker-run-metrics > div > div:nth-child(2) {
+    font-size: clamp(0.95rem, 2cqi, 1.125rem);
+    overflow-wrap: anywhere;
   }
 
   .saker-metric-grid {
@@ -760,6 +779,11 @@
    inside that share instead of growing the column past the map. */
 .saker-graph-legend-body {
   overscroll-behavior: contain;
+  max-block-size: max(6rem, 33cqb);
+}
+.saker-commander-body {
+  overscroll-behavior: contain;
+  max-block-size: max(5rem, 34cqb);
 }
 .saker-graph-filter > .saker-graph-grip {
   translate: 42% 42%;

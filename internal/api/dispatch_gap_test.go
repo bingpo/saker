@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/kksty/saker/internal/model"
-	"github.com/kksty/saker/internal/store"
 )
 
 // A dispatch whose evidence chain is thin still runs and leaves a note. Reviews
@@ -31,7 +30,7 @@ func TestDispatchRecordsEvidenceGapAsNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, gaps, err := p.Store.PrepareRunInput(run.ID, in, s.premisePolicy(), store.DispatchGate{ReviewsOff: true})
+	_, gaps, err := p.Store.PrepareRunInput(run.ID, in)
 	if err != nil {
 		t.Fatalf("dispatch refused a thin evidence chain instead of recording it: %v", err)
 	}

@@ -50,13 +50,14 @@ export function projectStatusSummary(
   const goalsMet = contract ? contract.facts.goals_met : board.goals.met
   const goalsTotal = contract ? contract.facts.goals_total : board.goals.total
   const directionsPending = contract
-    ? contract.facts.pending_directions
-    : Math.max(0, board.intents.pending - (board.intents.held ?? 0))
+    ? Math.max(0, contract.facts.pending_directions - (contract.facts.parked_directions ?? 0))
+    : Math.max(0, board.intents.pending - (board.intents.stopped ?? 0))
+  // `blocked_on` annotates a direction whose mounted facts are gone/withdrawn or
+  // rejected; it does not block dispatch. `ready:false` on its own is not that
+  // signal — the board also clears it for stopped pending directions, which wait
+  // for an explicit run/retry/continue — so only the blocked list counts here.
+  // The server already keeps parked directions out of the frontier.
   const frontier = board.frontier ?? []
-  // `ready:false` on its own is not a premise signal: the board also clears it
-  // for failed / review_failed / held intents (internal/board/board.go:114-121),
-  // and those need a retry or an explicit resume, not a premise check. Only the
-  // blocked list means "a from_fact is gone or rejected", so only it counts here.
   const directionsBlocked = frontier.filter((item) => (item.blocked_on?.length ?? 0) > 0).length
   const waiting = board.waiting_intents?.length ?? 0
   const failedRuns = board.runs.failed

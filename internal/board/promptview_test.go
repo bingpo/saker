@@ -16,10 +16,10 @@ func TestForPromptClipsSummariesAndKeepsShape(t *testing.T) {
 			ID: "in_1", Title: "意图一", Summary: long, Status: "running", Attempts: 2,
 		}},
 		RecentFacts: []Item{{
-			ID: "f_1", Title: "事实一", Summary: long, Status: "verified", Evidence: 3,
+			ID: "f_1", Title: "事实一", Summary: long, Evidence: 3,
 		}},
 		Frontier: []FrontierItem{{
-			ID: "in_2", Title: "意图二", Ready: false, Blocked: []string{"f_x（已否定）"},
+			ID: "in_2", Title: "意图二", Ready: false, Blocked: []string{"f_x（已撤回）"},
 		}},
 	}
 
@@ -41,7 +41,7 @@ func TestForPromptClipsSummariesAndKeepsShape(t *testing.T) {
 	if len(got.RecentFacts) != 1 || got.RecentFacts[0].Evidence != 3 {
 		t.Fatalf("fact metadata lost: %+v", got.RecentFacts)
 	}
-	if got.Frontier[0].Blocked[0] != "f_x（已否定）" {
+	if got.Frontier[0].Blocked[0] != "f_x（已撤回）" {
 		t.Fatalf("frontier premise lost: %+v", got.Frontier)
 	}
 

@@ -7,6 +7,7 @@ import {
   FOCUS_LAYERS,
   focusCounts,
   focusFactQueryHref,
+  focusFactState,
   focusLayerHint,
   focusLayerLabel,
   focusReasonLabel,
@@ -233,17 +234,24 @@ function FocusRow({
    *  engine. */
   defer: boolean
 }) {
-  const missing = fact.status === 'missing'
+  const state = focusFactState(fact)
+  // A present row is the normal case and adds no badge; only a withdrawn or
+  // missing reference is called out.
+  const flagged = state !== 'recorded'
   return (
     <li
       className={`py-2.5 transition-colors hover:bg-surface-2/60 ${defer ? '[contain-intrinsic-size:auto_7rem] [content-visibility:auto]' : ''}`}
       data-testid="focus-fact"
       data-temperature={fact.temperature}
-      data-status={fact.status}
+      data-status={state}
     >
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
         <span className={badgeClass(fact.temperature)}>{temperatureLabel(fact.temperature)}</span>
-        <span className={missing ? 'font-medium text-destructive' : 'text-ink-3'}>{focusStatusLabel(fact.status)}</span>
+        {flagged && (
+          <span className={state === 'missing' ? 'font-medium text-destructive' : 'text-warning'}>
+            {focusStatusLabel(state)}
+          </span>
+        )}
         <span className="font-mono text-ink-3">{fact.id}</span>
         {fact.kind ? <span className="text-ink-3">{fact.kind}</span> : null}
       </div>
@@ -262,7 +270,7 @@ function FocusRow({
         <a className="underline decoration-hairline underline-offset-2 hover:text-ink" href={focusFactQueryHref(fact.query, project)} target="_blank" rel="noreferrer">
           按 id 查询
         </a>
-        {onOpenFact && !missing ? (
+        {onOpenFact && state !== 'missing' ? (
           <Button size="xs" variant="ghost" onClick={() => onOpenFact(fact.id)}>
             在图谱中打开
           </Button>

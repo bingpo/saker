@@ -48,7 +48,6 @@ func (s *Store) AddGoalIdempotent(g model.Goal) (model.Goal, bool, error) {
 	g.Closed, g.ClosedAt, g.ClosedReason = false, nil, ""
 	g.EvidenceID = ""
 	g.From, g.FromClaimVersions, g.CompletedAt, g.Note = nil, nil, nil, ""
-	g.CompletionPolicy = ""
 	g.ReceiptStale, g.ReceiptChanged = false, nil
 	g.CreatedAt = time.Now()
 	s.db.Goals = append(s.db.Goals, g)

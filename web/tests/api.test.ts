@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { File } from 'node:buffer'
-import { ApiError, api } from '../src/lib/api.ts'
+import { ApiError, api, formatIntentActionError } from '../src/lib/api.ts'
 
 test('native IOA project and instance views use distinct read-only endpoints', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -65,23 +65,25 @@ test('unavailable human action is sent as a distinct receipt, not completed logi
   }
 })
 
-test('cancelIntent refuses an empty reason before any request, and sends a trimmed reason otherwise', async () => {
+test('parkIntent refuses an empty reason before any request, sends a trimmed reason, and cancelIntent is removed', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const originalFetch = globalThis.fetch
   const calls: { url: string; body: unknown }[] = []
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { pathname: '/p/fixture/' } } })
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null })
-    return new Response('{"intent_id":"in_example","run_id":"r_1","held":true}')
+    return new Response('{"id":"in_example","status":"parked","park_reason":"意图越界","stopped_by":"operator"}')
   }
   try {
-    await assert.rejects(api.cancelIntent('in_example', '   '), /没有理由的停止等于丢工作/)
+    assert.equal('cancelIntent' in api, false, 'cancelIntent route was removed')
+    await assert.rejects(api.parkIntent('in_example', '   '), /没有理由的停放等于丢工作/)
     assert.equal(calls.length, 0, 'an empty reason must not reach the wire')
-    const result = await api.cancelIntent('in_example', '  意图越界  ')
+    const result = await api.parkIntent('in_example', '  意图越界  ')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, '/p/fixture/api/intents/in_example/cancel')
+    assert.equal(calls[0].url, '/p/fixture/api/intents/in_example/park')
     assert.deepEqual(calls[0].body, { reason: '意图越界' })
-    assert.equal(result.held, true)
+    assert.equal(result.status, 'parked')
+    assert.equal(result.stopped_by, 'operator')
   } finally {
     globalThis.fetch = originalFetch
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
@@ -89,17 +91,19 @@ test('cancelIntent refuses an empty reason before any request, and sends a trimm
   }
 })
 
-test('a 409 stop keeps the server reason and status for the dialog to show', async () => {
+test('a 409 park or stopped_by_operator keeps the server reason, status and code', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const originalFetch = globalThis.fetch
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { pathname: '/p/fixture/' } } })
   globalThis.fetch = async () =>
-    new Response('{"error":"意图 in_example 已经是 failed：用 retry 或 park，不要 cancel"}', { status: 409 })
+    new Response('{"error":"意图由操作员停止：请让操作员处理","code":"stopped_by_operator"}', { status: 409 })
   try {
-    await assert.rejects(api.cancelIntent('in_example', '重复停止'), (error: unknown) => {
+    await assert.rejects(api.reopenIntent('in_example'), (error: unknown) => {
       assert.ok(error instanceof ApiError)
       assert.equal(error.status, 409)
-      assert.match(error.message, /用 retry 或 park/)
+      assert.equal(error.code, 'stopped_by_operator')
+      assert.match(formatIntentActionError(error), /stopped_by_operator/)
+      assert.match(formatIntentActionError(error), /操作员/)
       return true
     })
   } finally {
@@ -133,33 +137,6 @@ test('project export is a JSON POST and import uploads the archive as the body',
     // in the page and defeat the server's temp-file streaming path.
     assert.ok(calls[1].body instanceof File)
     assert.equal(typeof calls[1].body, 'object')
-  } finally {
-    globalThis.fetch = originalFetch
-    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
-    else Reflect.deleteProperty(globalThis, 'window')
-  }
-})
-
-test('the review switch is project-scoped and distinct from the project pause', async () => {
-  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  const originalFetch = globalThis.fetch
-  const calls: { url: string; method: string }[] = []
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { pathname: '/p/acme/' } } })
-  globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), method: init?.method ?? 'GET' })
-    return new Response('{"paused":false,"enabled":true}', { status: 200 })
-  }
-  try {
-    await api.verifierStatus()
-    await api.pauseReviews()
-    await api.resumeReviews()
-    // /api/project/pause stays a different endpoint: pausing reviews never
-    // resumes or pauses the engagement (D137).
-    assert.deepEqual(calls, [
-      { url: '/p/acme/api/verifier', method: 'GET' },
-      { url: '/p/acme/api/verifier/pause', method: 'POST' },
-      { url: '/p/acme/api/verifier/resume', method: 'POST' },
-    ])
   } finally {
     globalThis.fetch = originalFetch
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)

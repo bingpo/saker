@@ -29,7 +29,7 @@ func TestRecordVulnCarriesSeverityIntoTheLibrary(t *testing.T) {
 	}
 	h := &hub{vulns: lib}
 	h.recordVuln(p, model.Fact{
-		ID: "f_1", Kind: "vuln", Title: "越权读订单", Status: "verified",
+		ID: "f_1", Kind: "vuln", Title: "越权读订单",
 		Severity: model.SeverityCritical,
 	}, nil)
 	entries := lib.List("p_1", "", 10)

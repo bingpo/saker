@@ -15,11 +15,11 @@ import { groupRunHistory, runGroupKey, type RunGroup } from '../src/lib/run-hist
 import { orderReviewEntries, type ReviewEntry, type ReviewOrder } from '../src/lib/run-review.ts'
 import { breadcrumbPath, graphNodeOrder } from '../src/lib/graph-filter.ts'
 import { buildGraph, stepID, type GraphEdge, type GraphNode } from '../src/graph/model.ts'
-import type { Intent, Review, Run } from '../src/lib/types.ts'
+import type { FactReview, Intent, Run } from '../src/lib/types.ts'
 
 // ---- reference implementations: the exact pre-migration code ----
 
-function refSortReviewsNewestFirst(reviews: Review[]): Review[] {
+function refSortReviewsNewestFirst(reviews: FactReview[]): FactReview[] {
   return [...reviews].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))
 }
 
@@ -102,7 +102,7 @@ function refBreadcrumbPath(
 
 // ---- helpers ----
 
-function review(id: string, created: string): Review {
+function review(id: string, created: string): FactReview {
   return { id, fact_id: 'f_1', verdict: 'pass', created_at: created }
 }
 
@@ -179,7 +179,7 @@ test('claim review order matches copy-then-sort and leaves the caller array alon
   ]
   const before = ids(reviews)
   // Frozen input: an in-place sort would throw instead of silently reordering.
-  const sorted = sortReviewsNewestFirst(Object.freeze([...reviews]) as Review[])
+  const sorted = sortReviewsNewestFirst(Object.freeze([...reviews]) as FactReview[])
   assert.deepEqual(ids(sorted), ids(refSortReviewsNewestFirst(reviews)))
   assert.deepEqual(ids(sorted), ['new', 'tie-a', 'tie-b', 'old'])
   assert.deepEqual(ids(reviews), before)

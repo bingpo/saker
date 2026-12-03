@@ -50,28 +50,21 @@ func SeverityRank(sev string) int {
 }
 
 // Intent status values. An intent is the unit of offensive work dispatched to
-// an executor; it is claimed atomically, never leased.
+// an executor. Starting a run claims it atomically in the same ledger
+// transaction that writes the run row (store.StartIntentRun), so pending goes
+// straight to running and there is no separate claimed state. A failed run is
+// not a state either: the intent returns to pending with the failure recorded
+// on StoppedReason, and only parked and done end a direction.
 const (
 	StatusPending = "pending"
-	StatusClaimed = "claimed"
 	StatusRunning = "running"
 	// StatusWaiting is a business state: the direction's current turn yielded
 	// because it is waiting for an external result, a human action, or a wake. It
 	// has no live run, so the watchdog must not "recover" it and dispatch must not
 	// claim it; only its wait condition (or its deadline) moves it back to pending.
 	StatusWaiting = "waiting"
-	// StatusReviewing is the fixed settlement phase between a successful run and
-	// done: the run's new report-bound facts are being re-proven. It has no live
-	// executor run and must not be dispatched again, but it is not settled: a
-	// waiting parent and the commander must not treat its facts as final yet.
-	StatusReviewing = "reviewing"
-	StatusDone      = "done"
-	StatusFailed    = "failed"
-	// StatusReviewFailed is a terminal review verdict on a completed run: the
-	// work ran, but at least one produced conclusion could not be proven. It is
-	// retryable in place like failed; it is not a dispatchable pending state.
-	StatusReviewFailed = "review_failed"
-	StatusParked       = "parked"
+	StatusDone    = "done"
+	StatusParked  = "parked"
 )
 
 // Run status values. A cancellation is our decision, not the executor's
@@ -84,13 +77,17 @@ const (
 )
 
 // Run cancel causes. Canceled is one status but several very different events:
-// a steer is a continuation, a restart is deployment, a stop-loss is policy, and
+// a steer is a continuation, a restart is deployment, a park is a decision, and
 // a watchdog kill is supervision. Keeping the cause structured lets the console
 // say "转续话" without re-parsing the free-text exit_reason.
 const (
-	CancelCauseSteer    = "steer"
-	CancelCauseRetry    = "retry"
-	CancelCauseStopLoss = "stop_loss"
+	CancelCauseSteer = "steer"
+	CancelCauseRetry = "retry"
+	// CancelCausePark is the one-step park of a running direction: the control
+	// plane stops the live run so the direction can settle as parked — "ended by
+	// a decision" (superseded, waiting on a premise, not to be done) — instead of
+	// wearing a failure that reads like a real stop.
+	CancelCausePark = "park"
 	// CancelCauseHandoff is a planned replacement: the direction continues in a
 	// new session with a handoff, so it must not read as a failure or steer.
 	CancelCauseHandoff  = "handoff"
@@ -108,22 +105,16 @@ const (
 	CancelCauseWorkerKill = "worker_kill"
 	// CancelCausePause is the whole-project switch. It is not the operator
 	// canceling one direction: it stops every live intent run and the report
-	// runs that dispatch never started. Verifier runs are deliberately not part
-	// of it: reviews have their own switch (CancelCauseReviewPause) so an
-	// operator can re-prove a finding while the engagement is paused (D137).
+	// runs that dispatch never started.
 	CancelCausePause = "pause"
-	// CancelCauseReviewPause is the review kill switch, independent of the
-	// project pause: it stops live verifier runs and refuses new ones without
-	// resuming the commander or the executor (D137).
-	CancelCauseReviewPause = "review_pause"
 	// OperatorWait yields a turn to a persisted human condition, preserving
 	// the session and wait without running the model/evaluator while waiting.
 	CancelCauseOperatorWait = "operator_wait"
 	// CancelCauseModelStall is the liveness stop: a weak model kept answering
 	// with empty assistant messages (each followed by another llm_request) and
-	// never called a tool or ended the turn. It is not a task verdict — the
-	// direction is held for an operator/decision retry, not marked done/failed
-	// by the model's opinion (docs/17 §3.6 liveness, final-e2e I1).
+	// never called a tool or ended the turn. It is not a task verdict: the
+	// direction stops at pending under the watchdog's stop, not marked done or
+	// failed by the model's opinion (docs/17 §3.6 liveness, final-e2e I1).
 	CancelCauseModelStall = "model_stall"
 	// CancelCauseRoundTimeout is the commander round's wall-clock limit: the
 	// decision did not finish in time, so the round was cut. It is neither a
@@ -158,10 +149,8 @@ type Interjection struct {
 // executor brief never reads this field, because a note is written by the
 // decider (which saw the run's internals) about the executor, not to it.
 const (
-	IntentNoteRetry     = "retry"
-	IntentNoteSteer     = "steer"
-	IntentNoteReview    = "review"
-	IntentNoteBootstrap = "bootstrap"
+	IntentNoteRetry = "retry"
+	IntentNoteSteer = "steer"
 	// IntentNoteOrphan explains a child that was failed because its parent
 	// direction ended before it ever started. It is a note, not a park: the
 	// child is not promoted to an independent direction, and an explicit retry
@@ -176,14 +165,13 @@ const (
 	IntentNoteSettle = "settle"
 )
 
-// HoldActor* values live on Intent.HeldBy: who set the sticky stop. A worker
-// killed by its parent stores that parent's participant id instead of a role.
+// StopActor* values live on Intent.StoppedBy: who stopped the direction and
+// took it out of automatic dispatch. The operator's stop is not the commander's
+// to override.
 const (
-	HoldActorOperator  = "operator"
-	HoldActorCommander = "commander"
-	HoldActorWorker    = "worker"
-	HoldActorWatchdog  = "watchdog"
-	HoldActorUnknown   = "unknown"
+	StopActorOperator  = "operator"
+	StopActorCommander = "commander"
+	StopActorWatchdog  = "watchdog"
 )
 
 // IntentNote is one retry/steer remark kept next to the direction it explains.
@@ -200,9 +188,9 @@ type IntentNote struct {
 // Intent is one direction of offensive work.
 type Intent struct {
 	// ContextFactIDs are explicit references the direction reads: recorded
-	// observations that inform the work without being necessary premises.
-	// FromFactIDs stays the hard prerequisite list; a reference never blocks a
-	// dispatch, and the two are different edges in the graph.
+	// observations that inform the work without being mounted as its basis.
+	// FromFactIDs is the mounted basis; a reference never blocks a dispatch,
+	// and the two are different edges in the graph.
 	ContextFactIDs []string `json:"context_fact_ids,omitempty"`
 	// PinnedFactIDs are references the operator wants kept in the hot layer
 	// regardless of age or relevance ranking. They change focus, not validity.
@@ -226,11 +214,10 @@ type Intent struct {
 	Description string   `json:"description"`
 	Doc         string   `json:"doc,omitempty"`
 	FromFactIDs []string `json:"from_fact_ids,omitempty"`
-	// FromFactClaims records the claim version of each premise when the
-	// direction was created. A later revision of a premise is surfaced in the
-	// board frontier as "premise_changed": it is a judgement input for the
-	// commander, not an automatic block (the dispatch gate still checks the
-	// records that exist now).
+	// FromFactClaims records the claim version of each mounted fact when the
+	// direction was created. A later revision of a mounted fact is surfaced in
+	// the board frontier as "premise_changed": it is a judgement input for the
+	// commander, not an automatic block.
 	FromFactClaims map[string]uint64 `json:"from_fact_claims,omitempty"`
 	// Skills are extra harness skills for this intent: a name under
 	// <data>/skills/ or an absolute SKILL.md path (docs/06, D23).
@@ -239,6 +226,10 @@ type Intent struct {
 	// evaluator (-e). Empty means "stop when the agent stops calling tools";
 	// a criterion lets a long run keep going until it is actually met.
 	Eval string `json:"eval,omitempty"`
+	// EvalRounds is the optional pacing spec the harness hands its evaluator:
+	// a number is the hard round cap, prose is the "keep going" judgement. Empty
+	// means the harness default (cap 20, no extra guidance).
+	EvalRounds string `json:"eval_rounds,omitempty"`
 	// MaxTurns is an optional cap on the harness agent loop. 0 means the
 	// harness default; audit has no equivalent flag.
 	MaxTurns int `json:"max_turns,omitempty"`
@@ -263,34 +254,19 @@ type Intent struct {
 	HandoffVersion   int      `json:"handoff_version,omitempty"`
 	HandoffOperation string   `json:"handoff_operation,omitempty"`
 	Handoff          *Handoff `json:"handoff,omitempty"`
-	// Aborted marks a descendant whose subtree was cancelled. A cancelled run
-	// normally returns the intent to pending (D19), but an aborted child must
-	// settle as failed so its parent's wait does not hang on a direction nobody
-	// will ever dispatch.
-	Aborted bool   `json:"aborted,omitempty"`
-	Status  string `json:"status"`
-	// Hold is the operator/commander's "do not auto-dispatch" flag. A canceled
-	// intent goes back to pending (D19), and without this the next round's
-	// dispatchPending would immediately start it again — cancel would not
-	// cancel. Held intents stay pending until an explicit retry/run clears it.
-	Hold bool `json:"hold,omitempty"`
-	// HeldBy records who set the current Hold, because "may this be restarted?"
-	// depends on it: the operator's stop is not the commander's to override, a
-	// parent may restart the worker it killed, and an automatic liveness stop may
-	// be retried by whoever owns the direction. Values are the HoldActor*
-	// constants, or the participant id ("pt_<intent>") of the parent that killed
-	// this worker. Empty on legacy rows and whenever Hold is false.
-	HeldBy string `json:"held_by,omitempty"`
-	// HoldReason is the short text recorded with HeldBy (the stop reason without
-	// the "止损：" display prefix). It is audit context, not an instruction.
-	HoldReason string `json:"hold_reason,omitempty"`
-	// Bootstrap marks a no-premise direction created by a harness session after
-	// the project already had facts. It is held until the operator confirms the
-	// first touch; only the operator may retry/run it (the commander cannot clear
-	// the hold itself).
-	Bootstrap  bool `json:"bootstrap,omitempty"`
-	Attempts   int  `json:"attempts"`
-	SteerCount int  `json:"steer_count,omitempty"`
+	Status           string   `json:"status"`
+	// StoppedBy is who stopped this direction and left it out of automatic
+	// dispatch: an actor constant (StopActor*), or empty when only the last run
+	// failed. A pending direction carries the fields too: automatic paths (the
+	// scheduler, auto-resume, redispatch) skip it until an explicit run/retry/
+	// continue clears them, and the operator's stop is not the commander's to
+	// override.
+	StoppedBy string `json:"stopped_by,omitempty"`
+	// StoppedReason is the short text recorded with StoppedBy, or the failure
+	// of the last run when StoppedBy is empty. Audit context, not an instruction.
+	StoppedReason string `json:"stopped_reason,omitempty"`
+	Attempts      int    `json:"attempts"`
+	SteerCount    int    `json:"steer_count,omitempty"`
 	// SayCount records mid-flight messages independently of continuations.
 	// Neither counter is an admission or fee limit.
 	SayCount int `json:"say_count,omitempty"`
@@ -301,20 +277,16 @@ type Intent struct {
 	// Notes is the retry/steer commentary about this direction. It is shown in
 	// the console and read by the decider; BuildPrompt never reads it, so a
 	// note cannot become an executor constraint (D72).
-	Notes     []IntentNote `json:"notes,omitempty"`
-	ClaimedBy string       `json:"claimed_by,omitempty"`
-	// ReviewFailedFacts is the unresolved set from the last fixed-review phase.
-	// A retry must re-review these facts (or see them corrected) even when the
-	// new run declares nothing new; otherwise a bare re-run could flip
-	// review_failed to done without changing the rejected assertion.
-	ReviewFailedFacts []string `json:"review_failed_facts,omitempty"`
-	ParkReason        string   `json:"park_reason,omitempty"`
-	// ParkedPremiseFactIDs is the snapshot of premises that were not usable when
-	// the direction was parked. It is empty for a park that was not premise-
-	// blocked. The control plane uses it to tell a stale park reason from a still
-	// blocked direction: when every recorded premise becomes usable, the parked
-	// direction gets a parked_premise_ready attention (and the console offers a
-	// reopen) instead of leaving the old prose in place forever.
+	Notes      []IntentNote `json:"notes,omitempty"`
+	ClaimedBy  string       `json:"claimed_by,omitempty"`
+	ParkReason string       `json:"park_reason,omitempty"`
+	// ParkedPremiseFactIDs is the snapshot of the mounted facts that were
+	// withdrawn, rejected, or missing when the direction was parked. It is empty
+	// for a park that was not premise-blocked. The control plane uses it to tell
+	// a stale park reason from a still blocked direction: when every recorded
+	// fact is present and not withdrawn or rejected, the parked direction gets a
+	// parked_premise_ready attention (and the console offers a reopen) instead
+	// of leaving the old prose in place forever.
 	ParkedPremiseFactIDs []string `json:"parked_premise_fact_ids,omitempty"`
 	// ParkedPremiseClaims records the claim version each blocked premise had at
 	// park time, so the notice can say the blocker actually changed rather than
@@ -329,19 +301,14 @@ type Intent struct {
 	DoneFactIDs    []string   `json:"done_fact_ids,omitempty"`
 	DoneRunIDs     []string   `json:"done_run_ids,omitempty"`
 	DoneAt         *time.Time `json:"done_at,omitempty"`
-	// DoneFactClaims and DoneFactStatuses freeze what the settler actually
-	// accepted: the claim version and the review status each cited fact had at
-	// settlement time. They are written once and never moved by a later edit, so
-	// "what did we accept then" stays answerable after the assertion changes.
-	DoneFactClaims   map[string]uint64 `json:"done_fact_claims,omitempty"`
-	DoneFactStatuses map[string]string `json:"done_fact_statuses,omitempty"`
-	// DoneUnverified records the settlement-time verdict the response already
-	// returned (`done_unverified`); it belongs to the receipt, not to a per-read
-	// calculation.
-	DoneUnverified bool `json:"done_unverified,omitempty"`
+	// DoneFactClaims freezes what the settler actually accepted: the claim
+	// version each cited fact had at settlement time. It is written once and
+	// never moved by a later edit, so "what did we accept then" stays answerable
+	// after the assertion changes.
+	DoneFactClaims map[string]uint64 `json:"done_fact_claims,omitempty"`
 	// DoneReceiptStale and DoneReceiptChanged are read-side observations: the
 	// stored receipt is left as stamped, and a cited claim that has since been
-	// corrected, withdrawn or rejected is named here so the console can ask for
+	// corrected or withdrawn is named here so the console can ask for
 	// re-confirmation.
 	DoneReceiptStale   bool      `json:"done_receipt_stale,omitempty"`
 	DoneReceiptChanged []string  `json:"done_receipt_changed,omitempty"`
@@ -366,8 +333,6 @@ func (in *Intent) ClearDoneDeclared() {
 	in.DoneRunIDs = nil
 	in.DoneAt = nil
 	in.DoneFactClaims = nil
-	in.DoneFactStatuses = nil
-	in.DoneUnverified = false
 	in.DoneReceiptStale = false
 	in.DoneReceiptChanged = nil
 }
@@ -483,10 +448,12 @@ type WaitResult struct {
 }
 
 // Settled reports whether a status is terminal for waiting purposes. Waiting is
-// deliberately not settled: a direction that is itself waiting is still open work.
+// deliberately not settled: a direction that is itself waiting is still open
+// work. A pending direction whose last run failed is not settled either — it
+// carries the failure on StoppedReason and waits for a decision.
 func Settled(status string) bool {
 	switch status {
-	case StatusDone, StatusFailed, StatusReviewFailed, StatusParked:
+	case StatusDone, StatusParked:
 		return true
 	}
 	return false
@@ -494,15 +461,33 @@ func Settled(status string) bool {
 
 // Fact is a recorded observation or conclusion produced by one intent.
 //
-// Confidence is observed (an executor saw it) or inferred (derived by the
-// decider or by heuristic ingestion). Status is unverified until a verifier
-// re-runs the proof; only report-bound facts are verified.
+// The row records what the writer observed and how it was obtained; it carries
+// no verification verdict. Independent reviews are append-only Review records
+// bound to one assertion version, so how far a claim can be trusted is read
+// from the fact, its evidence and its reviews together. A withdrawn row stays
+// readable but cannot support a premise, a receipt or a report finding.
+// DeclarationInvocation is the trusted tool-call identity a structured
+// declaration was submitted under. Saker verifies it against the run journal
+// before the ledger write; it is never taken from model prose.
+type DeclarationInvocation struct {
+	RunID     string `json:"run_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	TurnID    string `json:"turn_id,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+}
+
 type Fact struct {
 	// DeclarationID is the writer's stable identity for this observation: the
 	// same id re-declared means "the same observation, updated"; a different id
 	// is a different observation even with the same title. It defaults to the
 	// facts.jsonl byte range, which makes re-reading a settled file idempotent.
 	DeclarationID string `json:"declaration_id,omitempty"`
+	// Invocation records the verified tool invocation that produced a structured
+	// declaration: run, session, turn and call. It is provenance, not part of the
+	// claim fingerprint, so re-declaring the same observation from a later call
+	// does not bump the assertion version. A nil value is a file declaration from
+	// before the structured entry existed.
+	Invocation *DeclarationInvocation `json:"invocation,omitempty"`
 	// ClaimVersion starts at 1 and increments whenever the assertion changes
 	// (summary/doc/evidence/tags/proof/context or observation time). Reviews
 	// bind to the version they proved; a changed claim returns to unverified.
@@ -530,17 +515,11 @@ type Fact struct {
 	Doc                 string `json:"doc,omitempty"`
 	// DeclaredConfidence is the writer's own claim about how this was obtained:
 	// observed (something was seen) or inferred (read off, guessed, derived).
-	// It is the base the effective Confidence is recomputed from, and the store
-	// never rewrites it — an inference must not become an observation by being
-	// forgotten.
+	// The store never rewrites it — an inference must not become an observation
+	// by being forgotten. It is part of the assertion fingerprint, so re-declaring
+	// a different base is a new claim version.
 	DeclaredConfidence string `json:"declared_confidence,omitempty"`
-	// Confidence is derived, not declared: it is inferred when the base is
-	// inferred or when any hard premise of the direction is not verified,
-	// otherwise the base itself. It labels the assertion without being part of
-	// it, so moving it neither bumps the claim version nor invalidates a review
-	// (store.claimHash excludes it).
-	Confidence string `json:"confidence"`
-	Origin     string `json:"origin,omitempty"` // declared|derived|heuristic
+	Origin             string `json:"origin,omitempty"` // declared|derived|heuristic
 	// Severity is an optional label: critical|high|medium|low, empty = ungraded.
 	// It is bookkeeping, not part of the assertion — it is deliberately absent
 	// from store.claimHash, so re-grading a proven conclusion keeps its version
@@ -577,13 +556,12 @@ type Fact struct {
 	// artifact store), or a file the run named that is gone. They are recorded
 	// instead of dropping the fact: a finding whose only support was a live URL
 	// still deserves a line in "scope and limitations" (D44).
-	Refs   []Ref  `json:"refs,omitempty"`
-	Status string `json:"status"` // unverified|verified|rejected|withdrawn
+	Refs []Ref `json:"refs,omitempty"`
 	// The withdrawal bookkeeping below records that the authoring direction or
-	// the operator said "this record should not stand". It is not a review
-	// verdict: a withdrawn fact is unusable as a premise or a report finding,
-	// but the row, its evidence and its version history stay readable. The
-	// fields bind to RetractedClaimVersion; a later correction starts a new
+	// the operator said "this record should not stand". Withdrawn is the only
+	// state a fact has: a withdrawn fact is unusable as a premise or a report
+	// finding, but the row, its evidence and its version history stay readable.
+	// The fields bind to RetractedClaimVersion; a later correction starts a new
 	// assertion version and clears them (store.UpdateFact), so withdrawal can
 	// never be used to launder new content under an old id.
 	RetractedAt           *time.Time `json:"retracted_at,omitempty"`
@@ -595,13 +573,14 @@ type Fact struct {
 }
 
 // Withdrawn reports whether the current assertion was withdrawn. Withdrawal is
-// an authorship statement ("this record should not have been made"), distinct
-// from rejected ("an independent rerun did not reproduce it").
-func (f Fact) Withdrawn() bool { return f.Status == "withdrawn" }
+// an authorship statement ("this record should not have been made"), recorded
+// on the row itself; it is the only state a fact carries beyond its claim.
+func (f Fact) Withdrawn() bool { return f.RetractedAt != nil }
 
 // Unusable reports that the row must not support a premise, a goal receipt, a
-// handoff or a report finding. The row itself stays in the ledger for audit.
-func (f Fact) Unusable() bool { return f.Status == "withdrawn" || f.Status == "rejected" }
+// handoff or a report finding. A fact is unusable exactly when it was
+// withdrawn; the row itself stays in the ledger for audit.
+func (f Fact) Unusable() bool { return f.Withdrawn() }
 
 // AssumptionLabel marks an assertion whose declared base is inference instead of
 // observation. It states what the row is, not what to do with it: the reader
@@ -611,17 +590,8 @@ const AssumptionLabel = "假设（推断）"
 
 // Assumption reports whether the writer declared this assertion as inferred
 // rather than observed. DeclaredConfidence is the writer's own claim and the
-// store never rewrites it (store.AddFact only fills it when empty), so the label
-// survives a passing review — unlike Confidence, which is derived and can move.
-// A row written before the field existed falls back to Confidence, the same
-// slot its claim hash reads (store.claimHash).
-func (f Fact) Assumption() bool {
-	base := f.DeclaredConfidence
-	if base == "" {
-		base = f.Confidence
-	}
-	return base == "inferred"
-}
+// store never rewrites it (store.AddFact only fills it when empty).
+func (f Fact) Assumption() bool { return f.DeclaredConfidence == "inferred" }
 
 // Ref is where a claim says its support lives, when that place is not a file
 // the ledger can open. Scheme is one of the Ref* constants below.
@@ -652,9 +622,9 @@ const (
 //
 // Status is the writer's declaration, not a verdict: only Confirmed(facts)
 // answers "may this be called confirmed", from a non-empty provenance whose
-// every source is verified, carries evidence and is not withdrawn or rejected.
-// It is re-derived on every read, so a later review promotes the row and a
-// withdrawal downgrades it without rewriting the stored declaration.
+// every source exists, is not withdrawn, carries evidence and matches the claim
+// version the confirmation bound. It is re-derived on every read, so a later
+// withdrawal downgrades the row without rewriting the stored declaration.
 //
 // Doc is prompt text handed to a later executor. It is never executed, and it
 // is treated as untrusted: the brief says "核对再用".
@@ -748,18 +718,19 @@ const (
 	PlaybookDeadEnd = "dead_end"
 )
 
-// Message is one participant-to-participant message. It is a record of a
-// conversation, not a fact: nothing in the fact, board, review or report paths
-// reads it, and a message never becomes evidence.
+// Message is the API view of one message send, and the decode shape of a legacy
+// ledger row. New messages are stored only in IOA; the ledger never gains a row
+// for one. The fields the control plane actually reads are ID/EventID (the
+// application identity), DeliveryID (the IOA transport id), the endpoint ids,
+// Kind/Text/FactRefs/InReplyTo, Interrupt/Chain and the timestamps. The
+// delivery-lifecycle fields below them exist only so an old ledger can still be
+// decoded and inspected; nothing writes or advances them any more.
 //
 // Participants are derived from intents (one logical participant per intent,
 // stable across run generations); the ids are assigned by the control plane, not
-// supplied by the caller. Seq is the per-project read cursor; IdempotencyKey is
-// the caller's retry key and is unique per sender.
-// MessageDelivery is one attempt to hand a message to a receiving run. The list
-// keeps redelivery history separate from the current delivery fields, so a late
-// receipt can be checked against the attempt it belongs to instead of confirming
-// the newest one.
+// supplied by the caller.
+// MessageDelivery is a legacy delivery-attempt record: no current code appends
+// one. It stays only to decode old rows.
 type MessageDelivery struct {
 	DeliveryID string    `json:"delivery_id,omitempty"`
 	RunID      string    `json:"run_id,omitempty"`
@@ -937,10 +908,9 @@ type Goal struct {
 	// of the two wrote the words — and an audit column that reads "operator" for
 	// a model's write is worse than no column. Each goal version is a ledger
 	// snapshot, so the value is per-revision like CreatedByRun.
-	UpdatedBy        string `json:"updated_by,omitempty"`
-	CompletionPolicy string `json:"completion_policy,omitempty"`
-	ID               string `json:"id"`
-	Statement        string `json:"statement"`
+	UpdatedBy string `json:"updated_by,omitempty"`
+	ID        string `json:"id"`
+	Statement string `json:"statement"`
 	// Start is the operator's starting point for this goal (what is known now).
 	// Empty on the goal created together with a project: there the project brief
 	// is the start, so repeating it would only duplicate the brief in prompts.
@@ -975,7 +945,10 @@ type Goal struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
-// Review is one verifier verdict on one fact.
+// Review is one independent review record on one fact. It is append-only: it
+// says who looked, when, at which assertion version, with what verdict and
+// notes. It never rewrites the fact — a review is evidence about a claim, not
+// a state of the ledger row.
 type Review struct {
 	// ClaimVersion/ClaimHash are the assertion the verdict actually proved. An
 	// asynchronous verifier carries the version it started with; if the claim
@@ -1029,10 +1002,7 @@ type Handoff struct {
 	Evidence          []string          `json:"evidence,omitempty"`
 	Attempts          []string          `json:"attempts,omitempty"`
 	Wait              *Wait             `json:"wait,omitempty"`
-	// MessageCursor is the highest message seq visible when the handoff was
-	// written, so the next session can read only newer peer messages.
-	MessageCursor uint64    `json:"message_cursor,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	CreatedAt         time.Time         `json:"created_at"`
 }
 
 // MaxRunWarnings bounds one run's diagnostic list. A run that keeps failing must
@@ -1174,14 +1144,24 @@ type BriefArchive struct {
 
 // Run is one executor invocation for one intent.
 type Run struct {
-	NativeSubagentCalls      int             `json:"native_subagent_calls,omitempty"`
+	NativeSubagentCalls int `json:"native_subagent_calls,omitempty"`
+	// NativeSubagentActive is history from before actual session state was
+	// observed: it counted subagent tool calls without results. New runs do not
+	// update it; readers should prefer SessionActivity and fall back to this
+	// only for old rows.
 	NativeSubagentActive     int             `json:"native_subagent_active,omitempty"`
 	OpenToolCalls            map[string]bool `json:"open_tool_calls,omitempty"`
 	HarnessTurnEnded         bool            `json:"harness_turn_ended,omitempty"`
 	NativeSubagentDurationMS int64           `json:"native_subagent_duration_ms,omitempty"`
-	CommanderRound           int             `json:"commander_round,omitempty"`
-	NoteRead                 *NoteRef        `json:"note_read,omitempty"`
-	NoteWrites               []NoteRef       `json:"note_writes,omitempty"`
+	// SessionActivity is the observed state of this run's subagent sessions:
+	// active (a child turn is open), ended (every observed child finished), or
+	// unknown (a delegation was reported but no child session is observable).
+	// Empty means the run never delegated. The watchdog, console and journal all
+	// use this value instead of inferring an active count from tool calls.
+	SessionActivity string    `json:"session_activity,omitempty"`
+	CommanderRound  int       `json:"commander_round,omitempty"`
+	NoteRead        *NoteRef  `json:"note_read,omitempty"`
+	NoteWrites      []NoteRef `json:"note_writes,omitempty"`
 	// Queue time is distinct from execution; nil means it was not measured.
 	QueuedAt           *time.Time `json:"queued_at,omitempty"`
 	ExecutionStartedAt *time.Time `json:"execution_started_at,omitempty"`
@@ -1205,14 +1185,9 @@ type Run struct {
 	InstructionAcks     map[string]uint64 `json:"instruction_acks,omitempty"`
 	DeclarationStart    *int64            `json:"declaration_start,omitempty"`
 	PremiseVersions     map[string]uint64 `json:"premise_versions,omitempty"`
-	PremisePolicy       string            `json:"premise_policy,omitempty"`
-	// ReviewSkipped records that this run's inputs were frozen without the
-	// verified-only gate because the instance runs with review disabled
-	// (--no-verify). The policy field alone cannot tell the two apart.
-	ReviewSkipped bool   `json:"review_skipped,omitempty"`
-	CleanupPhase  string `json:"cleanup_phase,omitempty"`
-	ID            string `json:"id"`
-	IntentID      string `json:"intent_id"`
+	CleanupPhase        string            `json:"cleanup_phase,omitempty"`
+	ID                  string            `json:"id"`
+	IntentID            string            `json:"intent_id"`
 	// Node is the execution location that actually ran (not the one requested):
 	// a vanished node must be visible in the ledger, not silently substituted.
 	Node string `json:"node"`
@@ -1234,6 +1209,27 @@ type Run struct {
 	// it has no price or cost field, and a row that carries the retired keys in
 	// JSON keeps them out of the model as unknown fields.
 	Usage Usage `json:"usage,omitempty"`
+	// UsageSource says whether Usage is the harness's final turn summary
+	// (turn_final) or the per-call subtotal observed before the turn ended
+	// (observed_calls). Empty is a row from before the distinction existed, not
+	// a claim that the total is final.
+	UsageSource string `json:"usage_source,omitempty"`
+	// EvalModelHash / EvalRounds / EvalMaxRounds attribute the harness goal
+	// evaluator that ran inside this turn. Its tokens are already included in
+	// Usage/ChildUsage exactly once; these fields name the route and round, not
+	// an additional amount. 0/empty means the turn was not evaluated or the
+	// harness did not report it.
+	EvalModelHash uint64 `json:"eval_model_hash,omitempty"`
+	EvalRounds    int    `json:"eval_rounds,omitempty"`
+	EvalMaxRounds int    `json:"eval_max_rounds,omitempty"`
+	// EvalPass / EvalReason carry the last evaluator verdict this run received,
+	// so a reader can tell "still working" from "the executor stopped and the
+	// evaluator asked for another round" without re-parsing the run log's status
+	// text. EvalPass is a pointer because a run without a verdict (no eval, or
+	// the harness never reported eval_end) is not "failed": nil means no verdict,
+	// and omitempty keeps that absence out of the JSON.
+	EvalPass   *bool  `json:"eval_pass,omitempty"`
+	EvalReason string `json:"eval_reason,omitempty"`
 	// HandoffFrom / HandoffVersion record that this run started as a replacement
 	// session after a handoff, and which snapshot it consumed.
 	HandoffFrom    string `json:"handoff_from,omitempty"`
@@ -1252,12 +1248,22 @@ type Run struct {
 	EndedAt       *time.Time `json:"ended_at,omitempty"`
 	ExitReason    string     `json:"exit_reason,omitempty"`
 	// CancelCause is structured only when Status is canceled: steer / retry /
-	// stop_loss / restart / watchdog / operator / worker_kill / pause /
+	// park / restart / watchdog / operator / worker_kill / pause /
 	// review_pause. Empty for old rows.
 	CancelCause string `json:"cancel_cause,omitempty"`
 	Events      int    `json:"events"`
 	// SessionID is the native harness identity, independent of this run ID.
 	SessionID string `json:"session_id,omitempty"`
+	// SessionURL / SessionAgent / SessionTurn / SessionCursor are the durable
+	// trajectory locator for that native session: which host owned it, which
+	// agent served it, the last turn and the committed delivery cursor. The case
+	// file (.saker/aop-session.json) is now the transport-local cache; it can be
+	// rehydrated from these fields after a restart or a lost case directory. A
+	// new run on the same direction overwrites them, which is the rotation rule.
+	SessionURL    string `json:"session_url,omitempty"`
+	SessionAgent  string `json:"session_agent,omitempty"`
+	SessionTurn   string `json:"session_turn,omitempty"`
+	SessionCursor string `json:"session_cursor,omitempty"`
 	// ToolFailures counts structured failed tool results, never prose matches.
 	ToolFailures int `json:"tool_failures,omitempty"`
 	// LastEventAt is a live pulse, not bookkeeping history: it is touched in
@@ -1369,9 +1375,100 @@ type Run struct {
 	ContinuedFrom         string                 `json:"continued_from,omitempty"`
 	AutoRedispatchedFrom  string                 `json:"auto_redispatched_from,omitempty"`
 	RedispatchDisposition *RedispatchDisposition `json:"redispatch_disposition,omitempty"`
+	// LiveObservation is a transient console projection of the current run.
+	LiveObservation *RunObservation `json:"live_observation,omitempty"`
+	// Observation is the durable projection of this run's subagent sessions.
+	// A nil value means there is no recorded per-session projection.
+	Observation *RunObservation `json:"observation,omitempty"`
+	// ChildUsage is the subagent subtotal already included in Tokens/Usage. It
+	// is nil for runs that predate the split; Usage.Known stays the parent's
+	// coverage and is never flipped by a child.
+	ChildUsage *ChildUsage `json:"child_usage,omitempty"`
 }
 
+// RedispatchDisposition is why an automatically redispatched run replaced the
+// previous one.
 type RedispatchDisposition struct {
 	State  string `json:"state"`
 	Reason string `json:"reason"`
+}
+
+// RunObservation is the durable projection of one run's subagent sessions. It
+// is separate from the business settlement: the parent turn settles when it
+// ends, and a late child terminal is folded in later without changing the run's
+// status.
+//
+// The journal of the run is the authority for the late events (each backfilled
+// line carries its ObservationCursor). This value is the cached projection the
+// console and the usage roll-up read; after a crash it is rebuilt by replaying
+// the journal from SettledChildUsage.
+type RunObservation struct {
+	// Cursor is the parent timeline's delivery cursor after the last applied
+	// event. An event is applied only after its journal line was written, so
+	// cursor and projection cannot drift past the on-disk record.
+	Cursor string `json:"cursor,omitempty"`
+	// ToolCalls are the parent tool-call ids the settled turn saw. A late
+	// SessionStarted is accepted only when it names one of them.
+	ToolCalls []string `json:"tool_calls,omitempty"`
+	// Children is the per-session record, keyed by the child's session id.
+	Children map[string]ObservedChild `json:"children,omitempty"`
+	// Applied lists the event identities already folded in, so a replay of the
+	// same page does not add the same usage twice.
+	Applied []string `json:"applied,omitempty"`
+	// ChildUsage is the current child subtotal; SettledChildUsage is what the
+	// run row already included at settle. Their difference is the backfill.
+	ChildUsage        ChildUsage `json:"child_usage"`
+	SettledChildUsage ChildUsage `json:"settled_child_usage"`
+	// SettledTokens / SettledUsage are the run row's values at settlement. The
+	// observer republishes them plus the delta, so replay is absolute rather
+	// than additive and cannot compound.
+	SettledTokens int   `json:"settled_tokens"`
+	SettledUsage  Usage `json:"settled_usage"`
+	// SettledEvents is the run's event count at settlement; BackfilledEvents
+	// counts the late child events journaled afterwards.
+	SettledEvents    int `json:"settled_events,omitempty"`
+	BackfilledEvents int `json:"backfilled_events,omitempty"`
+	// Complete means every observed child is terminal and the timeline was
+	// drained. Stopped records why an incomplete projection ended (idle window,
+	// host unreachable); it is a gap, never a guessed terminal.
+	Complete      bool       `json:"complete,omitempty"`
+	Stopped       string     `json:"stopped,omitempty"`
+	StartedAt     time.Time  `json:"started_at"`
+	LastAppliedAt *time.Time `json:"last_applied_at,omitempty"`
+}
+
+// ObservedChild is one subagent session in the run's durable projection.
+type ObservedChild struct {
+	SessionID        string     `json:"session_id"`
+	ParentToolCallID string     `json:"parent_tool_call_id,omitempty"`
+	RunMode          string     `json:"run_mode,omitempty"`
+	ContextMode      string     `json:"context_mode,omitempty"`
+	Ended            bool       `json:"ended,omitempty"`
+	Closed           bool       `json:"closed,omitempty"`
+	Usage            ChildUsage `json:"usage"`
+	// Turns is keyed by turn id and generation, so a reused id stays a distinct
+	// execution instead of overwriting the earlier total.
+	Turns []ObservedTurn `json:"turns,omitempty"`
+}
+
+// ObservedTurn is one turn of an observed child.
+type ObservedTurn struct {
+	ID         string     `json:"id"`
+	Generation int        `json:"generation,omitempty"`
+	Ended      bool       `json:"ended,omitempty"`
+	Usage      ChildUsage `json:"usage"`
+}
+
+// ChildUsage is a subagent token subtotal. The run row keeps its own Known flag
+// as the parent session's coverage; this value carries the children's coverage
+// separately.
+type ChildUsage struct {
+	Tokens            int  `json:"tokens,omitempty"`
+	InputTokens       int  `json:"input_tokens,omitempty"`
+	OutputTokens      int  `json:"output_tokens,omitempty"`
+	CachedInputTokens int  `json:"cached_input_tokens,omitempty"`
+	CacheWriteTokens  int  `json:"cache_write_tokens,omitempty"`
+	UsageRequests     int  `json:"usage_requests,omitempty"`
+	UsageMissing      int  `json:"usage_missing,omitempty"`
+	UsageKnown        bool `json:"usage_known,omitempty"`
 }

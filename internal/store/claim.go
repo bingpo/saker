@@ -16,18 +16,15 @@ import (
 // new content, so the write is refused and the fact stays unverified.
 var ErrReviewConflict = errors.New("复核依据的断言版本已变化：旧结论不能落到新版本上")
 
-// claimHash fingerprints the part of a fact a verifier proves. The display
-// title, review status, origin, provenance bookkeeping and identity are
-// excluded: renaming a row or recording a verdict must not invalidate the same
-// proof. Evidence is included because adding evidence changes what the claim
-// rests on — that is a new assertion, not the old one with a nicer label.
+// claimHash fingerprints the part of a fact a reviewer judges. The display
+// title, withdrawal bookkeeping, origin and identity are excluded: renaming a
+// row or recording a review must not invalidate the same proof. Evidence is
+// included because adding evidence changes what the claim rests on — that is a
+// new assertion, not the old one with a nicer label.
 //
-// The confidence slot holds the *declared* base, not the derived label. A label
-// that moves when a premise gains or loses verification is not an assertion
-// change, so hashing the effective value would unverify rows for a derivation
-// they never made. Rows written before DeclaredConfidence existed fall back to
-// their current Confidence, which is exactly the value this slot held before, so
-// their hashes do not move.
+// The confidence slot holds the declared base, never a derived label: a base
+// that moved because a premise was withdrawn is not an assertion change. Rows
+// from schema 17 on always carry DeclaredConfidence.
 func claimHash(f model.Fact) string {
 	tags, evidence, refs := slices.Clone(f.Tags), slices.Clone(f.EvidenceIDs), slices.Clone(f.Refs)
 	slices.Sort(tags)
@@ -39,9 +36,6 @@ func claimHash(f model.Fact) string {
 		return strings.Compare(a.Locator, b.Locator)
 	})
 	base := f.DeclaredConfidence
-	if base == "" {
-		base = f.Confidence
-	}
 	// The struct field order is the hash contract: reordering fields changes
 	// every hash and would silently unverify the whole ledger.
 	raw, _ := json.Marshal(struct {

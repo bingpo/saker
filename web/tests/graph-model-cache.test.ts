@@ -27,8 +27,7 @@ function fact(id: string, over: Partial<Fact> = {}): Fact {
     kind: 'note',
     title: id,
     summary: '',
-    confidence: 'observed',
-    status: 'unverified',
+    declared_confidence: 'observed',
     claim_version: 1,
     created_at: '2026-11-12T00:00:00Z',
     ...over,
@@ -115,17 +114,17 @@ test('changing the initiator refreshes task details without changing task owners
 
 // --- fact corrections that keep the same status --------------------------
 
-test('a corrected fact title rebuilds the model although the status did not change', () => {
-  const first = resolve(null, source([fact('f_1', { title: '旧标题', status: 'unverified' })]))
-  const second = resolve(first, source([fact('f_1', { title: '更正后的标题', status: 'unverified' })]))
+test('a corrected fact title rebuilds the model', () => {
+  const first = resolve(null, source([fact('f_1', { title: '旧标题' })]))
+  const second = resolve(first, source([fact('f_1', { title: '更正后的标题' })]))
   assert.notEqual(second.sig, first.sig)
   assert.notEqual(second.model, first.model, 'a retitled fact must rebuild the model')
   assert.equal(second.model.byId.get('f:f_1')?.label, '更正后的标题')
 })
 
-test('a corrected summary (claim version bumped) rebuilds the model with the same status', () => {
-  const before = fact('f_1', { title: '暴露面', summary: '旧摘要', claim_version: 1, status: 'unverified' })
-  const after = fact('f_1', { title: '暴露面', summary: '更正后的摘要', claim_version: 2, status: 'unverified' })
+test('a corrected summary (claim version bumped) rebuilds the model', () => {
+  const before = fact('f_1', { title: '暴露面', summary: '旧摘要', claim_version: 1 })
+  const after = fact('f_1', { title: '暴露面', summary: '更正后的摘要', claim_version: 2 })
   const first = resolve(null, source([before]))
   const second = resolve(first, source([after]))
   assert.notEqual(second.sig, first.sig)

@@ -44,8 +44,8 @@ func TestWatchdogCancelRedispatchesSameIntent(t *testing.T) {
 	stopRunning(t, s)
 }
 
-// The operator's cancel is a decision. CancelIntent holds the direction before
-// stopping the run, and this path must never undo that hold.
+// The operator's cancel is a decision. The run settles parked, and the
+// redispatch path must never undo that stop.
 func TestOperatorCancelDoesNotRedispatch(t *testing.T) {
 	s, ex, in := newSteerServer(t)
 	live, _ := s.Store.GetIntent(in.ID)
@@ -54,7 +54,7 @@ func TestOperatorCancelDoesNotRedispatch(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		got, ok := s.Store.GetIntent(in.ID)
-		return ok && got.Status == model.StatusFailed && got.Hold
+		return ok && got.Status == model.StatusParked && got.StoppedBy == model.StopActorOperator
 	})
 	time.Sleep(200 * time.Millisecond)
 	if n := len(runsOf(t, s.Store, in.ID)); n != 1 {

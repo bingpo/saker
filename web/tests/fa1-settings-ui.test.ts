@@ -57,7 +57,7 @@ async function mountSettings(saved: Record<string, unknown> = {}, egress: Record
   const settings = { base_url: 'http://gateway.test/v1', model: 'route', provider: 'openai', api_key_set: true, configured: true, ...saved }
   api.settings = async () => settings
   api.projectIndex = async () => ({ projects: [] })
-  api.runtimeSettings = async () => ({ auxiliary_concurrency: 1, max_auxiliary_concurrency: 8, reviews_disabled: false })
+  api.runtimeSettings = async () => ({ auxiliary_concurrency: 1, max_auxiliary_concurrency: 8 })
   api.egress = async () => egress
   await act(async () => { renderer = create(React.createElement(ConfirmProvider, null, React.createElement(SettingsPage))) })
   return settings
@@ -223,17 +223,6 @@ test('saving model settings preserves drafts in initially empty settings fields'
   await act(async () => { await button('保存并应用').props.onClick() })
   assert.equal(field('MCP 服务器 JSON').props.value, draft)
   assert.equal(field('捕获保留上限（MiB）').props.value, '4096')
-})
-
-test('changing the default review switch preserves an unsaved concurrency edit', async () => {
-  await mountSettings()
-  api.saveRuntimeSettings = async () => ({ auxiliary_concurrency: 1, max_auxiliary_concurrency: 8, reviews_disabled: true })
-  const field = () => renderer!.root.findByProps({ 'aria-label': '复核与报告并发' })
-  const toggle = renderer!.root.findAllByProps({ id: 'review-default' }).find((node) => typeof node.props.onCheckedChange === 'function')!
-  // Updating the shared runtime response used to reset the other panel's input.
-  await act(async () => field().props.onChange({ target: { value: '3' } }))
-  await act(async () => toggle.props.onCheckedChange(false))
-  assert.equal(field().props.value, '3')
 })
 
 test('the settings tablist has one tab stop and arrow keys move it with the panel', async () => {

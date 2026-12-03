@@ -38,7 +38,7 @@ func buildProject(t *testing.T) string {
 	}
 	if _, err := st.AddFact(model.Fact{
 		ID: "f_1", IntentID: in.ID, Kind: "host", Title: "10.0.0.5:8080",
-		Summary: "固定摘要", Status: "unverified", Confidence: "observed",
+		Summary: "固定摘要", DeclaredConfidence: "observed",
 	}); err != nil {
 		t.Fatalf("add fact: %v", err)
 	}
@@ -122,8 +122,8 @@ func TestRunIsReadOnlyAndLeavesNoSideFiles(t *testing.T) {
 	if env.ReadMode != "direct_immutable" && env.ReadMode != "temp_copy" {
 		t.Fatalf("unexpected read mode %q", env.ReadMode)
 	}
-	if len(env.Metrics) != 13 {
-		t.Fatalf("metrics = %d, want 7 vertical + 6 capability-use metrics", len(env.Metrics))
+	if len(env.Metrics) != 12 {
+		t.Fatalf("metrics = %d, want 6 vertical + 6 capability-use metrics", len(env.Metrics))
 	}
 	if env.Counts.Facts != 1 || env.Counts.Intents != 1 || env.Counts.Runs != 1 {
 		t.Fatalf("counts = %+v", env.Counts)
@@ -162,7 +162,6 @@ func TestHumanOutputListsEveryMetric(t *testing.T) {
 	}
 	for _, key := range []string{
 		metrics.KeyHandoffReceiptValidRate,
-		metrics.KeyOperatorInstructionConsumptionLatency,
 		metrics.KeyFactsAfterStop,
 		metrics.KeyUnconsumedVerifiedFacts,
 		metrics.KeyDirectionStallRate,

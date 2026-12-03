@@ -43,15 +43,12 @@ func TestIsolatedLongHorizonGraphAndRecovery(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			s, p, early, _ := proofPolicyFixture(t)
 			s.Exec = isolatedWorkflowExec{}
-			s.SetAutoVerify(true)
 			advance := func(title string, from []string) model.Fact {
 				t.Helper()
 				in, err := p.Store.CreateIntent(model.Intent{Title: title, Description: "local fixture only", FromFactIDs: from})
 				if err != nil {
 					t.Fatal(err)
 				}
-				s.SchedulePendingReviews()
-				waitFor(t, 5*time.Second, func() bool { return s.readiness(p.Store.Snapshot(), in, s.premisePolicy(), true).Ready })
 				id, err := s.StartRun(in.ID)
 				if err != nil {
 					t.Fatal(err)
@@ -61,7 +58,7 @@ func TestIsolatedLongHorizonGraphAndRecovery(t *testing.T) {
 				waitFor(t, 5*time.Second, func() bool {
 					f, ok := p.Store.FindDeclaration(in.ID, "", "output")
 					out = f
-					return ok && f.Status == "verified"
+					return ok
 				})
 				return out
 			}
@@ -79,7 +76,7 @@ func TestIsolatedLongHorizonGraphAndRecovery(t *testing.T) {
 				last = advance(fmt.Sprintf("stage-%d", i), branches)
 				branches = []string{last.ID}
 			}
-			probe, _ := p.Store.CreateIntent(model.Intent{Title: "reuse early observation", FromFactIDs: []string{early.ID}, Hold: true})
+			probe, _ := p.Store.CreateIntent(model.Intent{Title: "reuse early observation", FromFactIDs: []string{early.ID}, StoppedBy: model.StopActorOperator, StoppedReason: "fixture stop"})
 			db := p.Store.Snapshot()
 			rows, err := retrieval.FocusItems(db, probe.ID, focusVersions(db))
 			if err != nil {
@@ -94,7 +91,6 @@ func TestIsolatedLongHorizonGraphAndRecovery(t *testing.T) {
 			if !found {
 				t.Fatal("early prerequisite was lost behind unrelated observations")
 			}
-			s.SetAutoVerify(false)
 			goal, err := p.Store.AddGoal(model.Goal{Statement: "local fixture goal"})
 			if err != nil {
 				t.Fatal(err)

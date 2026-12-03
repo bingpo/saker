@@ -196,6 +196,26 @@ func TestNodeListIsReadOnly(t *testing.T) {
 	}
 }
 
+type singleNodeExec struct{ nodeExec }
+
+func (singleNodeExec) Nodes() []executor.NodeInfo {
+	return []executor.NodeInfo{{ID: "local", Default: true}}
+}
+
+// An older client can still submit an empty placement directly. Reject it in
+// single-node deployments so refreshing the console still shows the local node.
+func TestSingleNodeCannotBeRemoved(t *testing.T) {
+	s, _ := newBindingServer(t)
+	s.Exec = singleNodeExec{}
+	w := call(t, s, http.MethodPut, "/api/nodes", map[string]any{"nodes": []string{}, "default": ""})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("remove only node = %d %s", w.Code, w.Body.String())
+	}
+	if ids, def := s.nodeBinding(); len(ids) != 1 || ids[0] != "local" || def != "local" {
+		t.Fatalf("binding changed: %v / %s", ids, def)
+	}
+}
+
 func TestResolveNodeOnlyLocal(t *testing.T) {
 	s, _ := newBindingServer(t)
 	got, err := s.resolveNode("")

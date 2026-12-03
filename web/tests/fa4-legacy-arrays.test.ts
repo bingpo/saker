@@ -9,13 +9,13 @@ import assert from 'node:assert/strict'
 import { sortReviewsNewestFirst } from '../src/lib/claim.ts'
 import { groupRunHistory } from '../src/lib/run-history.ts'
 import { orderReviewEntries, type ReviewEntry } from '../src/lib/run-review.ts'
-import type { Review, Run } from '../src/lib/types.ts'
+import type { FactReview, Run } from '../src/lib/types.ts'
 
 test('claim review ordering copies instead of reordering the caller list', () => {
   const reviews = [
     { id: 'old', fact_id: 'f_1', verdict: 'pass', created_at: '2026-11-10T00:00:00Z' },
     { id: 'new', fact_id: 'f_1', verdict: 'pass', created_at: '2026-11-12T00:00:00Z' },
-  ] as Review[]
+  ] as FactReview[]
   const sorted = sortReviewsNewestFirst(reviews)
   assert.deepEqual(sorted.map((review) => review.id), ['new', 'old'])
   assert.deepEqual(reviews.map((review) => review.id), ['old', 'new'])

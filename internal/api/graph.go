@@ -24,10 +24,9 @@ func writeGraph(workDir string, db store.DB, scope string, focus ...string) bool
 }
 
 func writeGraphFiles(workDir, prefix string, db store.DB, scope string, focus ...string) error {
-	// The graph is a decision surface: an executor reads it and acts. Only a
-	// verified assertion keeps its text; an unverified observation the model can
-	// read is one it will use without ever citing, which no review trigger
-	// catches.
+	// The graph is a decision surface: an executor reads it and acts. A fact
+	// has no verification state, so the surface carries every row that was not
+	// withdrawn; the evidence and the current claim are what the reader judges.
 	projected := decisionDB(db)
 	var g board.Graph
 	if len(focus) > 0 {
@@ -48,14 +47,14 @@ func writeGraphFiles(workDir, prefix string, db store.DB, scope string, focus ..
 	return writeJSONFileAtomic(target, g)
 }
 
-// decisionDB keeps only verified facts in the ledger copy a decision surface is
-// built from. The facts still exist in the ledger and stay readable through the
-// fact API with their status; they just do not ride a surface the model reads by
-// default.
+// decisionDB keeps every fact that was not withdrawn in the ledger copy a
+// decision surface is built from. A withdrawn row is unusable as a premise or a
+// finding, so it does not ride a surface the model reads by default; the row
+// itself stays readable through the fact API with its retraction history.
 func decisionDB(db store.DB) store.DB {
 	kept := make([]model.Fact, 0, len(db.Facts))
 	for _, f := range db.Facts {
-		if f.Status != "verified" {
+		if f.Withdrawn() {
 			continue
 		}
 		kept = append(kept, f)
@@ -64,31 +63,22 @@ func decisionDB(db store.DB) store.DB {
 	return db
 }
 
-// Premise states in the task manifest. The manifest is a decision surface, so
-// these words are the run's whole answer to "is this premise still usable?":
+// Premise states in the task manifest. The manifest is a state view, so these
+// words are the run's whole answer to "where does this mounted fact stand?":
 //
-//	recorded        — verified at its current claim; usable as a premise
-//	                  (a registered original that cannot be opened is a recorded
-//	                  gap, not a refusal — dispatch logs dispatch_gap)
-//	unverified      — reviewable, but no passing review covers this version
-//	unreceipted     — verified, but no passing review is bound to this
-//	                  assertion: the receipt proves an older one
-//	reference_only  — a kind no review can ever pass (notes, raw material);
-//	                  readable, but never admissible as a necessary premise
-//	withdrawn       — taken out of the usable surface by its author
-//	rejected        — a review found it false
+//	recorded        — the record exists in the ledger (a note is recorded too;
+//	                   mounting is not an endorsement, and a registered original
+//	                   that cannot be opened is a recorded gap, not a refusal —
+//	                   dispatch logs dispatch_gap)
+//	withdrawn       — taken back by its author or the operator
 //	missing         — named as a premise, absent from the ledger
 //
 // Adding a synonym here (pending, stale, …) breaks the one contract the run
 // reads, so extend this list instead of inventing a word at the write site.
 const (
-	premiseRecorded      = "recorded"
-	premiseUnverified    = "unverified"
-	premiseUnreceipted   = "unreceipted"
-	premiseReferenceOnly = "reference_only"
-	premiseWithdrawn     = "withdrawn"
-	premiseRejected      = "rejected"
-	premiseMissing       = "missing"
+	premiseRecorded  = "recorded"
+	premiseWithdrawn = "withdrawn"
+	premiseMissing   = "missing"
 )
 
 func writeTaskManifest(workDir, prefix string, db store.DB, intentID string) error {
@@ -117,28 +107,8 @@ func writeTaskManifest(workDir, prefix string, db store.DB, intentID string) err
 				f, ok := byID[id]
 				if !ok {
 					state = premiseMissing
-				} else if f.Status == "withdrawn" {
+				} else if f.Withdrawn() {
 					state = premiseWithdrawn
-				} else if f.Status == "rejected" {
-					state = premiseRejected
-				} else if !model.ReviewableKind(f.Kind) {
-					// A kind no review can ever pass never earns a verdict. A row
-					// of that kind carrying one comes from an imported or
-					// repaired ledger, and admission still treats it as
-					// reference material only.
-					state = premiseReferenceOnly
-				} else if f.Status != "verified" {
-					// "recorded" means "in the ledger and usable". A row that is
-					// still unverified must not read as usable here: the catalog
-					// is a decision surface, and this is the only place the run
-					// learns which of its premises are still backed.
-					state = premiseUnverified
-				} else if _, proven := model.CurrentProof(f, db.Reviews); !proven {
-					// Verified with an original in place, yet no pass is bound to the
-					// assertion it carries now: a ledger written by an older build or
-					// imported from one looks proven while admission refuses it for the
-					// missing receipt: the same gap one step later in the rule.
-					state = premiseUnreceipted
 				}
 				refs = append(refs, ref{id, versions[id], state})
 			}

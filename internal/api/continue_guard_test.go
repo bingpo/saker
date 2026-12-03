@@ -43,11 +43,12 @@ func TestResumeIgnoresAFactNoticeAsNothingToContinue(t *testing.T) {
 	s, _ := newBindingServer(t)
 	seedStampedGoal(t, s.Store)
 	s.AutoPause("目标已完成：测试自动暂停")
-	if _, _, err := s.Store.AddMessage(model.Message{
-		FromParticipantID: model.NoticeSenderID, ToParticipantID: collab.CommanderID,
-		Kind: model.NoticeKindFact, NoticeFactID: "f_1", Text: "f_1 v2",
-	}); err != nil {
-		t.Fatal(err)
+	s.NativeInbox = func(participant, after string) ([]NativeMessage, error) {
+		if participant != collab.CommanderID {
+			return nil, nil
+		}
+		return []NativeMessage{{IOAMessageID: "n1", EventID: "e1", From: model.NoticeSenderID,
+			To: participant, Kind: model.NoticeKindFact, Text: "f_1 v2", Status: "saved"}}, nil
 	}
 	if rec := call(t, s, http.MethodPost, "/api/project/resume", nil); rec.Code != http.StatusConflict {
 		t.Fatalf("fact notice alone resumed the project: %d %s", rec.Code, rec.Body.String())
@@ -60,11 +61,12 @@ func TestResumeAfterOperatorMessageOnAClosedProject(t *testing.T) {
 	s, _ := newBindingServer(t)
 	seedStampedGoal(t, s.Store)
 	s.AutoPause("目标已完成：测试自动暂停")
-	if _, _, err := s.Store.AddMessage(model.Message{
-		FromParticipantID: collab.OperatorID, ToParticipantID: collab.CommanderID,
-		Text: "再用只读方式看一下 /admin 的响应头",
-	}); err != nil {
-		t.Fatal(err)
+	s.NativeInbox = func(participant, after string) ([]NativeMessage, error) {
+		if participant != collab.CommanderID {
+			return nil, nil
+		}
+		return []NativeMessage{{IOAMessageID: "m1", EventID: "e1", From: collab.OperatorID,
+			To: participant, Text: "再用只读方式看一下 /admin 的响应头", Status: "saved"}}, nil
 	}
 	if !s.hasOperatorInput() || !s.goalsClosed() {
 		t.Fatal("fixture should be a closed project with operator input")
@@ -89,7 +91,8 @@ func TestResumeKeepsAParkedDirectionResumable(t *testing.T) {
 	}
 	if _, err := s.Store.UpdateIntent(in.ID, func(i *model.Intent) {
 		i.Status = model.StatusParked
-		i.Hold = true
+		i.ParkReason = "等操作员处理"
+		i.StoppedBy, i.StoppedReason = model.StopActorOperator, "等操作员处理"
 	}); err != nil {
 		t.Fatal(err)
 	}

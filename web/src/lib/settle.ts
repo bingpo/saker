@@ -32,9 +32,8 @@ export function doneDeclaredByShort(by?: string): string {
 }
 
 /** Hover text for the badge: the settler's note and exactly which records it
- *  cited, with the claim version and review status each one had at settlement.
- *  A changed claim is named separately; the original judgement is never
- *  rewritten. */
+ *  cited, with the claim version each one had at settlement. A changed claim is
+ *  named separately; the original judgement is never rewritten. */
 export function doneDeclaredDetail(
   done: Pick<
     Intent,
@@ -43,8 +42,6 @@ export function doneDeclaredDetail(
     | 'done_run_ids'
     | 'done_at'
     | 'done_fact_claims'
-    | 'done_fact_statuses'
-    | 'done_unverified'
     | 'done_receipt_stale'
     | 'done_receipt_changed'
   >,
@@ -54,16 +51,13 @@ export function doneDeclaredDetail(
   if (done.done_fact_ids?.length) {
     const claims = done.done_fact_ids.map((id) => {
       const version = done.done_fact_claims?.[id]
-      const status = done.done_fact_statuses?.[id]
-      const parts = [version ? `断言 v${version}` : '断言版本未知']
-      if (status) parts.push(statusLabel(status))
-      return `${id}（${parts.join(' / ')}）`
+      const part = version ? `断言 v${version}` : '断言版本未知'
+      return `${id}（${part}）`
     })
     lines.push(`证据事实：${claims.join('，')}`)
   }
   if (done.done_run_ids?.length) lines.push(`证据运行：${done.done_run_ids.join('，')}`)
   if (done.done_at) lines.push(`判定于 ${fmtTime(done.done_at)}`)
-  if (done.done_unverified) lines.push('判定时并非所有引用事实都已核验')
   if (done.done_receipt_stale) {
     lines.push(`依据已变化：${(done.done_receipt_changed ?? []).join('，') || '引用的断言已更新'}；原回执保留，请按 ID 重读后重新确认`)
   }
@@ -74,19 +68,4 @@ export function doneDeclaredDetail(
  *  hovering. Empty when the receipt still rests on what was accepted. */
 export function doneReceiptStaleLabel(done: Pick<Intent, 'done_receipt_stale'>): string {
   return done.done_receipt_stale ? '依据已变' : ''
-}
-
-function statusLabel(status: string): string {
-  switch (status) {
-    case 'verified':
-      return '已核验'
-    case 'unverified':
-      return '未核验'
-    case 'withdrawn':
-      return '已撤回'
-    case 'rejected':
-      return '已否决'
-    default:
-      return status
-  }
 }

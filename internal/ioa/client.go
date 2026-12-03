@@ -66,7 +66,8 @@ type sendMessage struct {
 }
 
 type refs struct {
-	Nodes []string `json:"nodes,omitempty"`
+	Messages []string `json:"messages,omitempty"`
+	Nodes    []string `json:"nodes,omitempty"`
 }
 
 type message struct {
@@ -156,6 +157,57 @@ func (c *Client) Send(ctx context.Context, sessionID, text string, interrupt boo
 // v1 envelope and is what the harness dedupes on when a retry reuses it; an
 // empty id keeps the old behaviour (the transport id is the only identity).
 func (c *Client) SendEvent(ctx context.Context, sessionID, text string, interrupt bool, eventID string) (string, error) {
+	return c.SendEventReply(ctx, sessionID, text, interrupt, eventID, "")
+}
+
+// SendEventReply is SendEvent plus the IOA reply edge: refs.messages points at
+// the IOA message id this event answers. The edge is transport metadata on the
+// IOA record (not part of the v1 envelope), so the harness still sees the same
+// event identity; the projection reads the edge from IOA refs.
+func (c *Client) SendEventReply(ctx context.Context, sessionID, text string, interrupt bool, eventID, replyTo string) (string, error) {
+	return c.SendEventReplyAttributed(ctx, sessionID, text, interrupt, eventID, replyTo, MessageAttribution{})
+}
+
+// MessageAttribution is the sender identity a proxied message carries. The
+// display attribution (From/Kind) rides in content outside the v1 envelope:
+// a Saker-delivered message has no live source session of its own, so without
+// the content fields the console could not tell operator, commander and
+// executor apart. Source is the protocol half: the sender participant's stable
+// sentinel in source.session_id, which is what a harness reply can target.
+// Records written before Source existed still attribute through From.
+//
+// FactRefs are the fact ids the message cites. They are message content, not
+// ledger state: the console projection renders them from the same record, and
+// the receiving prompt shows them with the body. InReplyTo is the application
+// id the sender quoted, kept next to the transport reply edge so a compacted
+// reader can tell which event (not just which IOA row) was answered.
+type MessageAttribution struct {
+	From      string
+	Kind      string
+	FactRefs  []string
+	InReplyTo string
+	// Source is the stable sentinel session of the participant on whose behalf
+	// Saker writes the record (commander/operator/intent). The v1 envelope
+	// carries it as source.session_id so a reply targets the participant
+	// instead of the IOA node id; attribution content stays unchanged.
+	Source string
+}
+
+// withSource puts the replyable participant address into the envelope. The
+// source is protocol addressing, not attribution: it is the only side a
+// harness reply can use, while saker_from remains the display attribution for
+// older records and the console.
+func withSource(meta map[string]any, source string) map[string]any {
+	if source = strings.TrimSpace(source); source != "" {
+		meta["source"] = map[string]any{"session_id": source}
+	}
+	return meta
+}
+
+// SendEventReplyAttributed is SendEventReply with the sender attribution in
+// content (saker_from / kind). Empty fields leave the content as the plain
+// {"text": ...} document of SendEventReply.
+func (c *Client) SendEventReplyAttributed(ctx context.Context, sessionID, text string, interrupt bool, eventID, replyTo string, attribution MessageAttribution) (string, error) {
 	meta := map[string]any{
 		"version":   1,
 		"event":     "message",
@@ -165,7 +217,88 @@ func (c *Client) SendEvent(ctx context.Context, sessionID, text string, interrup
 	if eventID != "" {
 		meta["id"] = eventID
 	}
-	return c.send(ctx, sessionID, meta, text)
+	withSource(meta, attribution.Source)
+	return c.send(ctx, SendTarget{SessionID: sessionID}, meta, attributedContent(text, attribution), replyTo)
+}
+
+// SendTarget is the wire address of one outgoing record: a live session, a
+// stable sentinel session Saker uses for a participant that has none, and/or the
+// participant's task id (the intent id for an executor). A session lets the
+// harness deliver into a live run; a sentinel/task-only address stays in IOA as
+// "saved" for the projection and the target's next prompt.
+type SendTarget struct {
+	SessionID string
+	TaskID    string
+}
+
+// Outgoing is the protocol identity and non-protocol attribution of one
+// explicit record. TaskResult selects the v1 task.result event (which requires a
+// stable id and may carry the chain); otherwise the record is a plain v1 message.
+type Outgoing struct {
+	EventID    string
+	ReplyTo    string
+	Interrupt  bool
+	TaskResult bool
+	Chain      []string
+	// From/Kind/FactRefs/InReplyTo are the message content the projection reads;
+	// they never enter the v1 envelope. Source is the protocol address of the
+	// sending participant; it is written as source.session_id when present.
+	From      string
+	Kind      string
+	FactRefs  []string
+	InReplyTo string
+	Source    string
+}
+
+// SendTo posts one record to an explicit address. It is the one send the
+// control plane uses when it writes a message at send time instead of waiting for
+// a delivery worker: the target is the live session when the participant has one
+// and the sentinel/task address otherwise, so exactly one record exists and the
+// projection, live delivery and next-prompt injection all read that same record.
+func (c *Client) SendTo(ctx context.Context, target SendTarget, text string, outgoing Outgoing) (string, error) {
+	target.SessionID = strings.TrimSpace(target.SessionID)
+	target.TaskID = strings.TrimSpace(target.TaskID)
+	if target.SessionID == "" && target.TaskID == "" {
+		return "", errors.New("消息没有目标地址")
+	}
+	address := map[string]any{}
+	if target.SessionID != "" {
+		address["session_id"] = target.SessionID
+	}
+	if target.TaskID != "" {
+		address["task_id"] = target.TaskID
+	}
+	attribution := MessageAttribution{From: outgoing.From, Kind: outgoing.Kind, FactRefs: outgoing.FactRefs, InReplyTo: outgoing.InReplyTo}
+	content := attributedContent(text, attribution)
+	if outgoing.TaskResult {
+		if outgoing.EventID == "" {
+			return "", errors.New("task.result 需要稳定的 event id")
+		}
+		meta := map[string]any{
+			"version": 1,
+			"event":   "task.result",
+			"id":      outgoing.EventID,
+			"target":  address,
+		}
+		if len(outgoing.Chain) > 0 {
+			meta["chain"] = outgoing.Chain
+		}
+		withSource(meta, outgoing.Source)
+		return c.send(ctx, target, meta, content, "")
+	}
+	meta := map[string]any{
+		"version": 1,
+		"event":   "message",
+		"target":  address,
+	}
+	if outgoing.EventID != "" {
+		meta["id"] = outgoing.EventID
+	}
+	if outgoing.Interrupt {
+		meta["interrupt"] = true
+	}
+	withSource(meta, outgoing.Source)
+	return c.send(ctx, target, meta, content, outgoing.ReplyTo)
 }
 
 // SendResult sends one v1 task.result record. It requires a stable event id:
@@ -173,31 +306,62 @@ func (c *Client) SendEvent(ctx context.Context, sessionID, text string, interrup
 // chain is the task-result chain (bounded by the harness); it is empty for a
 // direct result.
 func (c *Client) SendResult(ctx context.Context, sessionID, text, eventID string, chain []string) (string, error) {
-	if eventID == "" {
-		return "", errors.New("task.result 需要稳定的 event id")
-	}
-	return c.send(ctx, sessionID, map[string]any{
-		"version": 1,
-		"event":   "task.result",
-		"id":      eventID,
-		"target":  map[string]any{"session_id": sessionID},
-		"chain":   chain,
-	}, text)
+	return c.SendResultAttributed(ctx, sessionID, text, eventID, chain, MessageAttribution{})
 }
 
-func (c *Client) send(ctx context.Context, sessionID string, meta map[string]any, text string) (string, error) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return "", errors.New("插话内容为空")
+// SendResultAttributed is SendResult with the sender attribution in content.
+func (c *Client) SendResultAttributed(ctx context.Context, sessionID, text, eventID string, chain []string, attribution MessageAttribution) (string, error) {
+	return c.SendTo(ctx, SendTarget{SessionID: sessionID}, text, Outgoing{
+		EventID: eventID, TaskResult: true, Chain: chain, From: attribution.From, Kind: attribution.Kind,
+		Source: attribution.Source,
+	})
+}
+
+// attributedContent is the message body: the text the harness delivers plus the
+// non-protocol attribution fields the projection reads. The harness validates a
+// body only when content_type names a protocol schema, so these extra keys stay
+// opaque to it.
+func attributedContent(text string, attribution MessageAttribution) map[string]any {
+	content := map[string]any{"text": strings.TrimSpace(text)}
+	if from := strings.TrimSpace(attribution.From); from != "" {
+		content["saker_from"] = from
 	}
-	if strings.TrimSpace(sessionID) == "" {
-		return "", errors.New("没有目标 AOP session")
+	if kind := strings.TrimSpace(attribution.Kind); kind != "" {
+		content["kind"] = kind
 	}
+	if len(attribution.FactRefs) > 0 {
+		facts := make([]string, 0, len(attribution.FactRefs))
+		for _, ref := range attribution.FactRefs {
+			if ref = strings.TrimSpace(ref); ref != "" {
+				facts = append(facts, ref)
+			}
+		}
+		if len(facts) > 0 {
+			content["facts"] = facts
+		}
+	}
+	if inReplyTo := strings.TrimSpace(attribution.InReplyTo); inReplyTo != "" {
+		content["in_reply_to"] = inReplyTo
+	}
+	return content
+}
+
+// send posts one message record. replyTo, when set, becomes refs.messages: the
+// IOA edge that says which message this one answers (the harness never carries
+// reply text in the envelope). The target address is already inside meta; here it
+// only proves a destination exists.
+func (c *Client) send(ctx context.Context, target SendTarget, meta map[string]any, content map[string]any, replyTo string) (string, error) {
 	if c == nil || c.BaseURL == "" {
 		return "", errors.New("宿主没有 IOA 地址")
 	}
+	if target.SessionID == "" && target.TaskID == "" {
+		return "", errors.New("消息没有目标地址")
+	}
+	if text, ok := content["text"].(string); !ok || strings.TrimSpace(text) == "" {
+		return "", errors.New("插话内容为空")
+	}
 	body := sendMessage{
-		Content: map[string]any{"text": text},
+		Content: content,
 		Meta:    meta,
 	}
 
@@ -206,7 +370,11 @@ func (c *Client) send(ctx context.Context, sessionID string, meta map[string]any
 		if err != nil {
 			return "", err
 		}
-		body.Refs = &refs{Nodes: []string{target}}
+		edge := &refs{Nodes: []string{target}}
+		if replyTo = strings.TrimSpace(replyTo); replyTo != "" {
+			edge.Messages = []string{replyTo}
+		}
+		body.Refs = edge
 		data, err := json.Marshal(body)
 		if err != nil {
 			return "", err

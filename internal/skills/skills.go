@@ -97,6 +97,122 @@ func Install(name, dir string) (string, error) {
 	return dst, os.WriteFile(dst, data, 0o644)
 }
 
+// Body returns the embedded body of one skill, with its frontmatter removed.
+// A role-only skill (the report outline) is injected into that role's turn
+// instead of being installed in the harness discovery directory, where every
+// session on the host would share it.
+func Body(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("skill 名为空")
+	}
+	data, err := assets.ReadFile("assets/" + name + "/SKILL.md")
+	if err != nil {
+		return "", fmt.Errorf("内置 skill %s：%w", name, err)
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if strings.HasPrefix(text, "---\n") {
+		if end := strings.Index(text[4:], "\n---"); end >= 0 {
+			text = text[4+end+4:]
+		}
+	}
+	return strings.TrimSpace(text), nil
+}
+
+// Stage copies resolved skills into the run workspace and returns their paths
+// relative to workDir. The harness's file tools resolve relative paths inside
+// the session workspace and reject an absolute path outside it; passing a
+// control-plane path therefore made the model rely on a shell to read the
+// contract. A skill directory is copied whole so adjacent assets keep working;
+// a standalone file is copied under a directory of its own.
+func Stage(workDir string, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	base := filepath.Join(workDir, ".saker", "skills")
+	if err := os.RemoveAll(base); err != nil {
+		return nil, fmt.Errorf("清理技能目录：%w", err)
+	}
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return nil, fmt.Errorf("创建技能目录：%w", err)
+	}
+	var out []string
+	used := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取技能 %s：%w", p, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return nil, fmt.Errorf("读取技能 %s：%w", p, err)
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil, fmt.Errorf("技能文件为空或不是普通文件：%s", p)
+		}
+		name := stageSkillName(abs)
+		unique := name
+		for n := 2; used[unique]; n++ {
+			unique = fmt.Sprintf("%s-%d", name, n)
+		}
+		used[unique] = true
+		var rel string
+		if filepath.Base(abs) == "SKILL.md" {
+			dst := filepath.Join(base, unique)
+			if err := os.CopyFS(dst, os.DirFS(filepath.Dir(abs))); err != nil {
+				return nil, fmt.Errorf("复制技能 %s：%w", p, err)
+			}
+			rel = filepath.Join(".saker", "skills", unique, "SKILL.md")
+		} else {
+			dst := filepath.Join(base, unique, filepath.Base(abs))
+			data, err := os.ReadFile(abs)
+			if err != nil {
+				return nil, fmt.Errorf("读取技能 %s：%w", p, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, fmt.Errorf("创建技能目录：%w", err)
+			}
+			if err := os.WriteFile(dst, data, 0o644); err != nil {
+				return nil, fmt.Errorf("复制技能 %s：%w", p, err)
+			}
+			rel = filepath.Join(".saker", "skills", unique, filepath.Base(abs))
+		}
+		out = append(out, filepath.ToSlash(rel))
+	}
+	return out, nil
+}
+
+// stageSkillName turns a resolved file into a stable, path-safe directory name.
+// SKILL.md uses its parent directory (the skill name); a standalone file uses
+// its basename without the extension.
+func stageSkillName(abs string) string {
+	name := strings.TrimSuffix(filepath.Base(abs), filepath.Ext(abs))
+	if filepath.Base(abs) == "SKILL.md" {
+		name = filepath.Base(filepath.Dir(abs))
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		name = "skill"
+	}
+	var b strings.Builder
+	for _, r := range name {
+		switch r {
+		case '/', '\\', ':', 0:
+			b.WriteRune('-')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "skill"
+	}
+	return b.String()
+}
+
 // Resolve turns a list of names or paths into absolute SKILL.md paths.
 //
 // A bare name is looked up under base/<name>/SKILL.md (the extracted copy); a

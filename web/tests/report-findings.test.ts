@@ -3,10 +3,13 @@ import assert from 'node:assert/strict'
 import { ApiError, api } from '../src/lib/api.ts'
 
 /**
- * The report page reads the grades from the same deliverable file the operator
- * can download (`findings.json`), not from a second server-side summary. These
- * pin that path: the rows come back as an array, and a report whose body is
- * withheld surfaces the server's reason instead of an empty list.
+ * The report page reads the narrowed rows from the same deliverable file the
+ * operator can download (`findings.json`), not from a second server-side
+ * summary. After 4.1b a row is the conclusion's description, reproduction,
+ * evidence files and the review record of that assertion — no report-side
+ * verdict, grade, location or fixed-section fields. These pin that path, and
+ * that a body withheld by the delivery gate surfaces the server's reason
+ * instead of an empty list.
  */
 async function withFetch(respond: (url: string) => Response, fn: () => Promise<void>): Promise<void> {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -22,19 +25,36 @@ async function withFetch(respond: (url: string) => Response, fn: () => Promise<v
   }
 }
 
-test('report findings come back as rows with their declared severity', async () => {
+test('report findings carry the narrowed row shape, including the review record', async () => {
+  const row = {
+    fact: 'f1',
+    fact_claim_version: 3,
+    title: '配置暴露',
+    description: '管理端口的 actuator 环境端点暴露在公网。',
+    reproduction: 'curl -s http://10.0.0.5:9000/actuator/env',
+    evidence: ['evidence/e_1-actuator-env.txt'],
+    review: {
+      verdict: 'pass',
+      notes: '在测试实例上复现成功',
+      claim_version: 3,
+      at: '2026-11-20T02:00:00Z',
+      by: 'operator',
+      verifier_run: 'vr_1',
+    },
+  }
   await withFetch(
     (url) => {
       assert.equal(url, '/p/fixture/api/reports/rp_1/file?path=findings.json')
-      return new Response(JSON.stringify([
-        { fact: 'f1', verdict: 'confirmed', title: '配置暴露', severity: 'medium' },
-      ]), { status: 200 })
+      return new Response(JSON.stringify([row]), { status: 200 })
     },
     async () => {
       const rows = await api.reportFindings('rp_1')
-      assert.equal(rows.length, 1)
-      assert.equal(rows[0].severity, 'medium')
-      assert.equal(rows[0].title, '配置暴露')
+      assert.deepEqual(rows, [row])
+      assert.equal(rows[0].review?.verdict, 'pass')
+      // The narrowed contract has no report-side verdict/severity/location.
+      assert.equal('verdict' in rows[0], false)
+      assert.equal('severity' in rows[0], false)
+      assert.equal('location' in rows[0], false)
     },
   )
 })

@@ -267,8 +267,18 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 	defer gateway.Close()
 	s, _, _ := newCommanderServer(t)
 	dir := filepath.Dir(s.DataDir)
-	if _, err := skills.Install(skills.Commander, filepath.Join(dir, ".cyber", "skills")); err != nil {
+	skillPath, err := skills.Install(skills.Commander, filepath.Join(dir, ".cyber", "skills"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	skillSource, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(strings.ReplaceAll(string(skillSource), "\r\n", "\n"), "\n---\n")
+	skillBody := strings.TrimSpace(body)
+	if !ok || skillBody == "" {
+		t.Fatal("installed commander skill has no body after its frontmatter")
 	}
 	config := filepath.Join(dir, "fixture.yaml")
 	if err := os.WriteFile(config, []byte(fmt.Sprintf("llm:\n  active_profile: fixture\n  providers:\n    - id: fixture\n      provider: openai\n      base_url: %s/v1\n      api_key: fixture-key\n      model: fixture-model\n", gateway.URL)), 0600); err != nil {
@@ -276,7 +286,7 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	h, err := host.Start(ctx, host.Config{Bin: bin, NodeBin: scan, Dir: dir, Args: []string{"--config", config}, DropEnvPrefixes: []string{"CYBER_"}, ExcludeTools: "subagent", ReadyTimeout: 45 * time.Second, RequireProvider: true, Logf: t.Logf})
+	h, err := host.Start(ctx, host.Config{Bin: bin, NodeBin: scan, Dir: dir, Args: []string{"--config", config}, DropEnvPrefixes: []string{"CYBER_"}, Env: []string{"CYBER_EXCLUDE_TOOLS=subagent"}, ReadyTimeout: 45 * time.Second, RequireProvider: true, Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,10 +305,30 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 		if !strings.Contains(input, "HARNESS-NATIVE-SKILL") {
 			continue
 		}
-		if !strings.Contains(input, "你是这个项目的指挥官") || strings.Contains(input, "/skill:commander ") || !strings.Contains(input, "工作目录") {
-			t.Fatal("provider received the task without an expanded commander skill and workspace")
+		// Skill wording changes independently of the AOP contract. Check the
+		// installed body in the same user message as the turn input.
+		var messages []struct {
+			Role    string
+			Content string
 		}
-		found = true
+		if err := json.Unmarshal([]byte(input), &messages); err != nil {
+			mu.Unlock()
+			t.Fatal(err)
+		}
+		for _, message := range messages {
+			if message.Role != "user" || !strings.Contains(message.Content, "HARNESS-NATIVE-SKILL") {
+				continue
+			}
+			hasSkill := strings.HasPrefix(message.Content, `<skill name="commander" `) &&
+				strings.Contains(message.Content, "\n\n"+skillBody+"\n</skill>")
+			hasCommand := strings.Contains(message.Content, "/skill:commander ")
+			hasWorkspace := strings.Contains(message.Content, "会话目录：`"+s.CommanderDir()+"`")
+			if !hasSkill || hasCommand || !hasWorkspace {
+				mu.Unlock()
+				t.Fatalf("commander provider input: expanded skill=%t, literal command=%t, workspace=%t", hasSkill, hasCommand, hasWorkspace)
+			}
+			found = true
+		}
 	}
 	modelCalls := len(inputs)
 	for _, name := range []string{"bash", "read", "write", "ls", "glob"} {
@@ -332,8 +362,15 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 	// tracked fixture turns, without resending, until the accepted input arrives.
 	sawIOA := false
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if _, _, err := s.StartCommander(ctx, withBoardAnchor("HARNESS-IOA-ROUND"), true); err != nil {
+		result, _, err := s.StartCommander(ctx, withBoardAnchor("HARNESS-IOA-ROUND"), true)
+		if err != nil {
 			t.Fatal(err)
+		}
+		// Restoring from disk on the same live node rotates away from the
+		// session that received the IOA message and loses its mailbox.
+		run, ok := s.Store.GetRun(result.LedgerRunID)
+		if !ok || run.SessionID != marker.Session {
+			t.Fatalf("continued run session = %q, want live session %q", run.SessionID, marker.Session)
 		}
 		mu.Lock()
 		for _, input := range inputs {
@@ -395,9 +432,11 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 	mu.Unlock()
 
 	// The native browser control path must resolve the node through the
-	// production Router. Use a local HTTP fixture instead of opening a browser
-	// window; this checks command execution without consuming a model turn.
-	target := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// production Router. A fake hostname routed inside this test process is
+	// unreachable from the scan subprocess, so use a real loopback listener.
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
 		if account := r.URL.Query().Get("account"); account != "" {
 			http.SetCookie(w, &http.Cookie{Name: "fixture_account", Value: account, Path: "/"})
 		}
@@ -433,8 +472,8 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	output, err := s.runBrowserCommand(ctx, entry, "!curl "+quoteNative(target.URL))
-	if err != nil || !strings.Contains(output, "NATIVE-PROFILE-HTTP-FIXTURE") {
-		t.Fatalf("native profile command = %q, %v", output, err)
+	if err != nil || !strings.Contains(output, "NATIVE-PROFILE-HTTP-FIXTURE") || targetHits.Load() != 1 {
+		t.Fatalf("native profile command = %q, %v (fixture requests=%d)", output, err, targetHits.Load())
 	}
 	if os.Getenv("SAKER_BROWSER_INTEGRATION") == "1" {
 		t.Run("registered browser ownership", func(t *testing.T) {
@@ -567,5 +606,112 @@ func TestHarnessExpandsCommanderSkillBeforeCallingModel(t *testing.T) {
 	defer mu.Unlock()
 	if len(inputs) != modelCalls {
 		t.Fatal("native control unexpectedly called the model")
+	}
+}
+
+// The scan node is the benchmark distribution: its main system prompt carries
+// the benchmark identity with "## Authorization Context", "## Key Principles"
+// and the OKF reporting interface, none of which Saker dispatches. Saker sets
+// CYBER_EXCLUDE_TOOLS=benchmark in the host environment (cmd/saker.hostEnv), so
+// a real scan process must build the session prompt without that contract while
+// keeping the scanner pseudo-command section the executor works from. This is
+// the real-build acceptance for that wiring; the host-env side has its own unit
+// test in cmd/saker.
+func TestHarnessExcludesBenchmarkContractFromSessionPrompts(t *testing.T) {
+	bin := os.Getenv("SAKER_HARNESS_BIN")
+	if bin == "" {
+		bin = os.Getenv("SAKER_AISCAN_BIN")
+	}
+	scan := os.Getenv("SAKER_SCAN_BIN")
+	if bin == "" || scan == "" {
+		t.Skip("set SAKER_HARNESS_BIN and SAKER_SCAN_BIN for the benchmark-contract check")
+	}
+	var mu sync.Mutex
+	var inputs []string
+	toolDescriptions := map[string]string{}
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string          `json:"model"`
+			Stream   bool            `json:"stream"`
+			Messages json.RawMessage `json:"messages"`
+			Tools    []struct {
+				Function struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		inputs = append(inputs, string(req.Messages))
+		for _, tool := range req.Tools {
+			if tool.Function.Name != "" {
+				toolDescriptions[tool.Function.Name] = tool.Function.Description
+			}
+		}
+		mu.Unlock()
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n", req.Model, req.Model)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"fixture","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`, req.Model)
+	}))
+	defer gateway.Close()
+	s, _, _ := newCommanderServer(t)
+	dir := filepath.Dir(s.DataDir)
+	config := filepath.Join(dir, "fixture.yaml")
+	if err := os.WriteFile(config, []byte(fmt.Sprintf("llm:\n  active_profile: fixture\n  providers:\n    - id: fixture\n      provider: openai\n      base_url: %s/v1\n      api_key: fixture-key\n      model: fixture-model\n", gateway.URL)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	h, err := host.Start(ctx, host.Config{Bin: bin, NodeBin: scan, Dir: dir, Args: []string{"--config", config}, DropEnvPrefixes: []string{"CYBER_"}, Env: []string{"CYBER_EXCLUDE_TOOLS=benchmark"}, ReadyTimeout: 45 * time.Second, RequireProvider: true, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Stop()
+	registry, err := node.New([]node.Spec{{ID: "local", AOP: h.Endpoint(), Token: h.Token(), Agent: h.Agent()}}, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Exec = registry.Executor(0)
+	if _, _, err := s.StartCommander(ctx, withBoardAnchor("HARNESS-BENCHMARK-CONTRACT 合同检查"), false); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, input := range inputs {
+		if !strings.Contains(input, "HARNESS-BENCHMARK-CONTRACT") {
+			continue
+		}
+		found = true
+		for _, gone := range []string{"## Authorization Context", "## Key Principles", "## Open Knowledge Format", "model companies to run benchmarks"} {
+			if strings.Contains(input, gone) {
+				t.Errorf("session prompt still carries the benchmark contract %q", gone)
+			}
+		}
+		if !strings.Contains(input, "## Pseudo-Commands") {
+			t.Error("session prompt lost the scanner pseudo-command section")
+		}
+	}
+	if !found {
+		t.Fatal("the real harness never sent the commander task to the fixture model")
+	}
+	// The three delegation modes belong to harness: the tool description is the
+	// only model-visible text that can say what each mode's context carries and
+	// how its result comes back. Saker's prompt only restates the product rule
+	// (a child's answer is material), so this asserts the harness-side contract
+	// reaches a real session unchanged.
+	subagentDescription := toolDescriptions["subagent"]
+	if subagentDescription == "" {
+		t.Fatal("session tool list has no native subagent tool")
+	}
+	for _, want := range []string{"sync", "async", "fork", "last complete tool batch", "subagent_completion"} {
+		if !strings.Contains(subagentDescription, want) {
+			t.Errorf("subagent tool description lost %q: %s", want, subagentDescription)
+		}
 	}
 }

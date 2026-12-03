@@ -15,47 +15,41 @@ import {
 
 const STATUSES = [
   'pending',
-  'claimed',
   'waiting',
   'running',
-  'reviewing',
   'done',
-  'failed',
-  'review_failed',
   'parked',
 ] as const
 
-test('every intent status has a themed chip and dot', () => {
+test('every intent status has a themed chip and dot, and retired statuses are gone', () => {
   for (const status of STATUSES) {
     assert.ok(INTENT_STATUS_TINT[status], `${status} chip`)
     assert.ok(INTENT_STATUS_DOT[status], `${status} dot`)
   }
+  assert.equal(INTENT_STATUS_TINT.claimed, undefined)
+  assert.equal(INTENT_STATUS_TINT.failed, undefined)
   assert.equal(intentStatusTint('pending'), INTENT_STATUS_TINT.pending)
-  assert.equal(intentStatusDot('reviewing'), INTENT_STATUS_DOT.reviewing)
-  assert.equal(intentStatusTint('verified'), undefined, 'fact statuses keep the shared chip')
+  assert.equal(intentStatusDot('running'), INTENT_STATUS_DOT.running)
+  assert.equal(intentStatusTint('verified'), undefined, 'fact verdicts are not intent statuses')
 })
 
-test('the pre-run family shares amber; reviewing and failed do not', () => {
-  assert.equal(INTENT_STATUS_DOT.pending, INTENT_STATUS_DOT.claimed)
+test('the pre-run family shares amber', () => {
   assert.equal(INTENT_STATUS_DOT.pending, INTENT_STATUS_DOT.waiting)
-  assert.notEqual(INTENT_STATUS_DOT.reviewing, INTENT_STATUS_DOT.pending)
-  assert.notEqual(INTENT_STATUS_DOT.reviewing, INTENT_STATUS_DOT.done)
-  assert.notEqual(INTENT_STATUS_DOT.failed, INTENT_STATUS_DOT.review_failed)
+  assert.notEqual(INTENT_STATUS_DOT.parked, INTENT_STATUS_DOT.pending)
 })
 
-// A held direction is a policy stop, not a verdict. It must keep a chip of its
-// own: painting it as `failed` is what made "已通关但被指挥官止损" read as a
-// failed exploit in the map.
-test('a held direction gets the stopped chip instead of the failed one', () => {
-  assert.equal(intentStopped(true), true)
-  assert.equal(intentStopped(false), false)
+test('a pending direction with stop fields gets the stopped chip; parked keeps parked', () => {
+  assert.equal(intentStopped({ status: 'pending', stopped_by: 'operator', stopped_reason: '越界' }), true)
+  assert.equal(intentStopped({ status: 'pending', stopped_by: '', stopped_reason: '拨号失败' }), true)
+  assert.equal(intentStopped({ status: 'pending' }), false)
+  assert.equal(intentStopped({ status: 'parked', stopped_by: 'operator', stopped_reason: '停放' }), false)
   assert.equal(intentStopped(undefined), false)
 
-  const failed = intentStatusTint('failed')
-  const stopped = intentStatusTint('failed', true)
+  const pending = intentStatusTint('pending')
+  const stopped = intentStatusTint('pending', true)
   assert.ok(stopped)
-  assert.notEqual(stopped, failed, 'stopped must not reuse the failed tint')
-  assert.equal(intentStatusTint('pending', true), stopped, 'one stopped chip for both hold shapes')
-  assert.notEqual(intentStatusDot('failed', true), intentStatusDot('failed'))
+  assert.notEqual(stopped, pending, 'stopped pending must not reuse plain pending tint')
+  assert.equal(intentStatusTint('parked', true), INTENT_STATUS_TINT.parked, 'parked stays parked')
+  assert.notEqual(intentStatusDot('pending', true), intentStatusDot('pending'))
   assert.equal(INTENT_STOPPED_LABEL, '已停止')
 })

@@ -26,9 +26,11 @@ func Digest(v View) string { return digest(v, true) }
 // ledger write counter: it answers "should the decider wake up", not "is the
 // report still true", and it restarts from zero with the process (D79).
 //
-// Verified and WithRefs are part of it because a report's verdicts come from
-// fact.status: a review that turns candidate into confirmed changes what the
-// report should say, so it must make the old report stale (D27/D52).
+// Verified and WithRefs are part of it because a report's contents depend on
+// the fact base: a withdrawal changes what the report should say, so it must
+// make the old report stale (D27/D52). Reviews are append-only records: they
+// enter the ledger content watermark and so still make a report stale, without
+// changing any fact count.
 //
 // Generating a report adds a run; a report that turns stale because it was
 // written would be stale the moment it exists. The acceptance run found exactly
@@ -42,11 +44,11 @@ func ContentDigest(v View) string {
 
 func digest(v View, withRuns bool) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "i:%d,%d,%d,%d,%d,%d,%d,%d|f:%d,%d,%d,%d,%d,%d|e:%d|g:%d,%d",
-		v.Intents.Total, v.Intents.Pending, v.Intents.Held, v.Intents.Claimed, v.Intents.Running,
-		v.Intents.Done, v.Intents.Failed, v.Intents.Parked,
-		v.Facts.Total, v.Facts.WithEvidence, v.Facts.Verified, v.Facts.WithRefs,
-		v.Facts.Unverified, v.Facts.Rejected,
+	fmt.Fprintf(h, "i:%d,%d,%d,%d,%d,%d,%d|f:%d,%d,%d,%d,%d|e:%d|g:%d,%d",
+		v.Intents.Total, v.Intents.Pending, v.Intents.Stopped, v.Intents.Running,
+		v.Intents.Done, v.Intents.Parked, v.Intents.Waiting,
+		v.Facts.Total, v.Facts.WithEvidence, v.Facts.WithRefs, v.Facts.Withdrawn,
+		v.Facts.Notes,
 		v.Evidence,
 		v.Goals.Total, v.Goals.Met)
 	fmt.Fprintf(h, "|closed:%d", v.Goals.Closed)

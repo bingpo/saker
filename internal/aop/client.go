@@ -26,11 +26,11 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	pb "github.com/kksty/saker/internal/aop/pb"
+	types "github.com/kksty/saker/internal/aop/types"
 	"github.com/kksty/saker/internal/connectretry"
 	"github.com/kksty/saker/internal/ws"
 )
@@ -477,16 +477,17 @@ type TurnOptions struct {
 
 const agentRunOptionsTypeURL = "type.googleapis.com/cyber.agent.AgentRunOptions"
 
-// agentRunOptions encodes the extension by hand. saker does not link the whole
-// harness module just for one two-field message; the wire format is stable and
-// the harness validates it with the real proto on its side.
-func agentRunOptions(criteria string) *anypb.Any {
-	var b []byte
-	if criteria = strings.TrimSpace(criteria); criteria != "" {
-		b = protowire.AppendTag(b, 1, protowire.BytesType) // eval_criteria
-		b = protowire.AppendString(b, criteria)
+// agentRunOptions encodes the harness's cyber.agent.AgentRunOptions extension
+// from the vendored generated type, so the field numbers are the harness's own
+// and a change is caught by the vendoring gate. Only the acceptance criterion is
+// set: the evaluator's pacing travels on the separate saker RunGoal extension.
+func agentRunOptions(criteria string) (*anypb.Any, error) {
+	criteria = strings.TrimSpace(criteria)
+	payload, err := anypb.New(&types.AgentRunOptions{EvalCriteria: criteria})
+	if err != nil {
+		return nil, fmt.Errorf("aop: 评估标准无法编码：%w", err)
 	}
-	return &anypb.Any{TypeUrl: agentRunOptionsTypeURL, Value: b}
+	return payload, nil
 }
 
 // RunTurn sends one prompt. Events for it come back on Events().
@@ -509,7 +510,11 @@ func (c *Conn) RunTurnOpts(ctx context.Context, sessionID, turnID, prompt string
 		MaxTurns:        opts.MaxTurns,
 	}
 	if strings.TrimSpace(opts.Eval) != "" {
-		req.Extensions = append(req.Extensions, agentRunOptions(opts.Eval))
+		extension, err := agentRunOptions(opts.Eval)
+		if err != nil {
+			return nil, err
+		}
+		req.Extensions = append(req.Extensions, extension)
 	}
 	if extension := RunGoalExtension(opts.Goal, opts.EvalRounds); extension != nil {
 		req.Extensions = append(req.Extensions, extension)

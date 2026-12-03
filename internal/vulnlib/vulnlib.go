@@ -3,9 +3,9 @@
 // The engagement is disposable, the finding is not. Every project mirrors its
 // `vuln` facts here as they are declared, and deleting a project removes
 // everything under projects/<id>/ but leaves these entries (D34). That is the
-// one exception to "delete means delete", and it is deliberate: a confirmed
-// vulnerability is the part of an engagement that stays useful after the client
-// is gone.
+// one exception to "delete means delete", and it is deliberate: a vulnerability
+// the engagement found and documented is the part of the work that stays useful
+// after the client is gone.
 //
 // Evidence is copied in at capture time rather than referenced, because the
 // project workspace it lives in is exactly what deletion destroys. The copy is
@@ -42,9 +42,11 @@ const (
 	MaxEvidenceCopy = 32 << 20
 )
 
-// Review is the latest verifier verdict copied from the project ledger. It is a
-// copy, not a reference: deleting the project deletes the ledger it lives in,
-// and the library has to remain able to say why the entry is in its state (D105).
+// Review is one independent review record copied from the project ledger. It is
+// a copy, not a reference: deleting the project deletes the ledger it lives in,
+// and the library has to remain able to say what an independent run judged after
+// the project is gone (D105). It is a record, not a fact state: copying it never
+// changes a field of the entry.
 type Review struct {
 	Verdict     string    `json:"verdict"` // pass|needs_evidence|reject
 	Notes       string    `json:"notes,omitempty"`
@@ -60,28 +62,33 @@ type Entry struct {
 	ProjectID string `json:"project_id"`
 	Project   string `json:"project,omitempty"`
 	// SourceID is the fact id in that project, kept for traceability.
-	SourceID   string `json:"source_id"`
-	IntentID   string `json:"intent_id,omitempty"`
-	Intent     string `json:"intent,omitempty"`
-	Title      string `json:"title"`
-	Summary    string `json:"summary,omitempty"`
-	Doc        string `json:"doc,omitempty"`
-	Confidence string `json:"confidence,omitempty"`
+	SourceID string `json:"source_id"`
+	IntentID string `json:"intent_id,omitempty"`
+	Intent   string `json:"intent,omitempty"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary,omitempty"`
+	Doc      string `json:"doc,omitempty"`
+	// DeclaredConfidence copies the writer's own base (observed|inferred). The
+	// library never derives or rewrites a confidence label.
+	DeclaredConfidence string `json:"declared_confidence,omitempty"`
 	// Severity is the fact's optional grade at the time this entry was written
 	// (critical|high|medium|low; empty = ungraded). It is a copy of the ledger
 	// label, not a second judgement: the library never re-maps or invents it.
 	Severity string `json:"severity,omitempty"`
 	// Proof says how the conclusion is reproduced: dynamic|static (D35).
-	Proof  string `json:"proof,omitempty"`
-	Status string `json:"status"`
-	// Review is the latest verdict copied from the project ledger, so the
-	// library can still explain the status after the project is deleted (D105).
+	Proof string `json:"proof,omitempty"`
+	// Withdrawn copies the only state the fact records: the author or operator
+	// withdrew the record. There is no verified/unverified/rejected state.
+	Withdrawn bool `json:"withdrawn,omitempty"`
+	// Review is the latest independent review record copied from the project
+	// ledger, so the library can still say what was judged after the project is
+	// deleted (D105). It is a record, not the entry's state.
 	Review *Review `json:"review,omitempty"`
 	// Evidence paths are relative to the library root.
 	Evidence []string `json:"evidence,omitempty"`
 	Dropped  []string `json:"evidence_dropped,omitempty"`
 	// CreatedAt is when the project declared it; UpdatedAt follows the fact's
-	// status (unverified → verified / rejected).
+	// current row (a re-declaration or a withdrawal updates the entry).
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	// Orphaned is set when the owning project is deleted.
@@ -177,9 +184,9 @@ func QuarantineCorruptIndex(dir string) (string, error) {
 	return "", fmt.Errorf("%s.corrupt-* 已有 100 个同名备份，未覆盖任何一个", path)
 }
 
-// Upsert records one declaration. The same fact updated twice (unverified →
-// verified) keeps its id and creation time, so a re-scan does not create a
-// second row for the same finding.
+// Upsert records one declaration. The same fact updated twice (a corrected
+// assertion, or a withdrawal) keeps its id and creation time, so a re-scan does
+// not create a second row for the same finding.
 func (l *Library) Upsert(e Entry) (Entry, error) {
 	if e.ProjectID == "" || e.SourceID == "" || e.Title == "" {
 		return Entry{}, fmt.Errorf("漏洞条目缺 project_id / source_id / title")

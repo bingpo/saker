@@ -14,36 +14,36 @@ func TestUpsertKeepsOneRowPerFact(t *testing.T) {
 	}
 	first, err := l.Upsert(Entry{
 		ProjectID: "acme", Project: "Acme", SourceID: "f_1",
-		Title: "越权读订单", Summary: "普通用户可读全部订单", Status: "unverified",
+		Title: "越权读订单", Summary: "普通用户可读全部订单",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, err := l.Upsert(Entry{
 		ProjectID: "acme", Project: "Acme", SourceID: "f_1",
-		Title: "越权读订单", Summary: "普通用户可读全部订单", Status: "verified",
+		Title: "越权读订单", Summary: "普通用户可读全部订单", Withdrawn: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.ID != second.ID {
-		t.Fatalf("status update created a second row: %s vs %s", first.ID, second.ID)
+		t.Fatalf("re-declaration created a second row: %s vs %s", first.ID, second.ID)
 	}
 	if !first.CreatedAt.Equal(second.CreatedAt) {
 		t.Fatal("created_at moved on update")
 	}
 	list := l.List("", "", 0)
-	if len(list) != 1 || list[0].Status != "verified" {
-		t.Fatalf("want one verified row, got %+v", list)
+	if len(list) != 1 || !list[0].Withdrawn {
+		t.Fatalf("want one withdrawn row, got %+v", list)
 	}
 	if l.Len() != 1 {
 		t.Fatalf("len = %d, want 1", l.Len())
 	}
 }
 
-// The library must be self-contained: proof mode and the latest verdict are
-// copied in at capture time, so they survive a restart (and a project delete)
-// with no ledger left to ask (D105).
+// The library must be self-contained: proof mode and the latest review record
+// are copied in at capture time, so they survive a restart (and a project
+// delete) with no ledger left to ask (D105).
 func TestUpsertRoundTripsProofAndReview(t *testing.T) {
 	root := t.TempDir()
 	l, err := Open(root)
@@ -53,7 +53,7 @@ func TestUpsertRoundTripsProofAndReview(t *testing.T) {
 	created := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
 	if _, err := l.Upsert(Entry{
 		ProjectID: "acme", SourceID: "f_1", Title: "固件里的硬编码密钥",
-		Status: "verified", Proof: "static",
+		Proof: "static",
 		Review: &Review{
 			Verdict:     "pass",
 			Notes:       "在 v2.1 固件里重放 strings 命令，密钥一致",
@@ -90,7 +90,7 @@ func TestUpsertWithoutReviewStaysNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := l.Upsert(Entry{
-		ProjectID: "acme", SourceID: "f_2", Title: "待复核", Status: "unverified",
+		ProjectID: "acme", SourceID: "f_2", Title: "待复核",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +106,8 @@ func TestListFiltersByProjectAndText(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range []Entry{
-		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入", Status: "unverified"},
-		{ProjectID: "b", SourceID: "f2", Title: "弱口令", Summary: "sa/123456", Status: "verified"},
+		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入"},
+		{ProjectID: "b", SourceID: "f2", Title: "弱口令", Summary: "sa/123456"},
 	} {
 		if _, err := l.Upsert(e); err != nil {
 			t.Fatal(err)
@@ -130,9 +130,9 @@ func TestCountMatchesListFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range []Entry{
-		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入", Summary: "登录接口布尔盲注", Status: "unverified"},
-		{ProjectID: "a", SourceID: "f2", Title: "越权读订单", Doc: "普通用户可读全部订单", Status: "verified"},
-		{ProjectID: "b", SourceID: "f3", Title: "弱口令", Summary: "sa/123456", Status: "verified"},
+		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入", Summary: "登录接口布尔盲注"},
+		{ProjectID: "a", SourceID: "f2", Title: "越权读订单", Doc: "普通用户可读全部订单"},
+		{ProjectID: "b", SourceID: "f3", Title: "弱口令", Summary: "sa/123456"},
 	} {
 		if _, err := l.Upsert(e); err != nil {
 			t.Fatal(err)
@@ -170,9 +170,9 @@ func TestCountIgnoresLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range []Entry{
-		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入", Status: "unverified"},
-		{ProjectID: "b", SourceID: "f2", Title: "弱口令", Status: "verified"},
-		{ProjectID: "b", SourceID: "f3", Title: "弱口令 复用", Status: "verified"},
+		{ProjectID: "a", SourceID: "f1", Title: "SQL 注入"},
+		{ProjectID: "b", SourceID: "f2", Title: "弱口令"},
+		{ProjectID: "b", SourceID: "f3", Title: "弱口令 复用"},
 	} {
 		if _, err := l.Upsert(e); err != nil {
 			t.Fatal(err)
@@ -252,10 +252,10 @@ func TestMarkOrphanedKeepsRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Upsert(Entry{ProjectID: "acme", SourceID: "f1", Title: "x", Status: "unverified"}); err != nil {
+	if _, err := l.Upsert(Entry{ProjectID: "acme", SourceID: "f1", Title: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Upsert(Entry{ProjectID: "beta", SourceID: "f2", Title: "y", Status: "unverified"}); err != nil {
+	if _, err := l.Upsert(Entry{ProjectID: "beta", SourceID: "f2", Title: "y"}); err != nil {
 		t.Fatal(err)
 	}
 	n, err := l.MarkOrphaned("acme")

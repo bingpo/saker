@@ -48,7 +48,7 @@ func TestReviewCanceledInQueueDoesNotRecordExecutionOrVerdict(t *testing.T) {
 	v := New(st, &stubExec{body: `{"verdict":"pass"}`}, root)
 	v.Admit = func(ctx context.Context) (func(), error) { close(queued); <-ctx.Done(); return nil, ctx.Err() }
 	v.Track = func(string, context.CancelFunc) func() string {
-		return func() string { return model.CancelCauseReviewPause }
+		return func() string { return model.CancelCauseRestart }
 	}
 	done := make(chan error, 1)
 	go func() { _, err := v.Run(ctx, fact.ID); done <- err }()

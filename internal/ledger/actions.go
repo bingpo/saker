@@ -16,10 +16,9 @@ import (
 // It deliberately has no "at least one verified" rule (revokes D66's gate):
 // whether the goal is met is the commander's judgement against the goal's own
 // statement + start, and the note is where that judgement is
-// written. The engine only enforces the receipt: every cited fact must carry
-// its own evidence, and the reason must exist. Verification remains a delivery
-// gate (a report's confirmed finding must be verified, report/validate.go), so a
-// premature close cannot silently become a premature delivery (D97).
+// written. The engine only enforces the receipt: every cited fact must exist,
+// must not be withdrawn, must carry its own evidence, and the reason must
+// exist. Reviews are records, not ledger state, so they gate nothing here.
 func ValidateComplete(st *store.Store, goal string, from []string, note string) (string, error) {
 	goal = strings.TrimSpace(goal)
 	if goal != "" {
@@ -53,7 +52,7 @@ func ValidateComplete(st *store.Store, goal string, from []string, note string) 
 			return "", fmt.Errorf("complete 引用了不存在的事实：%s", id)
 		}
 		if f.Unusable() {
-			return "", fmt.Errorf("complete 不能依赖已撤回或已否定的事实：%s", id)
+			return "", fmt.Errorf("complete 不能依赖已撤回的事实：%s", id)
 		}
 		if len(f.EvidenceIDs) == 0 {
 			return "", fmt.Errorf("complete 引用的每条事实都必须有自己的证据：%s 没有实测（收据上的每条依据都要能点开）", id)
@@ -67,22 +66,15 @@ func ValidateComplete(st *store.Store, goal string, from []string, note string) 
 
 // CompleteGoal validates and pins. An empty goal means the first unmet one (the
 // single-goal shape); the caller never invents a goal id.
-func CompleteGoal(st *store.Store, goal string, from []string, note string, policy ...string) (model.Goal, error) {
-	return CompleteGoalByRun(st, goal, from, note, "", policy...)
+func CompleteGoal(st *store.Store, goal string, from []string, note string) (model.Goal, error) {
+	return CompleteGoalByRun(st, goal, from, note, "")
 }
 
 // CompleteGoalByRun is CompleteGoal with the stamping run. The commander's
 // API path passes the live round; the operator's manual pin leaves it empty.
 // The provenance travels to the goal so a later reopen can tell "the commander
 // corrects its own judgement" from "a session erases the operator's decision".
-func CompleteGoalByRun(st *store.Store, goal string, from []string, note string, byRun string, policy ...string) (model.Goal, error) {
-	return CompleteGoalByRunGate(st, goal, from, note, byRun, store.GoalGate{}, policy...)
-}
-
-// CompleteGoalByRunGate is CompleteGoalByRun with the runtime review state: a
-// project that disabled reviews cannot produce a verdict, so completion drops
-// the verdict gate (store.GoalGate) instead of deadlocking on it.
-func CompleteGoalByRunGate(st *store.Store, goal string, from []string, note string, byRun string, gate store.GoalGate, policy ...string) (model.Goal, error) {
+func CompleteGoalByRun(st *store.Store, goal string, from []string, note string, byRun string) (model.Goal, error) {
 	evidence, err := ValidateComplete(st, goal, from, note)
 	if err != nil {
 		return model.Goal{}, err
@@ -98,7 +90,7 @@ func CompleteGoalByRunGate(st *store.Store, goal string, from []string, note str
 			return model.Goal{}, fmt.Errorf("complete 被忽略：没有未达成的目标可盖章")
 		}
 	}
-	return st.PinGoalByRunGate(goal, evidence, note, from, byRun, gate, policy...)
+	return st.PinGoalByRun(goal, evidence, note, from, byRun)
 }
 
 // ValidatePlaybook normalises and checks a commander nomination without writing.

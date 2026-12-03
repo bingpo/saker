@@ -1,54 +1,80 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Button } from '@cyber/ui'
-import { api } from '@/lib/api'
-import { navigate } from '@/lib/navigation'
+import { useIOAStream } from '@/lib/ioa-stream'
+import { locationPath, navigate, subscribeLocation } from '@/lib/navigation'
 import { readViewMemory, writeViewMemory } from '@/lib/view-memory'
-import type { Message } from '@/lib/types'
 
+/** One operator-facing IOA message as the alert needs it. */
+interface AlertMessage {
+  id: string
+  text: string
+}
+
+function subscribeVisibility(changed: () => void) {
+  document.addEventListener('visibilitychange', changed)
+  return () => document.removeEventListener('visibilitychange', changed)
+}
+
+function tabVisible() {
+  return !document.hidden
+}
+
+/**
+ * Operator unread alert over the IOA projection.
+ *
+ * IOA is the message store, so there is no ledger cursor or read receipt to
+ * write. The "seen" marker is console-local: the ids the operator has already
+ * been shown on the conversation page. Opening that page clears the current
+ * set; nothing is sent to the server, and observing a message never claims it
+ * was read.
+ */
 export function OperatorAlerts({projectID}:{projectID:string}) {
   const scope=`operator-inbox:${projectID}`
-  const [unread,setUnread]=useState<Message[]>([])
+  const [unread,setUnread]=useState<AlertMessage[]>([])
   const [dismissed,setDismissed]=useState(false)
   const [permission,setPermission]=useState(()=>typeof Notification==='undefined'?'unavailable':Notification.permission)
-  const seen=useRef(readViewMemory<number>(scope,'seen')??0)
-  const through=useRef(seen.current)
-  const notified=useRef(seen.current)
-  const pendingRead=useRef(readViewMemory<number>(scope,'pending-read')??0)
-  const markRead=()=>{pendingRead.current=Math.max(pendingRead.current,through.current);writeViewMemory(scope,'pending-read',pendingRead.current);seen.current=through.current;writeViewMemory(scope,'seen',seen.current);setUnread([]);setDismissed(false)}
+  const { data } = useIOAStream()
+  const location = useSyncExternalStore(subscribeLocation, locationPath)
+  const visible = useSyncExternalStore(subscribeVisibility, tabVisible)
+  const seen=useRef<Set<string>>(new Set(readViewMemory<string[]>(scope,'seen')??[]))
+  const latestIDs=useRef<string[]>([])
+  const notified=useRef('')
+  const markRead=()=>{
+    for(const id of latestIDs.current) seen.current.add(id)
+    writeViewMemory(scope,'seen',[...seen.current])
+    setUnread([]);setDismissed(false)
+  }
   useEffect(()=>{
-    let active=true,busy=false
-    const poll=async()=>{
-      if(busy)return;busy=true
-      try{
-        if(pendingRead.current>0){const cursor=pendingRead.current;await api.operatorMessagesSeen(cursor);if(pendingRead.current===cursor){pendingRead.current=0;writeViewMemory(scope,'pending-read',0)}}
-        const incoming:Message[]=[]
-        let cursor=through.current
-        for(let page=0;page<20;page++){
-          const result=await api.operatorMessages(cursor)
-          if(!active)return
-          incoming.push(...result.messages.filter(m=>m.status!=='confirmed'));cursor=result.next
-          if(!result.more)break
-        }
-        through.current=cursor
-        if(!incoming.length)return
-        const visible=new URLSearchParams(window.location.search).get('view')==='messages'&&!document.hidden
-        if(visible){markRead();return}
-        setUnread(current=>[...current,...incoming.filter(m=>m.seq>seen.current&&!current.some(old=>old.id===m.id))])
-        const latest=incoming[incoming.length-1]!
-        if(latest.seq>notified.current){
-          notified.current=latest.seq;setDismissed(false)
-          if(typeof Notification!=='undefined'&&Notification.permission==='granted'&&document.hidden){const n=new Notification('Saker：收到操作员消息',{body:latest.text.slice(0,140),tag:`saker:${projectID}`});n.onclick=()=>{window.focus();navigate(`${window.location.pathname}?view=messages`);n.close()}}
-        }
-      }catch{/* Keep unread state; the next poll retries the same cursor. */}finally{busy=false}
+    if (!data) return
+    const incoming: AlertMessage[] = []
+    const ids: string[] = []
+    for (const message of data.messages ?? []) {
+      if (message.to !== 'operator') continue
+      const id = (message.ioa_message_id || message.event_id || '').trim()
+      if (!id) continue
+      ids.push(id)
+      if (seen.current.has(id)) continue
+      incoming.push({ id, text: (message.text ?? '').slice(0, 200) })
     }
-    void poll();const timer=window.setInterval(()=>{if(document.visibilityState!=='hidden')void poll()},4000)
-    // The inbox is one fetch plus up to 20 pages; a background tab does not need
-    // it. Coming back to the tab refreshes immediately so nothing is missed.
-    const onVisible=()=>{if(document.visibilityState==='visible')void poll()}
-    window.addEventListener('visibilitychange',onVisible)
-    window.addEventListener('saker:operator-messages-read',markRead)
-    return()=>{active=false;window.clearInterval(timer);window.removeEventListener('visibilitychange',onVisible);window.removeEventListener('saker:operator-messages-read',markRead)}
-  },[projectID])
+    latestIDs.current = ids
+    if (!incoming.length) {
+      setUnread(current => current.length ? [] : current)
+      return
+    }
+    if (visible && new URLSearchParams(window.location.search).get('view') === 'messages') {
+      markRead()
+      return
+    }
+    setUnread(incoming)
+    const latest = incoming.at(-1)!
+    if (latest.id === notified.current) return
+    notified.current = latest.id
+    setDismissed(false)
+    if (!visible && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const n = new Notification('Saker：收到发给操作员的消息', { body: latest.text.slice(0, 140), tag: `saker:${projectID}` })
+      n.onclick = () => { window.focus(); navigate(`${window.location.pathname}?view=messages`); n.close() }
+    }
+  }, [data, location, projectID, visible])
   useEffect(()=>{
     const decorate=()=>{const base=document.title.replace(/^\(\d+\) /,'');const next=unread.length?`(${unread.length}) ${base}`:base;if(document.title!==next)document.title=next}
     decorate();const observer=new MutationObserver(decorate);observer.observe(document.querySelector('title')??document.head,{childList:true,subtree:true,characterData:true})

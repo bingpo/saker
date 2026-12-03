@@ -13,8 +13,7 @@ import (
 // deleteProject and updateProject both end at the same manifest and the same
 // kit. The delete holds the project's lifecycle lock for its whole run, so a
 // settings save that arrived while it was working waits and then sees the
-// project gone instead of writing project.json into a removed directory or
-// re-arming the review pump of a canceled runtime.
+// project gone instead of writing project.json into a removed directory.
 //
 // Before the lock existed there was nothing to wait on: this delete returned
 // immediately while the simulated save still held the project.
@@ -77,8 +76,8 @@ func TestConcurrentSettingsUpdateAndDeleteNeverPanic(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Attach a real runtime: the settings save then takes the live path
-		// (reviews switch re-arm / settings push) that used to run against the
-		// runtime the delete had already canceled.
+		// (settings push) that used to run against the runtime the delete had
+		// already canceled.
 		if k := h.attach(p); k == nil {
 			t.Fatalf("round %d: create attached no runtime", i)
 		}

@@ -49,9 +49,18 @@ func SetNetDialForTests(fn func(context.Context, string, string) (net.Conn, erro
 	return func() { wsNetDial = prev }
 }
 
-// MaxMessage is the largest message either side will assemble (8 MiB). A frame
+// MaxMessage is the largest message either side will assemble (36 MiB). A frame
 // bigger than this closes the connection instead of growing the heap.
-const MaxMessage = 8 << 20
+//
+// The ceiling has to cover the largest AOP event, not just a control message:
+// one aop.traffic.Flow event carries the captured request and response bodies
+// (each bounded by traffic.body_max_bytes, 8 MiB by default) plus the session,
+// turn, operation and URL envelope. At the old 8 MiB cap an 8 MiB heapdump body
+// made an 8,389,810-byte event; the read rejected it as "帧长度不合法", and the
+// run — plus every retry that replayed the same session backlog — died before it
+// could make progress. The runtime-config writer (internal/settings) keeps
+// body_max_bytes low enough that two bodies plus the envelope stay inside this.
+const MaxMessage = 36 << 20
 
 // Write and handshake bounds. A peer that stops reading (suspended browser tab,
 // half-open TCP) would otherwise block Write while holding the write mutex,

@@ -561,8 +561,7 @@ function chainFact(id: string, intentID: string, created: string): Fact {
     kind: 'host',
     title: id,
     summary: '',
-    confidence: 'observed',
-    status: 'verified',
+    declared_confidence: 'observed',
     claim_version: 1,
     created_at: created,
   }

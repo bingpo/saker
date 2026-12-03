@@ -23,6 +23,7 @@ type commanderExec struct {
 	runs      int
 	resumable bool
 	window    int
+	compacted bool
 	during    func()
 }
 
@@ -34,7 +35,7 @@ func (e *commanderExec) Run(ctx context.Context, req executor.Request, emit func
 	if e.during != nil {
 		e.during()
 	}
-	return executor.Result{ExitCode: 0, ContextWindow: e.window}, nil
+	return executor.Result{ExitCode: 0, ContextWindow: e.window, Compacted: e.compacted}, nil
 }
 
 func (e *commanderExec) CanResume(node, workDir string) bool { return e.resumable }
@@ -217,7 +218,7 @@ func TestCompleteActionRecordsTheReason(t *testing.T) {
 	s.Register(mux)
 
 	ev := addEvidenceFile(t, st, s.CaseRoot, "in_1/p.txt", "p.txt", "text/plain", []byte("proof"))
-	f, err := st.AddFact(model.Fact{Kind: "vuln", Title: "已复核", Status: "unverified", EvidenceIDs: []string{ev.ID}})
+	f, err := st.AddFact(model.Fact{Kind: "vuln", Title: "已复核", EvidenceIDs: []string{ev.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,5 +515,34 @@ func TestBeginShutdownRevokesTheCommanderIdentity(t *testing.T) {
 	s.commanderMu.Unlock()
 	if still != nil {
 		t.Fatal("cached commander identity was not cleared")
+	}
+}
+
+// Before the harness reports a window, the budget is unknown (0), not a guessed
+// 128000. Handoff/budget readers already treat 0 as "no pressure signal"; the
+// console renders "未知" instead of a fabricated percentage.
+func TestModelContextIsUnknownUntilResolved(t *testing.T) {
+	s, _, _ := newCommanderServer(t)
+	if got := s.ModelContext(); got != 0 {
+		t.Fatalf("unresolved ModelContext = %d, want 0", got)
+	}
+	s.SetContextWindow(200000)
+	if got := s.ModelContext(); got != 200000 {
+		t.Fatalf("resolved ModelContext = %d", got)
+	}
+}
+
+// A commander round does not pass through dispatch's settle path. Its own row
+// update must still carry the compaction flag, or the next round reads the
+// session as uncompacted and drops the "continue from your note" contract.
+func TestCommanderRoundRecordsCompaction(t *testing.T) {
+	s, ex, st := newCommanderServer(t)
+	ex.compacted = true
+	if _, _, err := s.StartCommander(context.Background(), withBoardAnchor("## 本轮\nboard"), false); err != nil {
+		t.Fatal(err)
+	}
+	runs := st.Runs()
+	if len(runs) != 1 || runs[0].Purpose != "commander" || !runs[0].Compacted {
+		t.Fatalf("commander run did not record compaction: %+v", runs)
 	}
 }

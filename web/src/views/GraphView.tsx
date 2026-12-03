@@ -88,7 +88,7 @@ const PANEL_LOADERS = {
   graph: () => import('@/components/graph/GraphPanel').then((m) => ({ default: m.GraphPanel })),
   state: () => import('@/views/StateCenter').then((m) => ({ default: m.StateCenter })),
   docs: () => import('@/views/Documents').then((m) => ({ default: m.Documents })),
-  messages: () => import('@/views/Messages').then((m) => ({ default: m.Messages })),
+  messages: () => import('@/views/MessagesView').then((m) => ({ default: m.MessagesView })),
   runs: () => import('@/views/RunCenter').then((m) => ({ default: m.RunCenter })),
   access: () => import('@/views/Access').then((m) => ({ default: m.Access })),
   evidence: () => import('@/views/EvidenceHub').then((m) => ({ default: m.EvidenceHub })),
@@ -112,7 +112,7 @@ const Overview = lazy(PANEL_LOADERS.overview)
 const GraphPanel = lazy(PANEL_LOADERS.graph)
 const StateCenter = lazy(PANEL_LOADERS.state)
 const Documents = lazy(PANEL_LOADERS.docs)
-const Messages = lazy(PANEL_LOADERS.messages)
+const MessagesView = lazy(PANEL_LOADERS.messages)
 const RunCenter = lazy(PANEL_LOADERS.runs)
 const Access = lazy(PANEL_LOADERS.access)
 const EvidenceHub = lazy(PANEL_LOADERS.evidence)
@@ -123,7 +123,7 @@ const CommanderView = lazy(PANEL_LOADERS.commander)
 const ExecutionEnv = lazy(PANEL_LOADERS.runtime)
 
 // ---------------------------------------------------------------------------
-// Navigation model (docs/34 §1.1). 12 rail items in 3 groups; five of them are
+// Navigation model (docs/34 §1.1). 13 rail items in 3 groups; six of them are
 // merged pages whose tabs live in `?tab=`.
 // ---------------------------------------------------------------------------
 const NAV = [
@@ -181,6 +181,7 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
   docs: { view: 'docs' },
   focus: { view: 'state', tab: 'focus' },
   messages: { view: 'messages' },
+  inbox: { view: 'messages' },
   runs: { view: 'runs' },
   workers: { view: 'runs', tab: 'workers' },
   actions: { view: 'runs', tab: 'actions' },
@@ -209,7 +210,7 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
 // authorization request (Access), a stale goal receipt (状态) and one fact's
 // claim/review/evidence panel (图谱). All are the same param-on-existing-view
 // pattern as `run`/`intent` — no new route.
-const RECORD_KEYS = ['run', 'run_group', 'intent', 'vuln', 'call', 'session', 'id', 'goal', 'fact', 'report'] as const
+const RECORD_KEYS = ['run', 'run_group', 'intent', 'vuln', 'call', 'session', 'id', 'goal', 'fact', 'report', 'participant'] as const
 type RecordKey = (typeof RECORD_KEYS)[number]
 
 const RECORD_OWNERS: Record<RecordKey, ViewID> = {
@@ -231,6 +232,7 @@ const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   // of the trace: leaving a report for its fact keeps this param on the history
   // entry, so Back reopens the same report instead of the bare list.
   report: 'reports',
+  participant: 'messages',
 }
 
 /** `#new` opens the create-intent dialog; it is not a node selection. */
@@ -523,6 +525,9 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
       // `fact` is the same: a report/premise link names one record to read now,
       // and a remembered `?fact=` would reopen it after the operator moved on.
       if (key === 'call' || key === 'session' || key === 'fact') continue
+      // A link from the graph filters this visit. The communication rail still
+      // opens the whole conversation when coming from another page.
+      if (key === 'participant' && returning) continue
       const value = (route.view === target ? route.params.get(key) : null) ?? remembered?.get(key)
       if (value) params.set(key, value)
     }
@@ -572,6 +577,10 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
     // A specific run pins the history row; a remembered group key would point at
     // another group, so clear it explicitly.
     openView('runs', { tab: 'runs', params: { run: runID, run_group: undefined } })
+  }
+
+  function openParticipantConversation(participantID: string) {
+    openView('messages', { params: { participant: participantID } })
   }
 
   /** Cross-page link: one authorization request on the access page (`?id=`). */
@@ -710,7 +719,13 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         onOpenRun={openRun}
       />
     ) : view === 'messages' ? (
-      <Messages boardState={boardState} />
+      <MessagesView
+        key={current}
+        boardState={boardState}
+        participantID={route.params.get('participant')}
+        onClearParticipant={() => openView('messages', { params: { participant: undefined } })}
+        onOpenIntent={id => openGraphNode(`s:${id}`)}
+      />
     ) : view === 'docs' ? (
       <Documents />
     ) : view === 'access' ? (
@@ -720,7 +735,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
     ) : view === 'playbooks' ? (
       <Playbooks />
     ) : view === 'reports' ? (
-      <Reports onGoVerify={() => selectView('vulns')} onOpenFact={openFact} />
+      <Reports onOpenFact={openFact} />
     ) : view === 'runtime' ? (
       <ExecutionEnv tab={tab as RuntimeTab} onTab={selectTab} />
     ) : null
@@ -972,6 +987,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
                 onSelect={select}
                 onNavigate={selectView}
                 onOpenRun={openRun}
+                onOpenParticipantConversation={openParticipantConversation}
                 onCreateIntent={() => setCreating(true)}
                 onRefresh={refresh}
                 onError={setRunsError}

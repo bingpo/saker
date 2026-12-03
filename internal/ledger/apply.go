@@ -19,6 +19,9 @@ import (
 // ApplyResult reports what one ApplyDeclaration committed.
 type ApplyResult struct {
 	FactID string
+	// PlaybookID is set instead of FactID for a playbook declaration: a tactic
+	// is project knowledge, not a finding, and never becomes a fact row (D70).
+	PlaybookID string
 	// Created is true for a declaration identity the ledger had not seen.
 	Created bool
 	// Changed is true when the committed row was created or a stored field
@@ -52,9 +55,11 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 	// A declaration is "by this run" only inside the run's own handoff range: a
 	// retry in the same case re-reads lines an earlier run wrote, and attributing
 	// those to the retry would rewrite history.
-	declaredBy := ""
-	if run, ok := st.GetRun(runID); ok && run.DeclarationStart != nil && df.Offset >= *run.DeclarationStart {
-		declaredBy = runID
+	declaredBy := strings.TrimSpace(df.DeclaredByRun)
+	if declaredBy == "" {
+		if run, ok := st.GetRun(runID); ok && run.DeclarationStart != nil && df.Offset >= *run.DeclarationStart {
+			declaredBy = runID
+		}
 	}
 
 	existing, found := st.FindDeclaration(intentID, df.SourceRef, df.DeclarationID)
@@ -80,6 +85,7 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 			EvidenceIDs:         cloneList(evidenceIDs),
 			PendingEvidence:     pendingEvidence(evidenceIDs, df.Evidence, nil),
 			Refs:                cloneList(df.Refs),
+			Invocation:          cloneInvocation(df.Invocation),
 		})
 		if err != nil {
 			return ApplyResult{}, err
@@ -112,6 +118,7 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 		}
 		f.PendingEvidence = next.PendingEvidence
 		f.Refs = next.Refs
+		f.Invocation = next.Invocation
 	}); err != nil {
 		return ApplyResult{}, err
 	}
@@ -157,6 +164,11 @@ func declarationUpdate(existing model.Fact, df DeclaredFact, declaredBy, summary
 	}
 	next.PendingEvidence = pendingEvidence(evidenceIDs, df.Evidence, existing.PendingEvidence)
 	next.Refs = cloneList(df.Refs)
+	// A file line carries no invocation: omission keeps the one a structured
+	// declaration recorded. A structured re-declaration updates it.
+	if df.Invocation != nil {
+		next.Invocation = cloneInvocation(df.Invocation)
+	}
 	return next
 }
 
@@ -202,7 +214,23 @@ func sameDeclarationFields(a, b model.Fact) bool {
 		return false
 	}
 	return slices.Equal(a.Tags, b.Tags) && slices.Equal(a.EvidenceIDs, b.EvidenceIDs) &&
-		slices.Equal(a.PendingEvidence, b.PendingEvidence) && slices.Equal(a.Refs, b.Refs)
+		slices.Equal(a.PendingEvidence, b.PendingEvidence) && slices.Equal(a.Refs, b.Refs) &&
+		sameInvocation(a.Invocation, b.Invocation)
+}
+
+func sameInvocation(a, b *model.DeclarationInvocation) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func cloneInvocation(in *model.DeclarationInvocation) *model.DeclarationInvocation {
+	if in == nil {
+		return nil
+	}
+	value := *in
+	return &value
 }
 
 func cloneList[T any](in []T) []T {
