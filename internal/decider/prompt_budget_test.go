@@ -54,12 +54,14 @@ func TestCommanderPromptBudget(t *testing.T) {
 		}
 	}
 	// The identity also states the dispatch contract the executor relies on
-	// (intent is a next step, attached routes are reference-only), that a
-	// helper may be hung under a direction, and that a round without a decision
-	// is a normal outcome; those are role rules, not protocol detail, so the
-	// byte budget moved with them.
-	if len(commanderIdentityBase) > 2560 {
-		t.Fatalf("commander identity grew to %d bytes (budget 2560)", len(commanderIdentityBase))
+	// (intent is one search segment: a result that stands on its own and can be
+	// a premise for the next segment; the whole unknown path does not fit one
+	// executor; attached routes are reference-only), that a helper may be hung
+	// under a direction, and that a round without a decision is a normal
+	// outcome; those are role rules, not protocol detail, so the byte budget
+	// moved with them.
+	if len(commanderIdentityBase) > 3072 {
+		t.Fatalf("commander identity grew to %d bytes (budget 3072)", len(commanderIdentityBase))
 	}
 	if n := strings.Count(commanderIdentityBase, "\n"); n > 12 {
 		t.Fatalf("commander identity has %d lines (budget 12)", n)

@@ -3,8 +3,13 @@ package api
 // 4.3 folds the proposal chain into the intent itself: an executor registers
 // its next step through the same POST /api/intents path the commander uses. The
 // row it writes is a pending intent attributed to the registering participant,
-// and registering is plan and trace rather than a dispatch: no run starts, and
-// only the ordinary run path on the project face can claim it.
+// and registering is plan and trace rather than a dispatch: no run starts.
+//
+// Dispatch is no longer commander-only: the participant face can start a
+// pending row (its own or a peer's) through the same handler the project face
+// uses, so the paused/closing/deleting gates, project capacity and CAS claim
+// are identical and a second caller gets the same 409. The dispatcher is
+// recorded on the run so the ledger says who started it.
 //
 // Falsification (the 4.3 pre-state): the participant mux had no
 // POST /api/intents route, so this request answered 404, and the only way an
@@ -17,6 +22,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,21 +93,81 @@ func TestExecutorRegistersAPendingIntentOnTheParticipantSurface(t *testing.T) {
 		t.Fatalf("registering started a run: %+v", runs)
 	}
 
-	// The participant face has no dispatch action: registering cannot make the
-	// work run by itself.
-	if rec := participantCall(t, s, id, http.MethodPost, "/api/intents/"+registered.ID+"/run", nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("participant run = %d, want 404 (dispatch stays on the project face)", rec.Code)
+	// The same identity may dispatch the row it just registered: the run that
+	// found the next step does not have to wait for a commander round.
+	rec = participantCall(t, s, id, http.MethodPost, "/api/intents/"+registered.ID+"/run", nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("participant dispatch: %d %s", rec.Code, rec.Body.String())
 	}
-
-	// The row is a normal pending intent: the ordinary dispatch path accepts it
-	// and claims it, which is where a run starts.
-	runID, err := s.StartRun(registered.ID)
-	if err != nil {
-		t.Fatalf("dispatch the registered intent: %v", err)
+	var dispatched struct {
+		RunID    string `json:"run_id"`
+		IntentID string `json:"intent_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dispatched); err != nil {
+		t.Fatalf("decode dispatch: %v (%s)", err, rec.Body.String())
 	}
 	claimed, ok := p.Store.GetIntent(registered.ID)
-	if !ok || claimed.Status != model.StatusRunning || claimed.RunID != runID {
-		t.Fatalf("claimed intent = %+v, run %s", claimed, runID)
+	if !ok || claimed.Status != model.StatusRunning || claimed.RunID != dispatched.RunID {
+		t.Fatalf("claimed intent = %+v, run %q", claimed, dispatched.RunID)
+	}
+	run, ok := p.Store.GetRun(dispatched.RunID)
+	if !ok {
+		t.Fatalf("dispatched run %q is missing", dispatched.RunID)
+	}
+	found := false
+	for _, row := range run.Infos {
+		if strings.Contains(row, collab.ParticipantID(source.ID)) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("run infos %v do not name the dispatching participant %q", run.Infos, collab.ParticipantID(source.ID))
+	}
+	// A second dispatch is the same conflict the project face would return.
+	if rec := participantCall(t, s, id, http.MethodPost, "/api/intents/"+registered.ID+"/run", nil); rec.Code != http.StatusConflict {
+		t.Fatalf("second participant dispatch = %d, want 409", rec.Code)
+	}
+}
+
+// A parked or finished row is not dispatchable from the participant face: the
+// stop decision (commander park, operator stop, settlement) is the commander's
+// or operator's to reverse through reopen/retry. Inside the pending bound the
+// claim is the shared one.
+func TestParticipantDispatchRefusesNonPendingDirections(t *testing.T) {
+	s, p := newBindingServer(t)
+	s.Collab = collab.NewRegistry(time.Hour)
+	source, err := p.Store.CreateIntent(model.Intent{Title: "来源意图"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Collab.Issue(collab.Identity{
+		ProjectID: p.ID, ParticipantID: collab.ParticipantID(source.ID),
+		IntentID: source.ID, RunID: "r_src", Generation: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked, err := p.Store.CreateIntent(model.Intent{Title: "已停放的意图"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Store.UpdateIntent(parked.ID, func(i *model.Intent) {
+		i.Status = model.StatusParked
+		i.ParkReason = "指挥官决定先不做"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := participantCall(t, s, id, http.MethodPost, "/api/intents/"+parked.ID+"/run", nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dispatch parked = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if got, ok := p.Store.GetIntent(parked.ID); !ok || got.Status != model.StatusParked {
+		t.Fatalf("parked intent changed: %+v", got)
+	}
+	if runs := p.Store.Runs(); len(runs) != 0 {
+		t.Fatalf("a parked direction was dispatched: %+v", runs)
 	}
 }
 

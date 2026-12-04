@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +73,10 @@ func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 			// the CAPTCHA or QR challenge the human was asked to complete.
 			line = "!playwright url " + session
 		} else if binding.CDPURL != "" {
+			if err := checkCDPEndpoint(r.Context(), binding.CDPURL); err != nil {
+				writeErr(w, 409, s.redactSecrets(err.Error()))
+				return
+			}
 			line = "!playwright attach --cdp " + quoteNative(binding.CDPURL) + " --session " + session
 		} else {
 			line = "!playwright open " + quoteNative(entry.URL) + " --headed --session " + session
@@ -146,6 +152,59 @@ func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func quoteNative(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
+
+// checkCDPEndpoint proves a registered address actually speaks the DevTools
+// HTTP face before the native command attaches to it. Chrome 136+ keeps the
+// debugging server on loopback, so a WSL setup publishes it through a host port
+// proxy; a port that belongs to another service (a local gateway, an API proxy)
+// otherwise attaches with that service's own error, which reads like a Saker
+// failure. A ws/wss endpoint cannot be checked with a plain HTTP read, so only
+// the attach itself can probe it.
+func checkCDPEndpoint(ctx context.Context, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("CDP 地址无效")
+	}
+	if u.Scheme == "ws" || u.Scheme == "wss" {
+		return nil
+	}
+	target := *u
+	path := strings.TrimSuffix(target.Path, "/")
+	if !strings.HasSuffix(path, "/json/version") {
+		path += "/json/version"
+	}
+	target.Path = path
+	target.Fragment = ""
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return fmt.Errorf("CDP 地址无效：%v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	// A browser is on the operator's machine, so the probe goes direct: the
+	// instance's HTTP proxy (if any) is not a route to a loopback/private CDP.
+	// The zero-value transport is deliberate; tests replace DefaultTransport
+	// with an in-process one, and this read must not borrow it either.
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("CDP 地址不可达：%v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("CDP 地址返回 HTTP %d，不是浏览器的调试端点（/json/version 应返回 Browser 信息）", resp.StatusCode)
+	}
+	var version struct {
+		Browser              string `json:"Browser"`
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&version) != nil ||
+		(version.Browser == "" && version.WebSocketDebuggerURL == "") {
+		return fmt.Errorf("CDP 地址返回的不是浏览器调试信息（/json/version 缺少 Browser/webSocketDebuggerUrl）")
+	}
+	return nil
+}
 
 func (s *Server) runBrowserCommand(ctx context.Context, entry access.Entry, line string) (string, error) {
 	node := s.LocalNode

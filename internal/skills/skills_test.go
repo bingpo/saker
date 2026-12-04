@@ -135,11 +135,40 @@ func TestInstallPutsSkillWhereHarnessLooks(t *testing.T) {
 		"换更大的字典、重复爆破同一个点不算新支路",
 		"连续 2 轮没有新增验收证据就停止续轮、结算运行并交回你决定重派、停放或改写验收",
 		"其中的数字是硬上限，按整轮累计，不会每轮重置",
-		"仍按一个可独立验收的结果登记一条意图，不要按 flag 拆成多条",
+		"同一漏洞的多个 flag 属于同一段，登记一条意图就够，不要按 flag 拆成多条",
 	}
 	for _, needle := range intentHandoff {
 		if !strings.Contains(string(body), needle) {
 			t.Errorf("commander skill missing intent handoff guidance %q", needle)
+		}
+	}
+	// The project is a path search: the operator gives a start and a goal, and
+	// the commander expands the frontier without knowing the route. The failure
+	// to avoid is one intent covering the whole path (a real 222.75.103.202
+	// intent was "first probe + open an exploitable path + get a foothold");
+	// the opposite failure — one action per intent — is just as costly because
+	// every fragment re-scouts the same site. The skill therefore states the
+	// segment unit and leaves the split depth to the model.
+	for _, want := range []string{
+		"## 起点、终点与前沿",
+		"事实/意图图支持长链路",
+		"意图粒度由你选",
+		"同现场、同类别的工作",
+		"长上下文在这里是资源",
+		"把整条未知路径串成一条意图",
+		"平台没有固定粒度",
+		"下一段能挂上它",
+		"终点不是默认的一段",
+		"`eval` 也要按这一段写",
+		"等于让执行者在一轮里走完整条未知路径",
+		// Dispatch is shared: an executor may start the pending rows it or a
+		// peer registered, so the commander must not read "pending" as "mine to
+		// start" or wait for its own round.
+		"执行者也可以自己派发待派发意图",
+		"board 上看到 running 就是已经起跑",
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("commander skill missing search-segment guidance %q", want)
 		}
 	}
 	// The first-turn skill used to assign the underlying engagement to the
@@ -149,8 +178,11 @@ func TestInstallPutsSkillWhereHarnessLooks(t *testing.T) {
 	}
 	// The retired wording read as "one executor should take the whole batch":
 	// it pushed the commander to pack several independently verifiable results
-	// into one intent. The skill now states the unit instead.
-	for _, gone := range []string{"不要强制每个意图都先拆分", "一个执行者能完成就直接完成"} {
+	// into one intent. The skill now states the unit instead. The no-split
+	// wording went the other way: one result never had to be split, so whole
+	// paths landed in one context. Both directions are retired, and so is the
+	// too-fine reaction that hardcodes a step size.
+	for _, gone := range []string{"不要强制每个意图都先拆分", "一个执行者能完成就直接完成", "一个结果不必再拆", "一个意图只展开一步"} {
 		if strings.Contains(string(body), gone) {
 			t.Errorf("commander skill still steers intent granularity with %q", gone)
 		}
@@ -493,6 +525,25 @@ func TestCollaborateSkillCarriesIdentityAndBoundary(t *testing.T) {
 	for _, banned := range []string{"交接（必做）", "交接（可选）", "事实仍然按交接契约及时声明", "必须声明"} {
 		if strings.Contains(string(body), banned) {
 			t.Errorf("collaborate skill still states the retired declaration requirement %q", banned)
+		}
+	}
+	// Splitting depth is the executor's judgement: a coherent batch may stay in
+	// one run, independent branches may be registered as their own intents, and
+	// the goal itself is not a next step to register. The skill must not
+	// hardcode a step size in either direction.
+	for _, want := range []string{
+		"下一步是长链路的一环",
+		"粒度由你选",
+		"平台没有固定粒度",
+		"让每个分支在自己的上下文里展开",
+		"不要拆成只做一次请求的碎片",
+		"也不要把整条未知路径串成一条",
+		"路径还没发现",
+		"你可以直接派发待派发意图",
+		"`POST /api/intents/<id>/run`",
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("collaborate skill missing split-judgement guidance %q", want)
 		}
 	}
 	// Report/verification runs and the review queue are operator-side

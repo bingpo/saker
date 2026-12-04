@@ -7,6 +7,7 @@ import {
   buildTimelineFromSnapshot,
   cursorAt,
   cursorFraction,
+  playbackCursorAt,
   revealedCount,
   revealedIn,
   timelineGate,
@@ -163,4 +164,24 @@ test('closing the axis drops the gate, so every node draws again', () => {
   // 同一光标、时间轴收起：门为 null，整张图（含简报这类未排序节点）全画。
   assert.equal(timelineGate(axis, false, 1), null)
   assert.equal(visible(timelineGate(axis, false, 1)), ids.length)
+})
+
+test('playback advances row by row and stops at latest', () => {
+  const last = 9
+  const duration = 60_000
+  assert.equal(playbackCursorAt(0, last, 0, duration), 0, 'first row at t=0')
+  assert.equal(playbackCursorAt(0, last, 30_000, duration), 5, 'halfway through the axis is half its rows')
+  assert.equal(playbackCursorAt(0, last, 59_999, duration), null, 'the last row is the bar’s "latest" state')
+  assert.equal(playbackCursorAt(0, last, 60_000, duration), null)
+})
+
+test('playback resumes from the paused row and clamps bad inputs', () => {
+  const duration = 30_000
+  assert.equal(playbackCursorAt(4, 9, 0, duration), 4, 'the starting row stays visible at t=0')
+  assert.equal(playbackCursorAt(4, 9, 3_000, duration), 5)
+  assert.equal(playbackCursorAt(4, 9, 30_000, duration), null)
+  assert.equal(playbackCursorAt(-3, 9, 0, duration), 0, 'negative start clamps to the first row')
+  assert.equal(playbackCursorAt(99, 9, 0, duration), 8, 'a stale cursor clamps to the last row')
+  assert.equal(playbackCursorAt(0, 0, 0, duration), null, 'a one-row axis has nothing to play')
+  assert.equal(playbackCursorAt(0, 9, 0, 0), null, 'a zero duration finishes immediately')
 })

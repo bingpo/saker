@@ -57,6 +57,42 @@ func TestCommanderDispatchFieldsDescribeNextActionAndAcceptance(t *testing.T) {
 	}
 }
 
+// The project is a path search: the operator gives a start and a goal, and the
+// commander expands the frontier segment by segment without knowing the route.
+// A real project packed the whole path (first probe → working entry → foothold)
+// into one intent, so one executor context carried every undiscovered step. The
+// opposite failure is just as real: one request per intent re-scouts the same
+// site and pays a handoff each time. The round prompt is the one input that
+// survives compaction and handoff, so it states the segment unit — not a step
+// size, which stays the model's judgement.
+func TestCommanderRoundPromptFramesIntentAsSearchSegment(t *testing.T) {
+	p := CommanderRoundPrompt(board.View{}, "笔记", "", ContextStatus{}, RoundContext{})
+	for _, want := range []string{
+		"把项目当作从起点到终点的路径搜索",
+		// The fact/intent graph is a long chain, and the split depth belongs to
+		// the model. The round prompt must carry both facts so a compacted
+		// session does not drift back to either "one batch per phase" or "one
+		// action per intent".
+		"事实/意图图支持长链路",
+		"每一步产出的事实可以成为下一步挂载的前提",
+		"意图粒度由你选",
+		"可以是一步，也可以是一批同现场工作",
+		"整条未知路径串成一条意图",
+		"`eval` 也按这一段能产出的结果写",
+		// Dispatch is not commander-only: the executor can start its own
+		// registered step, so the round prompt must not tell it to wait.
+		"执行者也可以登记并派发待派发意图",
+		"board 上 running 就是已起跑",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("commander round prompt missing search-segment guidance %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "一个意图只展开一步") {
+		t.Fatal("commander round prompt hardcodes a step size; splitting depth is the model's judgement")
+	}
+}
+
 // An operator may decide a goal change and ask the commander to record it.
 // The role anchor used to rule this out even with the operator's explicit request.
 func TestCommanderPromptPreservesOperatorAuthorityOverGoalChanges(t *testing.T) {

@@ -25,7 +25,7 @@ import { useViewWidth } from '@/graph/view-store'
 import { useGraphPalette } from '@/graph/use-palette'
 import type { GraphNode } from '@/graph/model'
 import type { LayoutMode } from '@/graph/sim'
-import { buildTimelineFromSnapshot, revealedCount, timelineGate, revealedIn } from '@/graph/timeline'
+import { buildTimelineFromSnapshot, playbackCursorAt, revealedCount, timelineGate, revealedIn } from '@/graph/timeline'
 import { chainView, subtree } from '@/graph/chain'
 import { fmtTime } from '@/lib/format'
 import { hasNewContent, liveReloadDelay, shouldLiveReload } from '@/lib/graph-live'
@@ -54,6 +54,13 @@ export type GraphSnapshot = ReturnType<typeof useGraphSnapshot>
 
 /** The whole axis plays in this long; one click is one replay, no speed control. */
 const TIMELINE_PLAY_MS = 60_000
+/**
+ * Longest frame gap playback may consume. A hidden tab stops requestAnimationFrame,
+ * and without the cap the first frame after the operator returns would treat the
+ * whole absence as playback time and jump to the last row. Capped, playback
+ * simply resumes where it paused.
+ */
+const PLAYBACK_MAX_FRAME_MS = 250
 
 /** Breathing room between a floating card's edge and the map content. */
 const OVERLAY_GAP = 12
@@ -476,6 +483,11 @@ export function GraphPanel({
 
   // Playback: one row per step, the whole axis in 60 s, no speed control. The
   // map paints from the axis rank, so a tick is a cursor change, never a scan.
+  //
+  // Frames, not a 100 ms interval: the interval quantised every reveal to a tenth
+  // of a second and made the strip stutter on a long axis. A frame loop also
+  // stops in a hidden tab by itself; the capped gap below keeps that pause from
+  // turning into a jump to the end.
   useEffect(() => {
     if (!timelinePlaying) return
     const last = timeline.order.length - 1
@@ -483,17 +495,36 @@ export function GraphPanel({
       setTimelinePlaying(false)
       return
     }
-    const from = timeCursor ?? 0
-    const remaining = Math.max(1, last - from)
-    const duration = (remaining / last) * TIMELINE_PLAY_MS
-    const started = performance.now()
-    const timer = window.setInterval(() => {
-      const progress = Math.min(1, (performance.now() - started) / duration)
-      const next = from + Math.round(remaining * progress)
-      setTimeCursor(next >= last ? null : next)
-      if (progress >= 1) setTimelinePlaying(false)
-    }, 100)
-    return () => window.clearInterval(timer)
+    const from = Math.max(0, Math.min(last - 1, timeCursor ?? 0))
+    const duration = (Math.max(1, last - from) / last) * TIMELINE_PLAY_MS
+    let raf = 0
+    let elapsed = 0
+    let previous = performance.now()
+    let shown: number | null = from
+    const frame = (now: number) => {
+      elapsed += Math.min(now - previous, PLAYBACK_MAX_FRAME_MS)
+      previous = now
+      const next = playbackCursorAt(from, last, elapsed, duration)
+      // React bails out on the same value, so a row that lasts several frames
+      // costs nothing; the paint only runs when the cursor actually moves.
+      if (next !== shown) {
+        shown = next
+        setTimeCursor(next)
+      }
+      // `null` is the last row ("latest"): the replay is over the moment it is
+      // revealed, not one duration later with the strip still showing "pause".
+      if (next === null) {
+        setTimelinePlaying(false)
+        return
+      }
+      if (elapsed >= duration) {
+        setTimelinePlaying(false)
+        return
+      }
+      raf = requestAnimationFrame(frame)
+    }
+    raf = requestAnimationFrame(frame)
+    return () => cancelAnimationFrame(raf)
     // `timeCursor` is the start row, captured once by the click; re-running on
     // every tick would restart the clock.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -522,7 +553,13 @@ export function GraphPanel({
     // A row hidden behind the time cursor is not on the map; locating it means
     // revealing the axis (the cursor itself is an explicit stop, so move the
     // slider to latest rather than silently centring on nothing).
-    if (timeGate && !revealedIn(timeGate.rank, timeGate.cursor, hit.node.id)) setTimeCursor(null)
+    if (timeGate && !revealedIn(timeGate.rank, timeGate.cursor, hit.node.id)) {
+      // Revealing the hit means going back to "latest"; leaving playback on
+      // would re-hide it on the very next frame, so the locate would look
+      // broken. Scrubbing is a stop for the same reason.
+      setTimelinePlaying(false)
+      setTimeCursor(null)
+    }
     setChatDock(false)
     // On a narrow map the search card and the node panel cannot coexist (the
     // card is hidden whenever a dock is open). Opening the panel here would take

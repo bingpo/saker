@@ -5,6 +5,7 @@ package access
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -146,8 +147,8 @@ func Create(cases string, in Input) (Entry, error) {
 		cdp, err := url.Parse(in.CDPURL)
 		if in.CDPURL != "" && (err != nil || cdp.User != nil || cdp.Host == "" ||
 			(cdp.Scheme != "http" && cdp.Scheme != "https" && cdp.Scheme != "ws" && cdp.Scheme != "wss") ||
-			(cdp.Hostname() != "127.0.0.1" && cdp.Hostname() != "localhost" && cdp.Hostname() != "::1")) {
-			return Entry{}, fmt.Errorf("单机浏览器接管需要本机 loopback CDP 地址")
+			!localCDPHost(cdp.Hostname())) {
+			return Entry{}, fmt.Errorf("CDP 地址必须是 loopback 或私有网段地址（WSL 访问 Windows 宿主可填网关 IP，如 http://172.26.64.1:9222），且不能带凭据")
 		}
 		entry.Session = "saker_" + entry.ID
 		if in.Session != "" {
@@ -215,8 +216,27 @@ func Create(cases string, in Input) (Entry, error) {
 	return entry, nil
 }
 
+// localCDPHost reports whether host can name a browser this control plane can
+// take over. Loopback is the ordinary case; a private or link-local address is
+// the same operator's machine seen through WSL or Docker (Chrome 136+ refuses
+// to bind DevTools to a non-loopback interface, so WSL reaches Windows Chrome
+// through a host port proxy and names it by the gateway IP). A public host is
+// not a local browser.
+func localCDPHost(host string) bool {
+	if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
 // Loopback aliases and HTTP/WebSocket URLs for the same debugging port share
-// one browser. Registering them twice would bypass resource ownership.
+// one browser. Registering them twice would bypass resource ownership. The host
+// is part of the identity: two private hosts on the same port are two browsers.
 func sameCDP(a, b string) bool {
 	if b == "" {
 		return false
@@ -226,16 +246,35 @@ func sameCDP(a, b string) bool {
 	if ex != nil || ey != nil {
 		return false
 	}
-	port := func(u *url.URL) string {
-		if u.Port() != "" {
-			return u.Port()
-		}
-		if u.Scheme == "https" || u.Scheme == "wss" {
-			return "443"
-		}
-		return "80"
+	return cdpPort(x) == cdpPort(y) && cdpHostKey(x.Hostname()) == cdpHostKey(y.Hostname())
+}
+
+func cdpPort(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Port()
 	}
-	return port(x) == port(y)
+	if u.Scheme == "https" || u.Scheme == "wss" {
+		return "443"
+	}
+	return "80"
+}
+
+// cdpHostKey folds the loopback spellings (localhost, 127.0.0.0/8, ::1) into
+// one key and keeps every other host literal, so a WSL gateway and a Docker
+// host do not collapse into one resource.
+func cdpHostKey(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" {
+		return "loopback"
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	if addr.Unmap().IsLoopback() {
+		return "loopback"
+	}
+	return addr.Unmap().String()
 }
 
 func List(cases string) ([]Entry, error) {

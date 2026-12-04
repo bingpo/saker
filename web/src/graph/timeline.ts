@@ -117,6 +117,29 @@ export function cursorFraction(timeline: GraphTimeline, cursor: number): number 
 }
 
 /**
+ * Playback position after `elapsed` of `duration`: a row index, or null once the
+ * last row is reached (the bar stores that same state as "latest").
+ *
+ * Row-based like the bar itself: the cursor moves one ledger row at a time, so a
+ * frame that stays inside the same row returns the same value and the caller can
+ * skip the state update. `from` is clamped into the axis; a zero/negative
+ * duration finishes immediately instead of dividing by zero.
+ */
+export function playbackCursorAt(
+  from: number,
+  last: number,
+  elapsed: number,
+  duration: number,
+): number | null {
+  if (last <= 0) return null
+  const start = Math.min(last - 1, Math.max(0, from))
+  const remaining = Math.max(1, last - start)
+  const progress = duration > 0 ? Math.min(1, Math.max(0, elapsed / duration)) : 1
+  const next = Math.min(last, start + Math.round(remaining * progress))
+  return next >= last ? null : next
+}
+
+/**
  * What the axis reveals at `cursor`: the timed rows up to and including it. The
  * paint pass checks membership by rank, so this is only for counts and tests;
  * nothing here allocates per frame.

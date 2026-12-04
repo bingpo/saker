@@ -915,7 +915,7 @@ func TestGraphPointerSpendsContextOnDemand(t *testing.T) {
 // follow, and no role may be claimed in the first person.
 func TestTaskSourceLine(t *testing.T) {
 	const (
-		commanderExtra    = "该意图由指挥官基于全局前沿判定下发。"
+		commanderExtra    = "该意图由指挥官基于全局前沿判定下发，是事实/意图图长链路上的一段，不是整个项目目标：本轮按本意图及其验收收口，把结果落成事实，它会成为下一段的挂载前提；值得独立开展的下一步可以登记为待派发意图并直接派发（受项目并发上限，粒度由你选），也可以交给指挥官或操作员判断。"
 		authorizationNote = "授权来源"
 	)
 	const sourceTitle = "发现 /admin 的独立线索"

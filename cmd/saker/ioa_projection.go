@@ -130,6 +130,15 @@ func projectParticipants(k *kit) map[string]projectedParticipant {
 // projectMessages renders the direct IOA messages of this project. It reads only
 // what the observer recorded; envelope-less or rejected records stay out (they
 // are visible in the raw observation list). Order is the observation order.
+//
+// The observation log is shared by every project, and a record carries no
+// project id. Membership therefore has to come from an address only one project
+// can own: a real session (or a historical run's session), a project-scoped
+// sentinel, a task id, or an intent participant id (both are globally unique).
+// commander, operator and ledger are the same participant ids in every project:
+// they may label one side of a row but never prove that the record belongs here.
+// A record with no project-owned address stays out of this project and remains
+// visible in the instance-wide raw view.
 func projectMessages(k *kit, records []ioa.Record) []projectedMessage {
 	bySession := projectParticipants(k)
 	byID := projectParticipantIDs(bySession)
@@ -181,22 +190,15 @@ func projectMessages(k *kit, records []ioa.Record) []projectedMessage {
 		if quoted, ok := rec.Content["in_reply_to"].(string); ok {
 			pm.QuotedID = strings.TrimSpace(quoted)
 		}
-		if from, ok := bySession[rec.Envelope.Source.SessionID]; ok {
-			pm.From, pm.FromTitle = from.ID, from.Title
-		} else if from, ok := sentinelParticipant(byID, projectID, rec.Envelope.Source.SessionID); ok {
-			// A Saker-proxied record carries the sender participant's sentinel
-			// as the envelope source, so a reply can target that participant
-			// instead of the IOA node. Prefer it over the display attribution.
-			pm.From, pm.FromTitle = from.ID, from.Title
-		} else if id := senderAttribution(rec.Content); id != "" {
-			// A Saker-proxied message has no live source session: the sender id
-			// travels in content (saker_from). Only a known participant is
-			// labelled; an unfamiliar id stays unlabelled rather than guessed.
-			if from, ok := byID[id]; ok {
-				pm.From, pm.FromTitle = from.ID, from.Title
-			}
+		from, fromOwned := projectSource(bySession, byID, projectID, rec)
+		to, toResolved, toOwned := projectTarget(bySession, byID, projectID, rec.Envelope.Target)
+		if !fromOwned && !toOwned {
+			continue
 		}
-		if to, ok := projectTarget(bySession, byID, projectID, rec.Envelope.Target); ok {
+		if from.ID != "" {
+			pm.From, pm.FromTitle = from.ID, from.Title
+		}
+		if toResolved {
 			pm.To, pm.ToTitle = to.ID, to.Title
 		}
 		if rec.Refs != nil && len(rec.Refs.Messages) > 0 {
@@ -212,15 +214,42 @@ func projectMessages(k *kit, records []ioa.Record) []projectedMessage {
 	return out
 }
 
-// projectTarget resolves the envelope target: a live or historical session
-// first, then the stable sentinel a Saker-proxied message uses when the target
-// has no session (the project-scoped commander/operator sentinels, or
-// saker:intent:<id>), then the task id an intent-addressed record names. The
-// order matters: a session id is always authoritative, the sentinel and task id
-// are fallbacks that cannot be confused with one.
-func projectTarget(bySession, byID map[string]projectedParticipant, projectID string, target ioa.Address) (projectedParticipant, bool) {
+// projectSource resolves the envelope source and reports whether that address
+// belongs to this project. A Saker-proxied record carries the sender
+// participant's sentinel as the source, so a reply can target that participant
+// instead of the IOA node; that attribution wins over the content's display
+// field. A message sent through Saker without a live source session only has
+// saker_from, which labels the row but scopes it only when the id is unique to
+// one project.
+func projectSource(bySession, byID map[string]projectedParticipant, projectID string, rec ioa.Record) (projectedParticipant, bool) {
+	if from, ok := bySession[rec.Envelope.Source.SessionID]; ok {
+		return from, true
+	}
+	if from, ok := sentinelParticipant(byID, projectID, rec.Envelope.Source.SessionID); ok {
+		return from, true
+	}
+	if id := senderAttribution(rec.Content); id != "" {
+		// Only a known participant is labelled; an unfamiliar id stays
+		// unlabelled rather than guessed.
+		if from, ok := byID[id]; ok {
+			return from, projectUniqueParticipant(from)
+		}
+	}
+	return projectedParticipant{}, false
+}
+
+// projectTarget resolves the envelope target and reports whether that address
+// belongs to this project. A live or historical session wins, then the stable
+// sentinel a Saker-proxied message uses when the target has no session (the
+// project-scoped commander/operator sentinels, or saker:intent:<id>), then the
+// task id an intent-addressed record names. The order matters: a session id is
+// always authoritative, the sentinel and task id are fallbacks that cannot be
+// confused with one. A bare participant id still resolves for display, but
+// commander/operator/ledger are roles shared by every project, so they do not
+// prove membership; only an intent's globally unique id does.
+func projectTarget(bySession, byID map[string]projectedParticipant, projectID string, target ioa.Address) (projectedParticipant, bool, bool) {
 	if p, ok := bySession[target.SessionID]; ok {
-		return p, true
+		return p, true, true
 	}
 	// A participant id is a stable address the collaboration surface exposes,
 	// and native `ioa send` may address it directly instead of a run session.
@@ -228,17 +257,25 @@ func projectTarget(bySession, byID map[string]projectedParticipant, projectID st
 	// hands it to that participant's next run. Without this fallback such a
 	// message projected as an unlabelled target and never reached the inbox.
 	if p, ok := byID[strings.TrimSpace(target.SessionID)]; ok {
-		return p, true
+		return p, true, projectUniqueParticipant(p)
 	}
 	if p, ok := sentinelParticipant(byID, projectID, target.SessionID); ok {
-		return p, true
+		return p, true, true
 	}
 	if target.TaskID != "" {
 		if p, ok := byID[collab.ParticipantID(target.TaskID)]; ok {
-			return p, true
+			return p, true, projectUniqueParticipant(p)
 		}
 	}
-	return projectedParticipant{}, false
+	return projectedParticipant{}, false, false
+}
+
+// projectUniqueParticipant reports whether a participant id names one project's
+// participant. Intent ids are globally unique; the commander, operator and
+// ledger ids are shared constants that exist in every project, so a record
+// resolved only through one of them cannot be attributed to this project.
+func projectUniqueParticipant(p projectedParticipant) bool {
+	return p.Kind == "intent"
 }
 
 // sentinelParticipant resolves the session placeholders Saker uses when the

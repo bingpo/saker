@@ -116,12 +116,18 @@ func TestProjectedMessagesMapSessionsToParticipants(t *testing.T) {
 			Content: map[string]any{"text": "按参与者 id 发的告知"}},
 	}
 	msgs := projectMessages(&kit{proj: p, srv: srv}, records)
-	if len(msgs) != 6 {
-		t.Fatalf("projected %d messages, want 6: %+v", len(msgs), msgs)
+	// m4 is a record from another project's session with no address of this
+	// project; it must not enter the project conversation at all (the raw
+	// instance observation list still shows it).
+	if len(msgs) != 5 {
+		t.Fatalf("projected %d messages, want 5: %+v", len(msgs), msgs)
 	}
 	byID := make(map[string]projectedMessage, len(msgs))
 	for _, m := range msgs {
 		byID[m.IOAMessageID] = m
+	}
+	if _, ok := byID["m4"]; ok {
+		t.Fatalf("m4 foreign message entered the project projection: %+v", byID["m4"])
 	}
 	first := byID["m1"]
 	// The source address may name a different node. The console needs the IOA
@@ -152,9 +158,6 @@ func TestProjectedMessagesMapSessionsToParticipants(t *testing.T) {
 	if byID["m3"].From != collab.ParticipantID(a.ID) {
 		t.Fatalf("m3 sender from a rotated session = %+v", byID["m3"])
 	}
-	if byID["m4"].From != "" || byID["m4"].To != "" {
-		t.Fatalf("m4 foreign message attributed: %+v", byID["m4"])
-	}
 	// A checkpoint has no text; the projection keeps its content instead of an
 	// empty row so the console can show what was recorded.
 	checkpoint := byID["m5"]
@@ -163,6 +166,132 @@ func TestProjectedMessagesMapSessionsToParticipants(t *testing.T) {
 	}
 	if got := byID["m6"]; got.To != collab.ParticipantID(a.ID) || got.ToTitle != "扫 A" || got.Status != "saved" {
 		t.Fatalf("m6 participant-id target = %+v, want 扫 A saved", got)
+	}
+}
+
+// The hub observes IOA for the whole instance, so two projects read the same
+// record stream. A record belongs to a project only through an address that
+// project alone can own. commander, operator and ledger are the same participant
+// ids in every project: letting one of them prove membership made every
+// project's conversation show the other's messages (the 通信 page crossed), and
+// a bare `commander` target even put another project's executor result into this
+// project's native inbox.
+func TestProjectionScopesSharedIORecordsToTheirOwnProject(t *testing.T) {
+	root := t.TempDir()
+	mgr, err := project.Open(filepath.Join(root, "projects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, err := mgr.Create("own", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = own.Store.Close() })
+	other, err := mgr.Create("other", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Store.Close() })
+
+	ownSrv := api.New(own.Store, nil, root, own.CaseDir)
+	otherSrv := api.New(other.Store, nil, root, other.CaseDir)
+	ownIntent, err := own.Store.CreateIntent(model.Intent{Title: "本项目意图"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherIntent, err := other.Store.CreateIntent(model.Intent{Title: "别项目意图"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSessionMarker(t, own.CaseDir, ownIntent.ID, "own-intent-session")
+	writeSessionMarker(t, other.CaseDir, otherIntent.ID, "other-intent-session")
+
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	records := []ioa.Record{
+		// Saker-proxied operator → commander, in this project. The project-scoped
+		// sentinels are the membership proof.
+		{Seq: 1, IOAMessageID: "own-proxy", CreatedAt: at,
+			Envelope: &ioa.Envelope{Version: 1, Event: ioa.EventMessage, ID: "e-own-proxy",
+				Source: ioa.Address{SessionID: operatorSentinel(own.ID)},
+				Target: ioa.Address{SessionID: commanderSentinel(own.ID)}},
+			Content: map[string]any{"text": "本项目操作员发言", "saker_from": collab.OperatorID}},
+		// The same kind of record for another project. Its saker_from is the
+		// shared operator id, so only the sentinels can tell the projects apart.
+		{Seq: 2, IOAMessageID: "other-proxy", CreatedAt: at,
+			Envelope: &ioa.Envelope{Version: 1, Event: ioa.EventMessage, ID: "e-other-proxy",
+				Source: ioa.Address{SessionID: operatorSentinel(other.ID)},
+				Target: ioa.Address{SessionID: commanderSentinel(other.ID)}},
+			Content: map[string]any{"text": "别项目操作员发言", "saker_from": collab.OperatorID}},
+		// A ledger notice to the other project's intent. ledger is a shared
+		// sender id; the target session/task id is what scopes it.
+		{Seq: 3, IOAMessageID: "other-ledger", CreatedAt: at,
+			Envelope: &ioa.Envelope{Version: 1, Event: ioa.EventMessage, ID: "e-other-ledger",
+				Target: ioa.Address{SessionID: "other-intent-session", TaskID: otherIntent.ID}},
+			Content: map[string]any{"text": "别项目的账本通知", "saker_from": model.NoticeSenderID}},
+		// The other project's executor reports to the bare `commander` role.
+		// That id exists in every project, so it resolves for display in the
+		// record's own project but must not make the record this project's.
+		{Seq: 4, IOAMessageID: "other-result", CreatedAt: at,
+			Envelope: &ioa.Envelope{Version: 1, Event: ioa.EventTaskResult, ID: "e-other-result",
+				Source: ioa.Address{SessionID: "other-intent-session"},
+				Target: ioa.Address{SessionID: collab.CommanderID}},
+			Content: map[string]any{"text": "别项目的执行者结果"}},
+		// This project's executor reports to the bare operator role. The source
+		// session proves membership; the shared target still resolves.
+		{Seq: 5, IOAMessageID: "own-report", CreatedAt: at,
+			Envelope: &ioa.Envelope{Version: 1, Event: ioa.EventTaskResult, ID: "e-own-report",
+				Source: ioa.Address{SessionID: "own-intent-session"},
+				Target: ioa.Address{SessionID: collab.OperatorID}},
+			Content: map[string]any{"text": "本项目执行者报告"}},
+	}
+	index := func(msgs []projectedMessage) map[string]projectedMessage {
+		t.Helper()
+		out := make(map[string]projectedMessage, len(msgs))
+		for _, m := range msgs {
+			out[m.IOAMessageID] = m
+		}
+		return out
+	}
+	ownMsgs := index(projectMessages(&kit{proj: own, srv: ownSrv}, records))
+	if len(ownMsgs) != 2 {
+		t.Fatalf("own project projected %d messages (%v), want its 2", len(ownMsgs), ownMsgs)
+	}
+	for _, id := range []string{"own-proxy", "own-report"} {
+		if _, ok := ownMsgs[id]; !ok {
+			t.Fatalf("own project lost %q: %v", id, ownMsgs)
+		}
+	}
+	for _, id := range []string{"other-proxy", "other-ledger", "other-result"} {
+		if _, ok := ownMsgs[id]; ok {
+			t.Fatalf("own project saw foreign %q: %+v", id, ownMsgs[id])
+		}
+	}
+	if got := ownMsgs["own-proxy"]; got.From != collab.OperatorID || got.To != collab.CommanderID {
+		t.Fatalf("own proxy attribution = %+v", got)
+	}
+	if got := ownMsgs["own-report"]; got.To != collab.OperatorID || got.ToTitle != "操作员" {
+		t.Fatalf("own report to the bare operator = %+v", got)
+	}
+
+	otherMsgs := index(projectMessages(&kit{proj: other, srv: otherSrv}, records))
+	if len(otherMsgs) != 3 {
+		t.Fatalf("other project projected %d messages (%v), want its 3", len(otherMsgs), otherMsgs)
+	}
+	for _, id := range []string{"other-proxy", "other-ledger", "other-result"} {
+		if _, ok := otherMsgs[id]; !ok {
+			t.Fatalf("other project lost %q: %v", id, otherMsgs)
+		}
+	}
+	for _, id := range []string{"own-proxy", "own-report"} {
+		if _, ok := otherMsgs[id]; ok {
+			t.Fatalf("other project saw foreign %q: %+v", id, otherMsgs[id])
+		}
+	}
+	if got := otherMsgs["other-ledger"]; got.To != collab.ParticipantID(otherIntent.ID) || got.From != model.NoticeSenderID {
+		t.Fatalf("other ledger notice = %+v", got)
+	}
+	if got := otherMsgs["other-result"]; got.To != collab.CommanderID || got.ToTitle != "指挥官" {
+		t.Fatalf("other bare-commander result = %+v", got)
 	}
 }
 

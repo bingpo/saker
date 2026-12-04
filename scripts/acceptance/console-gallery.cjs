@@ -1010,7 +1010,9 @@ function api(url) {
         assert.ok(clicked, 'chain path button not found');
         await pause(700);
       }
-      if (timelineArg && id === 'graph') {
+      // graph-map / graph-brief are graph pages too: the axis switch and slider
+      // live on any graph view, not only on the fact-detail capture.
+      if (timelineArg && id.startsWith('graph')) {
         // The axis is closed by default and has no footer while closed; open it
         // from the map toolbar switch, the same click the operator makes.
         await evaluate(`(() => {

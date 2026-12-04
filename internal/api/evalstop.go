@@ -95,6 +95,17 @@ func (l *evalStopLine) observe(ev executor.Event) {
 	if !decision.Stop {
 		return
 	}
+	// A stop the control plane already asked for (park, pause, operator stop,
+	// retry, steer) reaches the harness as a cancelled turn context, and a turn
+	// cancelled while the evaluator runs comes back as `eval_error:
+	// context canceled`. That is the existing stop surfacing through the
+	// evaluator, not a new stop line: recording it here would overwrite the real
+	// cause on the run and the commander's reason on the direction. In the
+	// 2026-12-04 r_3wx3agt case a mid-eval park became "评估失败：context canceled"
+	// and settlement copied that reason into ParkReason.
+	if l.srv.wasCanceled(l.runID) {
+		return
+	}
 	l.stopped = true
 	reason := l.srv.redactSecrets(decision.Reason)
 	// Cancel first: a decision that did not stop this run must not be recorded as
@@ -131,9 +142,13 @@ func (l *evalStopLine) observe(ev executor.Event) {
 	// The direction carries the reason too. It stays pending (the commander
 	// decides retry/park/continue), but a pending row with a stop reason is what
 	// later makes an explicit retry/continue legal and what automatic redispatch
-	// and the scheduler must not walk past on their own.
+	// and the scheduler must not walk past on their own. First stop decision
+	// wins: a live stop (e.g. a park racing this boundary) has already stamped
+	// the row, and settlement reads that stamp for ParkReason.
 	if _, err := l.srv.Store.UpdateIntent(l.intentID, func(i *model.Intent) {
-		i.StoppedReason = reason
+		if i.StoppedBy == "" && i.StoppedReason == "" {
+			i.StoppedReason = reason
+		}
 	}); err != nil {
 		log.Printf("run %s：记录评估停手原因到意图 %s 失败：%v", l.runID, l.intentID, err)
 	}

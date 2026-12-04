@@ -3,11 +3,10 @@ package api
 // The anti-dual-truth guard for the message retirement.
 //
 // IOA is the message store. Every remaining send path (peer API, console chat,
-// one-shot directives, broadcast, persistent instructions, operator-request
-// results, mechanical fact notices) must write an IOA record and nothing to the
-// ledger message table. If a future change reintroduces a ledger write, these
-// rows appear and the test fails — the console would then have two histories
-// that can disagree.
+// one-shot directives, broadcast, persistent instructions, mechanical fact
+// notices) must write an IOA record and nothing to the ledger message table. If
+// a future change reintroduces a ledger write, these rows appear and the test
+// fails — the console would then have two histories that can disagree.
 
 import (
 	"bytes"
@@ -89,13 +88,18 @@ func TestEveryMessageSendWritesIOAAndNoLedgerRow(t *testing.T) {
 		t.Fatalf("instruction = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Operator request resolution: one IOA record addressed to the commander.
+	// Operator request resolution is human bookkeeping, not a send path: it must
+	// write neither an IOA record nor a ledger row.
 	req, _, err := p.Store.CreateOperatorRequest("受控写入", "192.0.2.1", "可能新增文件", "允许写并清理", model.OperatorRequestFromCommander)
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := len(posts.all())
 	if rec := call(t, s, http.MethodPost, "/api/operator-requests/"+req.ID+"/resolve", map[string]any{"resolution": "允许"}); rec.Code != http.StatusOK {
 		t.Fatalf("resolve = %d %s", rec.Code, rec.Body.String())
+	}
+	if after := len(posts.all()); after != before {
+		t.Fatalf("resolving wrote %d IOA records, want none", after-before)
 	}
 
 	// Mechanical fact notice: a fact relevant to another live direction routes

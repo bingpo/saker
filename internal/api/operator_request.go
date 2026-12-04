@@ -1,17 +1,14 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
@@ -268,54 +265,10 @@ func (s *Server) resolveOperatorRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.recordAction("operator_request_resolve", out.ID, strings.TrimSpace(req.Resolution))
-	s.notifyCommanderOfResolvedRequest(r.Context(), out)
+	// "标记已处理" is the operator's own inbox bookkeeping: it closes the row and
+	// says nothing to the commander. Reaching the commander is the operator's
+	// explicit message, not a side effect of clearing a row for themselves.
 	writeJSON(w, 200, map[string]any{"request": out})
-}
-
-// notifyCommanderOfResolvedRequest tells the commander that a request it filed
-// has an answer. A request is a ledger row, not a project pause: the commander
-// keeps dispatching other directions while the operator decides, so the
-// answer is news the next round must act on (use the granted scope, or decide it
-// is still insufficient) rather than something that only the 5-minute heartbeat
-// would eventually surface. It rides the message service as durable operator
-// speech, so a commander session that is between rounds reads it in its next
-// prompt and a live one gets it over IOA.
-//
-// The notification does not turn the resolution into an authorization by itself:
-// the three project documents and the current ledger still decide what may run.
-// A failed write is logged and the decider is still woken, because the request
-// row already carries the answer the round can read back.
-func (s *Server) notifyCommanderOfResolvedRequest(ctx context.Context, out model.OperatorRequest) {
-	action := strings.TrimSpace(out.Action)
-	text := "操作员已处理授权请求 " + out.ID
-	if action != "" {
-		text += "（" + action + "）"
-	}
-	text += "。处理说明：" + strings.TrimSpace(out.Resolution) + "。"
-	text += "请求只是待办，不阻塞其他意图：按项目文档与当前账本判断下一步，其它可推进意图照常派发；需要更多授权时再登记一条具体请求。"
-
-	// This notice is written to IOA at send time, not queued as a ledger row:
-	// the commander reads the same record either live (harness delivery) or in
-	// the next prompt's IOA-native inbox, and the console projection shows it.
-	// The stable event id is what makes a replayed resolution idempotent.
-	if _, err := s.sendOutgoing(ctx, outgoingMessage{
-		To: collab.CommanderID, From: collab.OperatorID, Kind: "operator_request_resolved",
-		EventID: "operator-request:" + out.ID + ":resolved", Text: text,
-	}); err != nil {
-		// The request row already carries the answer the round can read back;
-		// the failed notice is logged and the decider is still woken, but there
-		// is no ledger message fallback to grow a second copy.
-		log.Printf("操作员请求 %s 已处理，但通知写 IOA 失败：%v", out.ID, err)
-		if s.Decider != nil {
-			s.Decider.Wake("operator")
-		}
-		return
-	}
-	// A live commander round already received the record through the harness;
-	// only an idle commander needs the wake to spend a round on it.
-	if _, live := s.liveCommanderRun(); !live && s.Decider != nil {
-		s.Decider.Wake("operator")
-	}
 }
 
 // operatorRequestDetailSection is the one-shot prompt section for a request the

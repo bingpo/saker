@@ -39,13 +39,33 @@ func TestLoginMaterialKeepsSecretsOutOfMetadataAndPreservesBytes(t *testing.T) {
 	}
 }
 
-func TestBrowserBindingAcceptsHeadedAndLocalCDPButRejectsOtherHosts(t *testing.T) {
-	for _, endpoint := range []string{"", "http://127.0.0.1:9222", "ws://localhost:9222/devtools/browser/a"} {
+func TestBrowserBindingAcceptsLoopbackAndPrivateCDPButRejectsPublicHosts(t *testing.T) {
+	for _, endpoint := range []string{
+		"",
+		"http://127.0.0.1:9222",
+		"ws://localhost:9222/devtools/browser/a",
+		"http://[::1]:9222",
+		// WSL/Docker: the browser stays bound to loopback on the host, and a
+		// host port forward publishes it under the gateway's private address.
+		"http://172.26.64.1:9222",
+		"http://192.168.1.5:9222",
+		"http://169.254.10.20:9222",
+		"http://[fd00::1]:9222",
+	} {
 		if _, err := Create(t.TempDir(), Input{Name: "browser", Kind: "browser", Origin: "https://example.test", CDPURL: endpoint}); err != nil {
 			t.Fatalf("%s: %v", endpoint, err)
 		}
 	}
-	for _, endpoint := range []string{"http://evil.test:9222", "file:///etc/passwd", "http://user:pass@127.0.0.1:9222"} {
+	for _, endpoint := range []string{
+		"http://evil.test:9222",
+		"https://example.com:9222",
+		"http://8.8.8.8:9222",
+		"http://[2606:4700:4700::1111]:9222",
+		"http://0.0.0.0:9222",
+		"http://[::]:9222",
+		"file:///etc/passwd",
+		"http://user:pass@127.0.0.1:9222",
+	} {
 		if _, err := Create(t.TempDir(), Input{Name: "browser", Kind: "browser", Origin: "https://example.test", CDPURL: endpoint}); err == nil {
 			t.Fatalf("accepted %s", endpoint)
 		}
@@ -98,6 +118,19 @@ func TestCDPOnlyRegistrationAndAliasesShareOneResource(t *testing.T) {
 		if _, err := Create(root, Input{Kind: "browser", CDPURL: endpoint, Profile: "another-host"}); err == nil {
 			t.Fatalf("duplicate browser accepted: %s", endpoint)
 		}
+	}
+	// The same debugging port on a private host is a different browser: the
+	// original rule compared ports only, so a WSL/Docker host could not be
+	// registered while any loopback browser used that port.
+	gateway, err := Create(root, Input{Kind: "browser", CDPURL: "http://172.26.64.1:9222"})
+	if err != nil {
+		t.Fatalf("private CDP on the same port: %v", err)
+	}
+	if gateway.ID == entry.ID {
+		t.Fatal("private host reused the loopback browser id")
+	}
+	if _, err := Create(root, Input{Kind: "browser", CDPURL: "http://172.26.64.1:9222", Profile: "another-host"}); err == nil {
+		t.Fatal("duplicate private CDP accepted")
 	}
 	if _, err := Create(root, Input{Kind: "browser", CDPURL: "http://127.0.0.1:9223"}); err != nil {
 		t.Fatal(err)

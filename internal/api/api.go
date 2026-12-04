@@ -77,7 +77,7 @@ type PostMessageRequest struct {
 	// From is the sender's participant id; it is the projection's only way to
 	// name the speaker of a message Saker proxies.
 	From string
-	// Kind is the message semantics (operator_request_resolved, notice, ...).
+	// Kind is the message semantics (directive, notice, ...).
 	Kind string
 	// EventID is the stable application identity; a retry reuses it.
 	EventID string
@@ -1125,6 +1125,16 @@ func (s *Server) runIntent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
+	}
+	// A participant may dispatch from the agent face (registerAgent). The
+	// commander face has no participant identity, so this line is how the run
+	// says a peer started it instead of a commander round.
+	if ident, ok := identityOf(r); ok {
+		if _, err := s.Store.UpdateRunDiagnostics(runID, func(run *model.Run) {
+			run.Infos = append(run.Infos, "由执行者 "+ident.ParticipantID+" 派发")
+		}); err != nil {
+			log.Printf("run %s：记录派发者失败：%v", runID, err)
+		}
 	}
 	writeJSON(w, 202, map[string]any{"run_id": runID, "intent_id": id})
 }

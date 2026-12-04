@@ -436,7 +436,7 @@ export function Access({ inbox }: {
                 {mode === 'cdp' ? (
                   <Field
                     label="CDP 地址"
-                    hint="连接整个浏览器，可保留多个站点的标签页。浏览器需已开启本机调试端口。"
+                    hint="连接整个浏览器，可保留多个站点的标签页。浏览器需已开启调试端口；WSL 可用 Windows 的端口转发，填网关地址（如 http://172.26.64.1:9222）。"
                   >
                     <Input
                       required
@@ -651,7 +651,7 @@ export function Access({ inbox }: {
           )}
 
           <p className="text-[11px] leading-relaxed text-ink-3">
-            多站点可共用一个浏览器。相同站点的不同账号需独立浏览器会话；使用外部 CDP 时分别启动独立用户目录与端口。标签页共享登录状态，不能用于隔离同站点账号。
+            多站点可共用一个浏览器。相同站点的不同账号需独立浏览器会话；使用外部 CDP 时分别启动独立用户目录与端口。Chrome 136+ 的调试端口只监听 loopback，WSL 需先在 Windows 上把网关地址的端口转发到调试端口。标签页共享登录状态，不能用于隔离同站点账号。
           </p>
         </section>
       </div>

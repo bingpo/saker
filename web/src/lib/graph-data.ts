@@ -27,6 +27,10 @@ export { graphPageKey, mergeGraphPages } from './graph-pages.ts'
 //
 // Leaving the page keeps the data: only a refresh or a project switch swaps the
 // snapshot.
+
+/** One graph page may not hang the map for ever. */
+const GRAPH_PAGE_TIMEOUT_MS = 30_000
+
 export function useGraphSnapshot(active: boolean, project: string) {
   const [data, setData] = useState<GraphRead>()
   const [loading, setLoading] = useState(true)
@@ -35,6 +39,12 @@ export function useGraphSnapshot(active: boolean, project: string) {
   const generation = useRef(0)
   const loaded = useRef(false)
   const projectRef = useRef(project)
+  // The page read in flight. A newer load (live reload, manual refresh, project
+  // switch) aborts it: the generation check already drops its result, but the
+  // server work and the browser connection would otherwise run to completion and
+  // a busy engagement could stack several whole-snapshot reads on top of each
+  // other — the map then spends its time parsing snapshots nobody will see.
+  const inFlight = useRef<AbortController | null>(null)
 
   const write = useCallback((next: GraphRead) => {
     loaded.current = true
@@ -44,6 +54,9 @@ export function useGraphSnapshot(active: boolean, project: string) {
   const load = useCallback(
     async (nextRoot: string) => {
       const request = ++generation.current
+      inFlight.current?.abort()
+      const controller = new AbortController()
+      inFlight.current = controller
       setLoading(true)
       setError(undefined)
       setRoot(nextRoot)
@@ -60,17 +73,27 @@ export function useGraphSnapshot(active: boolean, project: string) {
         for (let page = 0; page < maxPages; page++) {
           let next: GraphRead
           try {
-            next = await api.graph({
-              ...(nextRoot ? { root: nextRoot } : {}),
-              ...(cursor ? { cursor } : {}),
-              limit: GRAPH_PAGE_LIMIT,
-              order: 'structural',
-              projection: 'graph',
-            })
+            next = await api.graph(
+              {
+                ...(nextRoot ? { root: nextRoot } : {}),
+                ...(cursor ? { cursor } : {}),
+                limit: GRAPH_PAGE_LIMIT,
+                order: 'structural',
+                projection: 'graph',
+              },
+              // A page that never answers must not leave the map loading for
+              // ever; the timeout turns it into the same honest partial read a
+              // failed page already produces.
+              { signal: controller.signal, timeoutMs: GRAPH_PAGE_TIMEOUT_MS },
+            )
           } catch (e) {
+            // A superseded read returns quietly; its result is not the map's.
+            if (generation.current !== request) return
             // A mid-read failure still hands over the pages already on hand;
             // that partial snapshot is reported below, never passed off as whole.
-            failure = e
+            failure = e instanceof Error && e.name === 'TimeoutError'
+              ? new Error('图谱读取超时（30 秒），已停止等待；刷新可重试')
+              : e
             break
           }
           if (generation.current !== request) return
@@ -82,7 +105,14 @@ export function useGraphSnapshot(active: boolean, project: string) {
           pages += 1
           if (!next.has_more) break
           if (nextRoot && graphHasRoot(acc, nextRoot)) break
-          cursor = next.next_cursor ?? ''
+          const nextCursor = (next.next_cursor ?? '').trim()
+          // A cursor that does not advance refetches the same page until the
+          // page cap — a busy loop that reads as a frozen map. Stop and say so.
+          if (nextCursor === cursor) {
+            failure = new Error('图谱快照游标没有前进，已停止读取')
+            break
+          }
+          cursor = nextCursor
           if (!cursor) break
         }
         if (generation.current !== request) return
@@ -100,6 +130,7 @@ export function useGraphSnapshot(active: boolean, project: string) {
           setError(e instanceof Error ? e.message : String(e))
         }
       } finally {
+        if (inFlight.current === controller) inFlight.current = null
         if (generation.current === request) {
           setLoading(false)
         }
@@ -128,7 +159,11 @@ export function useGraphSnapshot(active: boolean, project: string) {
     if (switched || !loaded.current) void load('')
   }, [active, project, load])
 
-  useEffect(() => () => { generation.current++ }, [])
+  useEffect(() => () => {
+    generation.current++
+    inFlight.current?.abort()
+    inFlight.current = null
+  }, [])
 
   const reload = useCallback(() => {
     void load(root)

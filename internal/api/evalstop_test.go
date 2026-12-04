@@ -42,6 +42,11 @@ type evalScriptRound struct {
 	fact      model.Fact
 	pass      bool
 	errorText string
+	// beforeError runs after eval_start and before eval_error, the window in
+	// which a real control plane stops the run. It reproduces a live stop
+	// (park/pause/operator) racing the evaluator: the cancellation then
+	// surfaces to the harness as `eval_error: context canceled`.
+	beforeError func()
 	// legacyLine appends one declaration to .saker/facts.jsonl (the old prompt's
 	// channel), which the ledger only registers at settlement.
 	legacyLine string
@@ -75,6 +80,9 @@ func (e *evalScriptExec) Run(ctx context.Context, req executor.Request, emit fun
 		e.mu.Unlock()
 		emit(executor.Event{Kind: executor.KindStatus, State: "eval_start", EvalRound: number})
 		if round.errorText != "" {
+			if round.beforeError != nil {
+				round.beforeError()
+			}
 			emit(executor.Event{Kind: executor.KindStatus, State: "eval_error", EvalRound: number, EvalError: round.errorText})
 			// The real harness can stay in "evaluating" after the error (that is
 			// how b-02 never settled). Wait for the stop line's cancel; the bound
@@ -262,6 +270,66 @@ func TestEvalStopLineSettlesEvaluatorError(t *testing.T) {
 	}
 	if !strings.Contains(settled.StoppedReason, "评估失败") {
 		t.Fatalf("intent stop reason = %q, want the evaluator failure", settled.StoppedReason)
+	}
+}
+
+// A control-plane stop that lands while the harness is evaluating must keep its
+// own cause and reason. Cancelling the turn context makes the harness emit
+// `eval_error: context canceled`, but that is the existing stop surfacing
+// through the evaluator, not an evaluator failure. In the 2026-12-04
+// r_3wx3agt case the commander parked the run during its evaluator call: the
+// run's cancel cause became eval_failed and settlement copied
+// "评估失败：context canceled" into the direction's ParkReason, hiding the
+// commander's real reason.
+func TestEvalStopLineKeepsControlPlaneCancelCause(t *testing.T) {
+	s, p := newBindingServer(t)
+	s.Timeout = 0
+	ex := &evalScriptExec{project: p}
+	s.Exec = ex
+	in, err := p.Store.CreateIntent(model.Intent{
+		Title: "基线测绘 10.0.0.5 的开放端口与服务指纹",
+		Eval:  "新增带原件的端口与服务事实",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkErr := make(chan error, 1)
+	const parkReason = "基线测绘已达成，按收口处理"
+	ex.rounds = []evalScriptRound{{
+		errorText: "context canceled",
+		beforeError: func() {
+			_, err := s.ParkIntentBy(in.ID, parkReason, model.StopActorCommander)
+			parkErr <- err
+		},
+	}}
+	runID, err := s.StartRun(in.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRun(t, p, runID)
+	if err := <-parkErr; err != nil {
+		t.Fatalf("park during eval: %v", err)
+	}
+
+	run, ok := p.Store.GetRun(runID)
+	if !ok {
+		t.Fatal("run not found")
+	}
+	if run.EvalStop != nil {
+		t.Fatalf("control-plane cancel was recorded as an evaluator stop: %+v", run.EvalStop)
+	}
+	if run.CancelCause != model.CancelCausePark {
+		t.Fatalf("run cancel cause = %q, want %q (the park's decision)", run.CancelCause, model.CancelCausePark)
+	}
+	settled, ok := p.Store.GetIntent(in.ID)
+	if !ok || settled.Status != model.StatusParked {
+		t.Fatalf("intent = %+v, want parked", settled)
+	}
+	if !strings.Contains(settled.ParkReason, parkReason) {
+		t.Fatalf("park reason = %q, want the commander's reason", settled.ParkReason)
+	}
+	if strings.Contains(settled.ParkReason, "评估失败") {
+		t.Fatalf("park reason still carries the evaluator-failure label: %q", settled.ParkReason)
 	}
 }
 

@@ -80,7 +80,7 @@ export function OperatorInboxCard({
     setNotice('')
     try {
       await api.resolveOperatorRequest(id, '操作员已处理')
-      setNotice('请求已处理；指挥官会收到这条决定的消息并继续推进其他方向，不需要重启项目或等待心跳。')
+      setNotice('已标记处理，只更新收件箱记录；不会自动给指挥官发消息。要让指挥官知道结果，请自己发消息说明。')
       onChanged()
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e))
@@ -193,6 +193,7 @@ export function OperatorInboxCard({
               size="xs"
               variant="ghost"
               disabled={busy !== ''}
+              title="只关闭这条收件箱记录，不会通知指挥官"
               onClick={() => void resolve(req.id)}
             >
               {busy === `resolve:${req.id}` ? '处理中…' : '标记已处理'}

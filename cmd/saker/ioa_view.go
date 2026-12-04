@@ -254,12 +254,9 @@ type ioaConversation struct {
 
 func projectIOAConversation(k *kit, records []ioa.Record) ioaConversation {
 	participants := projectParticipants(k)
-	messages := make([]projectedMessage, 0)
-	for _, pm := range projectMessages(k, records) {
-		if pm.From != "" || pm.To != "" {
-			messages = append(messages, pm)
-		}
-	}
+	// projectMessages is the scope boundary: every row it returns is labelled by
+	// at least one address this project owns.
+	messages := projectMessages(k, records)
 	if len(messages) > 500 {
 		messages = messages[len(messages)-500:]
 	}

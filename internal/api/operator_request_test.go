@@ -190,11 +190,10 @@ func TestOperatorRequestDoesNotPauseOrBlockDispatch(t *testing.T) {
 	}
 }
 
-// Operator resolution is operator speech: the commander's next round starts from
-// the message, not from the next heartbeat or a project restart. The message says
-// the request was a todo rather than a pause, so the commander can use what was
-// granted and keep the other directions moving.
-func TestOperatorRequestResolutionWakesCommander(t *testing.T) {
+// "标记已处理" is the operator's own inbox bookkeeping. It closes the row and
+// must not spend a commander round or write any message: reaching the commander
+// is the operator's explicit message, not a side effect of clearing the inbox.
+func TestOperatorRequestResolutionStaysInTheOperatorsInbox(t *testing.T) {
 	s, _, st := newCommanderServer(t)
 	req, _, err := st.CreateOperatorRequest("对上传接口做受控写入", "36.103.225.219", "可能新增一条测试文件", "允许写并清理", model.OperatorRequestFromCommander)
 	if err != nil {
@@ -212,93 +211,45 @@ func TestOperatorRequestResolutionWakesCommander(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	// After the context is cancelled the runner still writes its final ledger
-	// entry as the loop winds down. Removing the test's temp directory before
-	// that write finishes fails on Windows with "The directory is not empty";
-	// Wait blocks until the loop has exited and the write has landed.
+	// entry as the loop winds down. Wait blocks until the loop has exited and the
+	// write has landed, so the temp directory is gone when cleanup removes it.
 	t.Cleanup(func() { cancel(); r.Wait() })
 	r.Start(ctx)
 	s.Decider = r
 	posts := installPostRecorder(s)
 
-	// An unresolved request is not news: it must not spend a round by itself.
-	select {
-	case <-calls:
-		t.Fatal("an unresolved request started a commander round")
-	case <-time.After(150 * time.Millisecond):
-	}
-
 	rec := call(t, s, "POST", "/api/operator-requests/"+req.ID+"/resolve", map[string]any{
 		"resolution": "允许写入，按最小验证做，完成后清理",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("resolve = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// A human-only click: no commander round and no message to it.
 	select {
 	case <-calls:
-	case <-time.After(5 * time.Second):
-		t.Fatal("resolving a request did not wake the commander")
+		t.Fatal("resolving a request woke the commander")
+	case <-time.After(300 * time.Millisecond):
 	}
-
-	var notice *PostMessageRequest
 	for _, post := range posts.all() {
-		if post.ToParticipantID == collab.CommanderID && post.Kind == "operator_request_resolved" {
-			row := post
-			notice = &row
+		if post.ToParticipantID == collab.CommanderID {
+			t.Fatalf("resolution sent the commander a message: %+v", post)
 		}
-	}
-	if notice == nil {
-		t.Fatal("resolution left no IOA record for the commander")
-	}
-	if notice.EventID != "operator-request:"+req.ID+":resolved" ||
-		!strings.Contains(notice.Text, req.ID) || !strings.Contains(notice.Text, "不阻塞") {
-		t.Fatalf("resolution notice = %+v", notice)
 	}
 	if len(st.Messages(200)) != 0 {
 		t.Fatal("resolution wrote a ledger message row")
 	}
-}
 
-// Once the IOA writer is available, the resolution notice is one record written
-// at send time: no ledger message row and no delivery worker. The commander's
-// next round reads it from the IOA-native inbox (or the live session through the
-// harness), and the console projection shows the same record. The stable event
-// id is the retry identity.
-func TestOperatorRequestResolutionWritesIOAInsteadOfALedgerRow(t *testing.T) {
-	s, _, st := newCommanderServer(t)
-	req, _, err := st.CreateOperatorRequest("对上传接口做受控写入", "192.0.2.10", "可能新增一条测试文件", "允许写并清理", model.OperatorRequestFromCommander)
-	if err != nil {
-		t.Fatal(err)
+	got, ok := st.GetOperatorRequest(req.ID)
+	if !ok || got.Status != model.OperatorRequestResolved || got.Resolution == "" {
+		t.Fatalf("resolved request = %+v", got)
 	}
-	var got PostMessageRequest
-	calls := 0
-	s.PostMessage = func(_ context.Context, req PostMessageRequest) (string, error) {
-		calls++
-		got = req
-		return "ioa-notice", nil
-	}
-	rec := call(t, s, "POST", "/api/operator-requests/"+req.ID+"/resolve", map[string]any{
-		"resolution": "允许写入，按最小验证做，完成后清理",
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("resolve = %d %s", rec.Code, rec.Body.String())
-	}
-	if calls != 1 {
-		t.Fatalf("IOA writes = %d, want 1", calls)
-	}
-	if got.ToParticipantID != collab.CommanderID || got.From != collab.OperatorID ||
-		got.Kind != "operator_request_resolved" || got.EventID != "operator-request:"+req.ID+":resolved" {
-		t.Fatalf("IOA request = %+v", got)
-	}
-	if !strings.Contains(got.Text, req.ID) || !strings.Contains(got.Text, "不阻塞") {
-		t.Fatalf("notice text = %q", got.Text)
-	}
-	for _, m := range st.Messages(200) {
-		if m.Kind == "operator_request_resolved" {
-			t.Fatalf("the switched producer still wrote a ledger row: %+v", m)
-		}
+	// The row stays in the console as recorded history for the operator.
+	rec = call(t, s, "GET", "/api/operator-inbox", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), req.ID) {
+		t.Fatalf("inbox lost the resolved request: %d %s", rec.Code, rec.Body.String())
 	}
 }
-
 
 func record(mux *http.ServeMux, req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
