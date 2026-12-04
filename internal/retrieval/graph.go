@@ -127,47 +127,16 @@ func Graph(s *store.Store, q GraphQuery) (GraphPage, error) {
 		s.ProjectSessionFacts(facts)
 	}
 	nodes := map[string]any{}
-	edges := []Edge{}
-	for i, f := range db.Facts {
-		nodes["fact:"+f.ID] = facts[i]
-		if f.IntentID != "" {
-			edges = append(edges, Edge{Source: "intent:" + f.IntentID, Target: "fact:" + f.ID, Kind: "produces"})
-		}
+	for _, fact := range facts {
+		nodes["fact:"+fact.ID] = fact
 	}
-	for _, in := range db.Intents {
-		nodes["intent:"+in.ID] = in
-		for _, id := range in.FromFactIDs {
-			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "premise"})
-		}
-		for _, id := range in.ContextFactIDs {
-			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "reference"})
-		}
-		// A pin is recorded focus, not a premise and not a reference: it is its
-		// own ledger field, so it gets its own edge. The two lists never consume
-		// each other (docs/33 §3.2).
-		for _, id := range in.PinnedFactIDs {
-			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "pin"})
-		}
+	for _, intent := range db.Intents {
+		nodes["intent:"+intent.ID] = intent
 	}
-	for _, g := range db.Goals {
-		nodes["goal:"+g.ID] = g
-		for _, id := range g.From {
-			edges = append(edges, Edge{Source: "fact:" + id, Target: "goal:" + g.ID, Kind: "supports"})
-		}
+	for _, goal := range db.Goals {
+		nodes["goal:"+goal.ID] = goal
 	}
-	if len(db.ReadEdges) > 0 {
-		known := map[string]bool{}
-		for _, edge := range edges {
-			known[edge.Source+"\x00"+edge.Target+"\x00"+edge.Kind] = true
-		}
-		for _, edge := range db.ReadEdges {
-			key := edge.Source + "\x00" + edge.Target + "\x00" + edge.Kind
-			if !known[key] {
-				edges = append(edges, edge)
-				known[key] = true
-			}
-		}
-	}
+	edges := GraphRelations(db)
 	adj := map[string][]string{}
 	for _, edge := range edges {
 		if q.Direction != "ancestors" {
@@ -244,6 +213,49 @@ func Graph(s *store.Store, q GraphQuery) (GraphPage, error) {
 		}
 	}
 	return paginateGraph(db, nodes, edges, selected, ids, c, q, factMeta)
+}
+
+// GraphRelations projects the recorded relationships of one ledger view.
+func GraphRelations(db store.DB) []Edge {
+	edges := []Edge{}
+	for _, f := range db.Facts {
+		if f.IntentID != "" {
+			edges = append(edges, Edge{Source: "intent:" + f.IntentID, Target: "fact:" + f.ID, Kind: "produces"})
+		}
+	}
+	for _, in := range db.Intents {
+		for _, id := range in.FromFactIDs {
+			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "premise"})
+		}
+		for _, id := range in.ContextFactIDs {
+			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "reference"})
+		}
+		// A pin is recorded focus, not a premise and not a reference: it is its
+		// own ledger field, so it gets its own edge. The two lists never consume
+		// each other (docs/33 §3.2).
+		for _, id := range in.PinnedFactIDs {
+			edges = append(edges, Edge{Source: "fact:" + id, Target: "intent:" + in.ID, Kind: "pin"})
+		}
+	}
+	for _, g := range db.Goals {
+		for _, id := range g.From {
+			edges = append(edges, Edge{Source: "fact:" + id, Target: "goal:" + g.ID, Kind: "supports"})
+		}
+	}
+	if len(db.ReadEdges) > 0 {
+		known := map[string]bool{}
+		for _, edge := range edges {
+			known[edge.Source+"\x00"+edge.Target+"\x00"+edge.Kind] = true
+		}
+		for _, edge := range db.ReadEdges {
+			key := edge.Source + "\x00" + edge.Target + "\x00" + edge.Kind
+			if !known[key] {
+				edges = append(edges, edge)
+				known[key] = true
+			}
+		}
+	}
+	return edges
 }
 
 // graphProjectedFact removes the body fields the graph page never draws. The

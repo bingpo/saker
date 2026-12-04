@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, CheckCircle2, Download, FileText, Plus, XCircle } from 'lucide-react'
+import { ArrowUpRight, ChevronDown, Download, FileText, Plus, XCircle } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -11,6 +11,7 @@ import {
   SheetHeader,
   SheetTitle,
   SkeletonList,
+  StatTile,
   StatusIndicator,
 } from '@cyber/ui'
 import { MiniMarkdown } from '@/components/MiniMarkdown'
@@ -22,34 +23,12 @@ import { navigate } from '@/lib/navigation'
 import { evidenceProblems, factHref, precheckVerdict, unreportedView, withReportParam } from '@/lib/report-trace'
 import type { EvidenceProblemView } from '@/lib/report-trace'
 import { useSessionState } from '@/lib/session-state'
-import type { ReportFinding, ReportMeta, ReportPrecheck, ReviewRecord } from '@/lib/types'
+import type { ReportFinding, ReportFindingCitation, ReportMeta, ReportPrecheck, ReviewRecord } from '@/lib/types'
 
-/**
- * The standing caveat on this page. 4.1b narrowed the deliverable to four things
- * per conclusion — description, reproduction, evidence files and the review
- * record — and left the outline, grading and delivery shape deliberately open.
- * Saying that is part of the product: an operator must not read a list of report
- * rows as a finished report format.
- */
-export const UNFINISHED_REPORT_NOTE =
-  '报告功能未完善：当前仅输出每条漏洞的描述、复现方式、证据文件与核验记录，章节体例、严重度与交付形态仍在收窄中'
+function reportRunHref(runID?: string) {
+  return runID ? `?view=runs&run=${encodeURIComponent(runID)}` : '?view=runs'
+}
 
-/**
- * Reports are a real executor run: a precheck first counts what would land and
- * whether the evidence behind it is intact. A report is legal either way (D100);
- * the precheck is advisory and the evidence problems are the blocking part.
- *
- * The page is one list: every row is a generated report (id, what it found, when,
- * validation checks), and the single primary action is "生成报告". The empty
- * state explains the generate flow instead of leaving a blank panel.
- *
- * A preview renders only what a finding row carries (description, reproduction,
- * evidence files, the assertion's review record). It never grades, ranks or
- * invents a missing value; the report itself has no confirmed/candidate state.
- *
- * One open preview is a record too (`?report=<id>`), so the trace's way back
- * lands on the report the operator was reading, not on the bare list.
- */
 export function Reports({
   onOpenFact,
 }: {
@@ -61,17 +40,20 @@ export function Reports({
   const runs = usePoll(api.runs, 4000)
   const [pendingReport, setPendingReport] = useSessionState('report.pending.v2', '')
   const [failure, setFailure] = useState('')
+  const [failedRunID, setFailedRunID] = useState('')
   const reportRuns = (runs.data ?? []).filter(r => r.purpose === 'report')
   const trackedRun = pendingReport ? reportRuns.find(r => r.id === pendingReport) : undefined
   const completed = pendingReport ? (list.data ?? []).find(r => r.run_id === pendingReport && r.status !== 'draft') : undefined
-  const generating = progress.data?.running || (list.data ?? []).some(r => r.status === 'draft') || reportRuns.some(r => r.status === 'running')
+  const activeRun = reportRuns.find(r => r.status === 'running')
+  const generating = progress.data ? progress.data.running : !!activeRun
   useEffect(() => {
     if (!pendingReport) return
     if (completed || trackedRun?.status === 'failed' || trackedRun?.status === 'canceled') {
       setPendingReport('')
       list.reload()
       if (trackedRun?.status === 'failed' || trackedRun?.status === 'canceled') {
-        setFailure('报告生成失败，请查看运行记录中的失败原因，修复后重新生成。')
+        setFailedRunID(trackedRun.id)
+        setFailure(trackedRun.exit_reason || (trackedRun.status === 'canceled' ? '报告生成已取消。' : '报告生成失败。'))
       } else if (completed) {
         // A produced report is not the same as a deliverable one: only `ready`
         // has a body to view or download. Say which state it landed in instead
@@ -103,9 +85,9 @@ export function Reports({
     setBusy(true)
     setNote('')
     setFailure('')
+    setFailedRunID('')
     try {
       const { run_id } = await api.createReport()
-      setNote('已排入生成队列：一次独立的报告撰写运行（不占用指挥官/执行者），写完才出现在列表里。')
       setPendingReport(run_id)
       list.reload()
       progress.reload()
@@ -189,23 +171,17 @@ export function Reports({
   return (
     <Page
       title="报告"
-      subtitle="汇总项目发现与证据，生成可下载报告；账本变更后会标记为过期"
+      subtitle="汇总项目发现、预览证据与下载报告"
       actions={
         <Button size="sm" onClick={generate} disabled={busy || !!generating || !!pendingReport}>
           <Plus className="h-3.5 w-3.5" /> {busy ? '提交中…' : generating ? '生成中…' : pendingReport ? '已排队' : '生成报告'}
         </Button>
       }
     >
-      {/* The page never presents the current entries as a finished report
-          format: the notice is standing (not dismissible) and repeated in the
-          preview header below, so a `?report=` deep link sees it too. */}
-      <div data-testid="report-unfinished" className="mb-3">
-        <Callout tone="warning">{UNFINISHED_REPORT_NOTE}</Callout>
-      </div>
       {(generating || pendingReport) && (
         <Callout className="mb-3">
           <span role="status">{generating ? '报告生成中，完成后会自动出现在下方。' : '已排队，正在等待报告运行。'}</span>
-          <a className="ml-2 underline underline-offset-2" href="?view=runs">查看运行进度</a>
+          <a className="ml-2 underline underline-offset-2" href={reportRunHref(pendingReport || activeRun?.id)}>查看运行进度</a>
         </Callout>
       )}
       {pendingReport && !generating && progress.data && !progress.error && !runs.error && !list.error && (
@@ -216,7 +192,12 @@ export function Reports({
           </Button>
         </p>
       )}
-      {failure && <Callout tone="destructive" className="mb-3">{failure}</Callout>}
+      {failure && (
+        <Callout tone="destructive" className="mb-3">
+          {failure}
+          {failedRunID && <a className="ml-2 underline underline-offset-2" href={reportRunHref(failedRunID)}>查看运行记录</a>}
+        </Callout>
+      )}
       {(list.error || progress.error || runs.error) && (
         <Callout tone="warning" className="mb-3">
           状态更新失败，当前显示上次读取的数据。
@@ -282,218 +263,141 @@ export function Reports({
         </Callout>
       )}
 
-      <Panel
-        title="预检"
-        className="mb-3"
-        extra={
-          <span className="text-[11px] text-ink-3">
-            {verdict.kind === 'ok' ? '生成前先看这次会写进什么' : verdict.kind === 'running' ? '报告生成中' : verdict.kind === 'unavailable' ? '不可用' : '读取中'}
-          </span>
-        }
-      >
-        {verdict.kind === 'loading' && (
-          <div className="text-[12px] text-ink-3" role="status">正在读取预检…</div>
-        )}
-        {verdict.kind === 'unavailable' && (
-          <div className="space-y-2" data-testid="precheck-panel-unavailable">
-            <Callout tone="warning">
-              <div className="font-medium">预检不可用</div>
-              <p className="mt-1 text-[12px] leading-relaxed">
-                {verdict.reason}。下面的报告列表仍可查看；生成报告前会再读一次，读不到就停在「预检不可用」。
-              </p>
-            </Callout>
-            <Button size="xs" variant="outline" disabled={progress.refreshing} onClick={progress.reload}>
-              重试预检
-            </Button>
-          </div>
-        )}
-        {verdict.kind === 'running' && (
-          <p className="text-[12px] leading-relaxed text-ink-2" role="status">
-            报告正在生成，完成前预检只给上一次的计数；列表会自动更新。
-          </p>
-        )}
-        {verdict.kind === 'ok' && (
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
-              <span className="inline-flex items-baseline gap-1.5">
-                <span className="text-ink-3">可入报告</span>
-                <b className="saker-nums font-mono font-semibold text-ink">{fmtInt(verdict.precheck.reportable)}</b>
-              </span>
-              {(verdict.precheck.withdrawn ?? 0) > 0 && (
-                <span className="inline-flex items-baseline gap-1.5">
-                  <span className="text-ink-3">已撤回</span>
-                  <b className="saker-nums font-mono font-semibold text-ink">{fmtInt(verdict.precheck.withdrawn ?? 0)}</b>
-                </span>
+      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
+        <Panel
+          title={<h2>报告列表</h2>}
+          className="@container"
+          extra={
+            list.data && <span role="status" aria-live="polite" className="saker-nums font-mono text-xs text-ink-3">{fmtInt(rows.length)} 份</span>
+          }
+          bodyClassName="p-0"
+        >
+          {list.loading && (
+            <div className="px-4 py-5 sm:px-5">
+              <SkeletonList count={4} />
+            </div>
+          )}
+
+          {!list.loading && !list.error && !generating && !pendingReport && rows.length === 0 && (
+            <div className="py-8">
+              <EmptyState
+                icon={FileText}
+                title="还没有报告"
+                description="生成一份报告来汇总当前账本里的发现。"
+              />
+            </div>
+          )}
+
+          {rows.length > 0 && (
+            <>
+              <div aria-hidden="true" className={`${reportRowGrid} hidden border-b border-hairline bg-surface-2/50 py-2 text-[11px] font-medium text-ink-3 @min-[39rem]:grid`}>
+                <span>报告</span>
+                <span>状态</span>
+                <span>生成时间</span>
+                <span className="text-right">文件</span>
+              </div>
+              <ul role="list" className="divide-y divide-hairline" aria-label="报告列表">
+                {rows.map(r => (
+                  <ReportRow key={r.id} report={r} open={openedID === r.id} onOpen={() => showReport(r.id)} />
+                ))}
+              </ul>
+            </>
+          )}
+        </Panel>
+
+        <Panel title={<h2>生成预检</h2>}>
+          {verdict.kind === 'loading' && (
+            <p className="text-xs text-ink-3" role="status">正在读取预检…</p>
+          )}
+          {verdict.kind === 'unavailable' && (
+            <div className="space-y-2" data-testid="precheck-panel-unavailable">
+              <Callout tone="warning">
+                <div className="font-medium">预检不可用</div>
+                <p className="mt-1 saker-break text-xs leading-relaxed">{verdict.reason}</p>
+              </Callout>
+              <Button size="xs" variant="outline" disabled={progress.refreshing} onClick={progress.reload}>
+                重试预检
+              </Button>
+            </div>
+          )}
+          {verdict.kind === 'running' && (
+            <p className="text-xs text-ink-2" role="status">生成完成后更新预检。</p>
+          )}
+          {verdict.kind === 'ok' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-x-5 gap-y-3 rounded-lg border border-hairline bg-surface-2/60 p-3">
+                <StatTile label="可收录事实" value={fmtInt(verdict.precheck.reportable)} className="flex-1" />
+                {unreported.present && (
+                  <StatTile label="待收录事实" value={fmtInt(unreported.total)} tone={unreported.total > 0 ? 'warning' : 'default'} className="flex-1" />
+                )}
+              </div>
+              {!!verdict.precheck.withdrawn && (
+                <p className="text-xs text-ink-3">已撤回 {fmtInt(verdict.precheck.withdrawn)} 条事实</p>
+              )}
+              {!unreported.present ? (
+                <p className="text-xs text-ink-3" data-testid="unreported-absent">当前接口未提供待收录清单。</p>
+              ) : unreported.total === 0 ? (
+                <p className="text-xs text-ink-3" data-testid="unreported-empty">
+                  {verdict.precheck.reportable ? '当前断言均已收录。' : '账本暂无可收录的事实。'}
+                </p>
+              ) : (
+                <details className="group rounded-lg border border-hairline" data-testid="unreported-list">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs font-medium text-ink-2 hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+                    查看待收录清单
+                    <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
+                  </summary>
+                  <div className="space-y-2 border-t border-hairline p-3">
+                    <ul className="divide-y divide-hairline" aria-label="待收录事实">
+                      {unreported.items.map(item => (
+                        <li key={item.fact} className="space-y-0.5 py-2 text-xs leading-5 first:pt-0">
+                          <p className="saker-break text-ink-2">{item.title || '（没有标题）'}</p>
+                          <FactRef id={item.fact} onOpenFact={onOpenFact} />
+                          {item.previous.length > 0 && (
+                            <p className="saker-break text-[11px] text-ink-3">
+                              历史引用 {item.previous.map(p => p.claimVersion ? `${p.report}（v${p.claimVersion}）` : `${p.report}（版本未知）`).join('、')}
+                            </p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    {unreported.hidden > 0 && <p className="text-xs text-ink-3">另有 {fmtInt(unreported.hidden)} 条未显示。</p>}
+                    <p className="text-[11px] text-ink-3">按当前断言版本统计收录情况。</p>
+                  </div>
+                </details>
+              )}
+
+              {(unreported.unreadable.length > 0 || unreported.uncounted.length > 0 || unreported.unknownVersionReports.length > 0) && (
+                <details className="group text-xs">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 rounded text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+                    历史报告提示
+                    <ChevronDown aria-hidden="true" className="size-3.5 transition-transform group-open:rotate-180" />
+                  </summary>
+                  <dl className="mt-2 space-y-2 border-l border-hairline pl-3">
+                    {unreported.unreadable.length > 0 && (
+                      <div data-testid="precheck-unreadable">
+                        <dt className="text-ink-2">无法读取引用</dt>
+                        <dd className="saker-break font-mono text-[11px] text-ink-3">{unreported.unreadable.join('、')}</dd>
+                      </div>
+                    )}
+                    {unreported.uncounted.length > 0 && (
+                      <div data-testid="precheck-uncounted">
+                        <dt className="text-ink-2">校验未通过</dt>
+                        <dd className="saker-break font-mono text-[11px] text-ink-3">{unreported.uncounted.join('、')}</dd>
+                      </div>
+                    )}
+                    {unreported.unknownVersionReports.length > 0 && (
+                      <div data-testid="precheck-unknown-version">
+                        <dt className="text-ink-2">断言版本未知</dt>
+                        <dd className="saker-break font-mono text-[11px] text-ink-3">{unreported.unknownVersionReports.join('、')}</dd>
+                      </div>
+                    )}
+                  </dl>
+                </details>
               )}
             </div>
-
-            {!unreported.present ? (
-              <p className="text-[12px] leading-relaxed text-ink-3" data-testid="unreported-absent">
-                服务端没有返回「未进过报告的事实」清单（旧版本接口）。这里不写 0——没有数过的事不能说成没有。
-              </p>
-            ) : unreported.total === 0 ? (
-              <p className="text-[12px] leading-relaxed text-ink-3" data-testid="unreported-empty">
-                活跃的结论都进过一份通过校验的报告。
-              </p>
-            ) : (
-              <details className="group rounded-lg border border-hairline" data-testid="unreported-list">
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
-                  <span className="font-medium">未进过报告的事实</span>
-                  <span className="saker-nums font-mono text-[11px] text-ink-3">{fmtInt(unreported.total)} 条</span>
-                  <span className="ml-auto text-[11px] text-ink-3 group-open:hidden">展开清单</span>
-                  <span className="ml-auto hidden text-[11px] text-ink-3 group-open:inline">收起清单</span>
-                </summary>
-                <div className="space-y-1.5 border-t border-hairline px-3 py-2">
-                  <ul className="space-y-1" aria-label="未进过报告的事实">
-                    {unreported.items.map((item) => (
-                      <li key={item.fact} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[12px] leading-5">
-                        <FactRef id={item.fact} onOpenFact={onOpenFact} />
-                        <span className="saker-break min-w-0 flex-1 text-ink-2">{item.title || '（没有标题）'}</span>
-                        {item.previous.length > 0 && (
-                          <span className="basis-full text-[11px] leading-relaxed text-ink-3">
-                            历史报告 {item.previous.map((p) => (p.claimVersion ? `${p.report}（v${p.claimVersion}）` : `${p.report}（版本未知）`)).join('、')}
-                            引用过旧断言；当前断言尚未收录。
-                          </span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                  {unreported.hidden > 0 && (
-                    <p className="text-[11px] leading-relaxed text-ink-3">
-                      另有 {fmtInt(unreported.hidden)} 条未列出：接口一次最多返回 {fmtInt(unreported.limit)} 条，上面的数字是全部。
-                    </p>
-                  )}
-                  {unreported.note && <p className="text-[11px] leading-relaxed text-ink-3">{unreported.note}</p>}
-                </div>
-              </details>
-            )}
-
-            {unreported.unreadable.length > 0 && (
-              <p className="text-[11px] leading-relaxed text-ink-3" data-testid="precheck-unreadable">
-                <span className="text-warning">读不出来的报告 {unreported.unreadable.length} 份</span>
-                （{unreported.unreadable.join('、')}）：里面引用过哪些事实无法判断，所以上面的差额没有把它们当成「没引用」。
-              </p>
-            )}
-            {unreported.uncounted.length > 0 && (
-              <p className="text-[11px] leading-relaxed text-ink-3" data-testid="precheck-uncounted">
-                <span className="text-warning">未通过自身校验的报告 {unreported.uncounted.length} 份</span>
-                （{unreported.uncounted.join('、')}）：它们的引用不计入差额——没通过校验的报告不算已交付。
-              </p>
-            )}
-            {unreported.unknownVersionReports.length > 0 && (
-              <p className="text-[11px] leading-relaxed text-ink-3" data-testid="precheck-unknown-version">
-                <span className="text-warning">版本未知的报告 {unreported.unknownVersionReports.length} 份</span>
-                （{unreported.unknownVersionReports.join('、')}）：写入时还没记录断言版本，不能算作当前断言的覆盖；需要重新生成报告才会按版本收录。
-              </p>
-            )}
-          </div>
-        )}
-      </Panel>
-
-      <Panel
-        title="报告列表"
-        extra={
-          <span role="status" aria-live="polite" className="saker-nums font-mono text-[11px] text-ink-3">{rows.length} 份</span>
-        }
-        bodyClassName="p-0"
-      >
-        {list.loading && (
-          <div className="p-4">
-            <SkeletonList count={4} />
-          </div>
-        )}
-
-        {!list.loading && !list.error && !generating && !pendingReport && rows.length === 0 && (
-          <EmptyState
-            icon={FileText}
-            title="还没有报告"
-            description="点右上角「生成报告」：确认后排队一次独立的报告撰写运行（不依赖指挥官或执行者），写完才出现在这里。"
-          />
-        )}
-
-        {rows.length > 0 && (
-          <ul role="list" className="divide-y divide-hairline" aria-label="报告列表">
-            {rows.map((r, index) => (
-              <li
-                key={r.id}
-                className={
-                  'flex flex-wrap items-start gap-x-3 gap-y-2 px-2.5 py-2.5 transition-colors ' +
-                  (index >= 6 ? '[contain-intrinsic-size:auto_6rem] [content-visibility:auto] ' : '') +
-                  (openedID === r.id
-                    ? 'bg-primary/[0.09] shadow-[inset_2px_0_0_var(--primary)]'
-                    : 'hover:bg-surface-2')
-                }
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => showReport(r.id)}
-                      title="打开报告预览"
-                      aria-expanded={openedID === r.id}
-                      className="saker-break rounded font-mono text-[13px] font-medium leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                    >
-                      {r.id}
-                    </button>
-                    <Badge size="sm" variant="secondary">
-                      <span className="saker-nums font-mono">{r.findings}</span> 条结论
-                    </Badge>
-                    {r.status === 'stale' && (
-                      <Badge size="sm" variant="warning">账本变更后过期</Badge>
-                    )}
-                  </div>
-                  {r.checks && r.checks.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-                      {r.checks.map((c, i) => (
-                        <span
-                          key={i}
-                          title={c.detail}
-                          className={`flex items-center gap-1 text-[11px] leading-4 ${c.ok ? 'text-success' : 'text-destructive'}`}
-                        >
-                          {c.ok ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
-                          {c.rule}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="flex shrink-0 flex-col items-end gap-1.5">
-                  <StatusIndicator compact status={statusKind(r.status)} label={statusLabel(r.status)} />
-                  <span className="saker-nums whitespace-nowrap font-mono text-[11px] leading-4 text-ink-3">
-                    {fmtTime(r.created_at)}
-                    {r.finished_at ? ` → ${fmtTime(r.finished_at)}` : ''}
-                  </span>
-                  {r.status === 'ready' ? (
-                    <a
-                      className="flex items-center gap-1 text-[12px] text-ink-2 transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                      href={api.reportFileURL(r.id, 'index.md')}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="下载报告正文 index.md"
-                    >
-                      <Download className="h-3 w-3" /> index.md
-                    </a>
-                  ) : r.status === 'draft' ? (
-                    // checks.json is written when the run finishes, so a draft
-                    // has nothing to open yet — a link here would 404.
-                    <span className="text-[12px] text-ink-3">正文待生成</span>
-                  ) : (
-                    <a
-                      className="flex items-center gap-1 text-[12px] text-ink-2 transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                      href={api.reportFileURL(r.id, 'checks.json')}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="正文不对外提供，只能看校验结果"
-                    >
-                      <FileText className="h-3 w-3" /> checks.json
-                    </a>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Panel>
+          )}
+        </Panel>
+      </div>
 
       {openedMissing && (
         <Callout tone="warning" className="mb-3" data-testid="report-not-found">
@@ -516,6 +420,63 @@ export function Reports({
         onOpenFact={onOpenFact}
       />
     </Page>
+  )
+}
+
+const reportRowGrid = 'grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-4 @min-[39rem]:grid-cols-[minmax(0,1fr)_7rem_9rem_7rem] @min-[39rem]:px-5'
+
+function ReportRow({ report, open, onOpen }: { report: ReportMeta; open: boolean; onOpen: () => void }) {
+  return (
+    <li className={`grid ${reportRowGrid} gap-y-2 py-3 transition-colors ${open ? 'bg-primary/8 shadow-[inset_2px_0_0_var(--primary)]' : 'hover:bg-surface-2/60'}`}>
+      <div className="flex min-w-0 items-start gap-3">
+        <div className="hidden size-9 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-3 @min-[39rem]:grid">
+          <FileText aria-hidden="true" className="size-4" />
+        </div>
+        <div className="min-w-0">
+          <button
+            type="button"
+            onClick={onOpen}
+            title="打开报告预览"
+            aria-expanded={open}
+            className="saker-break rounded text-left font-mono text-[13px] font-semibold leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            {report.id}
+          </button>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-3">
+            {report.status !== 'draft' && <span className="saker-nums">{fmtInt(report.findings)} 个条目</span>}
+            {report.run_id && (
+              <a className="inline-flex items-center gap-0.5 underline-offset-2 hover:text-primary hover:underline" href={reportRunHref(report.run_id)}>
+                生成运行 <ArrowUpRight aria-hidden="true" className="size-3" />
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+      <div className="justify-self-end @min-[39rem]:justify-self-start">
+        <StatusIndicator compact status={statusKind(report.status)} label={statusLabel(report.status)} />
+      </div>
+      <time className="saker-nums text-xs text-ink-3" dateTime={report.created_at} title={report.created_at}>
+        <span className="mr-1 @min-[39rem]:hidden">生成于</span>{fmtTime(report.created_at)}
+      </time>
+      <div className="justify-self-end">
+        <ReportFileAction report={report} />
+      </div>
+    </li>
+  )
+}
+
+function ReportFileAction({ report, featured = false }: { report: ReportMeta; featured?: boolean }) {
+  if (report.status === 'draft') return null
+  const ready = report.status === 'ready'
+  const file = ready ? 'index.md' : 'checks.json'
+  const label = ready ? '下载 Markdown' : '查看校验'
+  const Icon = ready ? Download : FileText
+  return (
+    <Button asChild size={featured ? 'sm' : 'xs'} variant={featured ? 'outline' : 'ghost'}>
+      <a href={api.reportFileURL(report.id, file)} target="_blank" rel="noreferrer" title={file}>
+        <Icon aria-hidden="true" className="size-3.5" /> {label}
+      </a>
+    </Button>
   )
 }
 
@@ -561,49 +522,33 @@ function ReportSheet({
 }) {
   return (
     <Sheet open={!!report} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
-        <SheetHeader className="shrink-0 space-y-2 border-b border-hairline px-5 py-4 pr-12 text-left">
-          <div className="saker-eyebrow">报告预览</div>
-          <SheetTitle className="saker-break font-mono text-[15px] leading-6">{report?.id}</SheetTitle>
-          {/* The same caveat as the page header: a `?report=` deep link opens
-              straight into this sheet, so the notice has to travel with it. */}
-          <div data-testid="report-unfinished-preview" className="text-left">
-            <Callout tone="warning">{UNFINISHED_REPORT_NOTE}</Callout>
+      <SheetContent side="right" closeLabel="关闭报告预览" aria-describedby={undefined} className="flex w-full flex-col gap-0 p-0 sm:max-w-[46rem]">
+        <SheetHeader className="shrink-0 space-y-3 border-b border-hairline px-4 py-4 text-left sm:px-6 sm:py-5">
+          <div className="min-w-0 pr-9">
+            <p className="mb-1 saker-eyebrow">报告预览</p>
+            <SheetTitle className="saker-break font-mono text-lg leading-6">{report?.id}</SheetTitle>
           </div>
           {report && (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <StatusIndicator compact status={statusKind(report.status)} label={statusLabel(report.status)} />
-                <Badge size="sm" variant="secondary">
-                  <span className="saker-nums font-mono">{report.findings}</span> 条结论
-                </Badge>
+            <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <StatusIndicator compact status={statusKind(report.status)} label={statusLabel(report.status)} />
+                  {report.status !== 'draft' && <span className="saker-nums text-xs text-ink-2">{fmtInt(report.findings)} 个条目</span>}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
+                  <time className="saker-nums" dateTime={report.created_at}>生成于 {fmtTime(report.created_at)}</time>
+                  {report.finished_at && <time className="saker-nums" dateTime={report.finished_at}>完成于 {fmtTime(report.finished_at)}</time>}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] leading-4 text-ink-3">
-                <span className="saker-nums">生成 {fmtTime(report.created_at)}</span>
-                {report.finished_at && <span className="saker-nums">完成 {fmtTime(report.finished_at)}</span>}
-                {report.status === 'ready' ? (
-                  <a
-                    className="inline-flex items-center gap-1 text-ink-2 hover:text-primary"
-                    href={api.reportFileURL(report.id, 'index.md')}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Download className="h-3 w-3" /> 下载 index.md
-                  </a>
-                ) : report.status === 'draft' ? (
-                  <span>正文待生成</span>
-                ) : (
-                  <a
-                    className="inline-flex items-center gap-1 text-ink-2 hover:text-primary"
-                    href={api.reportFileURL(report.id, 'checks.json')}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <FileText className="h-3 w-3" /> checks.json
-                  </a>
+              <div className="flex flex-wrap gap-2">
+                {report.run_id && (
+                  <Button asChild size="sm" variant="ghost">
+                    <a href={reportRunHref(report.run_id)}>生成运行 <ArrowUpRight aria-hidden="true" className="size-3.5" /></a>
+                  </Button>
                 )}
+                <ReportFileAction report={report} featured />
               </div>
-            </>
+            </div>
           )}
         </SheetHeader>
         {/* Discard cached content as soon as the report or its status changes. */}
@@ -634,10 +579,11 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
     () => report.status === 'ready' ? api.reportFindings(report.id) : Promise.resolve([]),
     [report.id, report.status],
   )
+  const hasFindings = (findings.data?.length ?? 0) > 0
 
   return (
-    <ScrollArea className="min-h-0 flex-1">
-      <div className="px-5 py-4">
+    <ScrollArea className="min-h-0 flex-1 bg-background/50">
+      <div className="px-4 py-4 sm:px-6 sm:py-5">
         {doc.loading && <SkeletonList count={6} />}
         {doc.error && (
           <Callout tone="destructive">
@@ -667,28 +613,25 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
                 </ul>
               </div>
             )}
-            {report.status !== 'draft' && (
-              <a
-                className="inline-flex items-center gap-1 text-[12px] text-ink-2 hover:text-primary"
-                href={api.reportFileURL(report.id, 'checks.json')}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <FileText className="h-3 w-3" /> 查看完整校验结果 checks.json
-              </a>
-            )}
           </div>
         )}
         {doc.data?.text && (
           <div className="space-y-4">
-            {report.status === 'ready' && (findings.data?.length ?? 0) > 0 && (
-              <section className="space-y-2" aria-label="报告条目">
-                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                  <h3 className="saker-section-title">条目</h3>
-                  <span className="saker-nums font-mono text-[11px] text-ink-3">{findings.data?.length ?? 0} 条</span>
-                  <span className="text-[11px] text-ink-3">描述 · 复现方式 · 证据文件 · 核验记录</span>
-                </div>
-                <ul className="space-y-2">
+            {hasFindings || (findings.loading && report.findings > 0) ? (
+              <details className="group rounded-xl border border-hairline bg-surface-1">
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-4 py-3 text-sm font-medium text-ink hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+                  <FileText aria-hidden="true" className="size-4 text-ink-3" />
+                  Markdown 正文
+                  <ChevronDown aria-hidden="true" className="ml-auto size-4 text-ink-3 transition-transform group-open:rotate-180" />
+                </summary>
+                <div className="border-t border-hairline px-4 py-3"><MiniMarkdown text={doc.data.text} /></div>
+              </details>
+            ) : <MiniMarkdown text={doc.data.text} />}
+            {findings.loading && report.findings > 0 && <SkeletonList count={3} />}
+            {report.status === 'ready' && hasFindings && (
+              <section className="space-y-3" aria-label="报告条目">
+                <h3 className="saker-section-title">报告条目</h3>
+                <ul className="space-y-3">
                   {(findings.data ?? []).map((finding, index) => (
                     <ReportFindingItem
                       key={finding.fact || index}
@@ -698,14 +641,14 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
                     />
                   ))}
                 </ul>
-                {findings.error && (
-                  <p className="text-[11px] leading-relaxed text-ink-3">
-                    条目明细读取失败（{findings.error}）；正文仍按上面显示。
-                  </p>
-                )}
               </section>
             )}
-            <MiniMarkdown text={doc.data.text} />
+            {findings.error && (
+              <Callout tone="warning">
+                条目读取失败（{findings.error}）
+                <Button size="xs" variant="outline" className="ml-2" onClick={findings.reload}>重试</Button>
+              </Callout>
+            )}
           </div>
         )}
       </div>
@@ -713,12 +656,6 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
   )
 }
 
-/**
- * One report row, rendered as the narrowed deliverable: description, how to
- * reproduce it, the evidence files the report copied, and the assertion's review
- * record. No grade, no confirmed/candidate state, no filled-in default — a
- * missing field says it is missing instead of inventing one.
- */
 function ReportFindingItem({
   finding,
   reportID,
@@ -728,56 +665,81 @@ function ReportFindingItem({
   reportID: string
   onOpenFact?: (id: string) => void
 }) {
-  const evidence = finding.evidence ?? []
-  const review = finding.review
+  const citations = [finding, ...(finding.merged ?? [])]
   return (
-    <li className="rounded-lg border border-hairline px-3 py-2.5" data-testid="report-finding">
-      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-        <span className="saker-break min-w-0 flex-1 text-[12.5px] font-medium leading-5 text-ink">
+    <li className="rounded-xl border border-hairline bg-surface-1 p-4 sm:p-5" data-testid="report-finding">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
+        <h4 className="saker-break min-w-0 text-base font-semibold leading-snug text-ink">
           {finding.title || finding.fact || '（没有标题）'}
-        </span>
-        {/* The conclusion's own fact id: without it a finding is a title with no
-            ledger row behind it (the trace's ①). */}
-        {finding.fact && <FactRef id={finding.fact} onOpenFact={onOpenFact} />}
-        <span className="shrink-0 text-[11px] text-ink-3">
-          {finding.fact_claim_version ? `断言 v${finding.fact_claim_version}` : '断言版本未知'}
+        </h4>
+        {citations.length > 1 && <Badge size="sm" variant="secondary">{citations.length} 条来源事实</Badge>}
+      </div>
+      <dl className="mt-3 space-y-3 text-[13px] leading-relaxed">
+        <div>
+          <dt className="sr-only">描述</dt>
+          <dd className="saker-break whitespace-pre-wrap text-ink">{finding.description || '（未写描述）'}</dd>
+        </div>
+        <div>
+          <dt className="mb-1 text-xs font-medium text-ink-3">验证记录</dt>
+          <dd className="saker-break whitespace-pre-wrap text-ink-2">{finding.reproduction || '（没有验证记录）'}</dd>
+        </div>
+      </dl>
+      <ul className="mt-4 divide-y divide-hairline rounded-lg border border-hairline bg-surface-2/45" aria-label="来源事实">
+        {citations.map((citation, index) => (
+          <ReportCitationItem key={citation.fact || index} citation={citation} reportID={reportID} onOpenFact={onOpenFact} />
+        ))}
+      </ul>
+    </li>
+  )
+}
+
+function ReportCitationItem({
+  citation,
+  reportID,
+  onOpenFact,
+}: {
+  citation: ReportFindingCitation
+  reportID: string
+  onOpenFact?: (id: string) => void
+}) {
+  const evidence = citation.evidence ?? []
+  const review = citation.review
+  return (
+    <li className="min-w-0 px-3 py-3">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        {citation.fact && <FactRef id={citation.fact} onOpenFact={onOpenFact} />}
+        <span className="text-[11px] text-ink-3">
+          {citation.fact_claim_version ? `断言 v${citation.fact_claim_version}` : '断言版本未知'}
         </span>
       </div>
-      <dl className="mt-1.5 space-y-1 text-[12px] leading-5">
-        <div className="flex flex-wrap gap-x-2">
-          <dt className="shrink-0 text-ink-3">描述</dt>
-          <dd className="saker-break min-w-0 flex-1 text-ink-2">{finding.description || '（未写描述）'}</dd>
-        </div>
-        <div className="flex flex-wrap gap-x-2">
-          <dt className="shrink-0 text-ink-3">复现方式</dt>
-          <dd className="saker-break min-w-0 flex-1 text-ink-2">{finding.reproduction || '（未写复现方式）'}</dd>
-        </div>
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <dt className="shrink-0 text-ink-3">证据文件</dt>
-          <dd className="min-w-0 flex-1">
+      <dl className="mt-2 space-y-2 text-xs leading-5">
+        <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] items-baseline gap-x-2">
+          <dt className="text-ink-3">证据文件</dt>
+          <dd className="min-w-0">
             {evidence.length === 0 ? (
               <span className="text-ink-3">（没有引用证据文件）</span>
             ) : (
-              <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="flex flex-wrap gap-1.5">
                 {evidence.map((path) => (
                   <a
                     key={path}
-                    className="saker-break inline-flex items-center gap-1 font-mono text-[11px] text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded border border-hairline bg-surface-1 px-1.5 py-0.5 font-mono text-[11px] text-ink-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                     href={api.reportFileURL(reportID, path)}
                     target="_blank"
                     rel="noreferrer"
                     title={path}
                   >
-                    <FileText className="h-3 w-3" /> {evidenceFileName(path)}
+                    <FileText aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="saker-break min-w-0">{evidenceFileName(path)}</span>
                   </a>
                 ))}
               </span>
             )}
           </dd>
         </div>
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <dt className="shrink-0 text-ink-3">核验记录</dt>
-          <dd className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1">
+        <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] items-baseline gap-x-2">
+          <dt className="text-ink-3">核验记录</dt>
+          <dd className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
             {review ? (
               <>
                 <StatusIndicator compact status={statusKind(review.verdict)} label={reviewVerdictWord(review)} />

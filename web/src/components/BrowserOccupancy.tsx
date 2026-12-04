@@ -15,7 +15,7 @@ import type { AccessEntry } from '@/lib/types'
 export function BrowserOccupancy({ entry, busy, onChange }: {
   entry: AccessEntry
   busy: boolean
-  onChange: (action: 'acquire' | 'release' | 'recover', note?: string) => Promise<boolean>
+  onChange: (action: 'release' | 'recover', note?: string) => Promise<boolean>
 }) {
   const [recovering, setRecovering] = useState(false)
   const [note, setNote] = useState('')
@@ -61,7 +61,10 @@ export function BrowserOccupancy({ entry, busy, onChange }: {
         </div>
       </div>
 
-      {lease ? (
+      {canOperateBrowser(entry) && (
+        <p className="mt-2 text-xs leading-relaxed text-ink-2">归还后其他人可以接手，浏览器继续保留。</p>
+      )}
+      {lease && (
         <dl className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1 text-[12px] leading-relaxed sm:grid-cols-2">
           <div className="flex min-w-0 items-baseline gap-1.5">
             <dt className="shrink-0 text-[11px] text-ink-3">持有者</dt>
@@ -94,10 +97,6 @@ export function BrowserOccupancy({ entry, busy, onChange }: {
             </div>
           )}
         </dl>
-      ) : (
-        <p className="mt-2 text-[12px] leading-relaxed text-ink-2">
-          现场空闲：需要操作时先领取。
-        </p>
       )}
 
       {lease && !canOperateBrowser(entry) && (
@@ -105,8 +104,8 @@ export function BrowserOccupancy({ entry, busy, onChange }: {
           {lease.busy
             ? '浏览器操作进行中，当前不能归还、恢复或删除现场。'
             : lease.state === 'recovery'
-              ? '运行已结束或命令结果未知；确认原现场无在途操作后恢复。不会按超时自动转给新执行者。'
-              : '现场由执行者使用中。它归还前，控制台暂停浏览器操作；需要接手时先停止持有者运行。'}
+              ? '旧占用仍在。确认原操作已经结束后，可恢复为空闲。'
+              : '执行者归还后可在控制台操作。'}
         </p>
       )}
 

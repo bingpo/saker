@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -190,8 +191,19 @@ func (s *Server) graphExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db, v := s.Store.ReadView()
-	w.Header().Set("Content-Disposition", "attachment; filename=graph.json")
-	writeJSON(w, 200, map[string]any{"snapshot_version": v, "facts": factJSONList(db.Facts), "intents": db.Intents, "goals": db.Goals, "evidence": db.Evidence, "reviews": db.Reviews})
+	var projectID string
+	filename := fmt.Sprintf("saker-graph-v%d.json", v.Seq)
+	if s.Project != nil && s.Project.ID != "" {
+		projectID = s.Project.ID
+		filename = fmt.Sprintf("saker-%s-graph-v%d.json", projectID, v.Seq)
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{
+		"schema_version": 1, "project_id": projectID, "snapshot_version": v,
+		"facts": factJSONList(db.Facts), "intents": db.Intents, "goals": db.Goals,
+		"edges": retrieval.GraphRelations(db), "evidence": db.Evidence, "reviews": db.Reviews,
+	})
 }
 
 func (s *Server) experienceCandidates(w http.ResponseWriter, r *http.Request) {

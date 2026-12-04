@@ -10,10 +10,26 @@ import {
   playbackCursorAt,
   revealedCount,
   revealedIn,
+  timelineAnchor,
+  timelineCursor,
   timelineGate,
   timelineUsable,
   visibleAt,
 } from '../src/graph/timeline.ts'
+
+test('a live refresh keeps the historical cutoff on the same ledger record', () => {
+  // The same slider index used to point at another record after an earlier row arrived.
+  const first = node('f:a', '2026-11-20T10:00:00Z')
+  const picked = node('f:c', '2026-11-20T10:00:02Z')
+  const inserted = node('f:b', '2026-11-20T10:00:01Z')
+  const future = node('s:future', '2026-11-20T10:00:03Z', 'step')
+  const anchor = timelineAnchor(buildTimeline([first, picked, future]), 1)
+  const refreshed = buildTimeline([first, picked, future, inserted])
+  assert.equal(timelineCursor(refreshed, anchor), 2)
+  assert.equal(visibleAt(refreshed, 'w:future', 2), false, 'a ghost ring follows its unrevealed intent')
+  assert.equal(timelineCursor(buildTimeline([first, inserted, future]), anchor), 1, 'a removed row leaves the preceding cutoff')
+  assert.equal(timelineCursor(refreshed, null), null, 'latest keeps following new rows')
+})
 import type { GraphNode } from '../src/graph/model.ts'
 
 function node(id: string, orderTime?: string, type: GraphNode['type'] = 'fact'): GraphNode {

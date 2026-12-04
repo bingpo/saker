@@ -5,7 +5,7 @@
 // owns effects and requests; everything that can be decided from page data
 // alone lives here and is tested in tests/graph-data.test.ts.
 
-import type { GraphFactMeta, GraphRead } from './api.ts'
+import type { GraphRead } from './api.ts'
 
 /**
  * Rows one page asks for. The server clamps at 500 rows *and* bounds every page
@@ -23,58 +23,40 @@ export const GRAPH_ALL_MAX_PAGES = 200
 /** A deep link is located with at most two pages: it asks for one neighborhood. */
 export const GRAPH_FOCUS_MAX_PAGES = 2
 
-/** Merge rows by id; the later page wins (same snapshot, refreshed row). */
-function mergeByID<T extends { id: string }>(a: T[], b: T[]): T[] {
-  const out = new Map<string, T>()
-  for (const row of a) out.set(row.id, row)
-  for (const row of b) out.set(row.id, row)
-  return [...out.values()]
-}
-
-function mergeOptionalByID<T extends { id: string }>(a?: T[], b?: T[]): T[] | undefined {
-  if (!a && !b) return undefined
-  return mergeByID(a ?? [], b ?? [])
-}
-
-/** Edges are identified by the full relation, so a pin and a reference between
- *  the same two nodes both survive. */
-const edgeKey = (e: { source: string; target: string; kind: string }) =>
-  `${e.source}/${e.target}/${e.kind}`
-
-function mergeEdges(
-  a: { source: string; target: string; kind: string }[],
-  b: { source: string; target: string; kind: string }[],
-): { source: string; target: string; kind: string }[] {
-  const out = new Map<string, { source: string; target: string; kind: string }>()
-  for (const e of a) out.set(edgeKey(e), e)
-  for (const e of b) out.set(edgeKey(e), e)
-  return [...out.values()]
-}
-
-/**
- * Append `b` (a later page of the same fixed snapshot) to `a`.
- *
- * The four streams the graph is built from all merge by identity; the envelope
- * (cursor, totals, snapshot version) comes from the later page because that is
- * the one the reader must continue from. Totals are kept when a page omits
- * them so an older server still answers a usable envelope.
- */
-export function mergeGraphPages(a: GraphRead, b: GraphRead): GraphRead {
-  return {
-    ...b,
-    facts: mergeByID(a.facts, b.facts),
-    intents: mergeByID(a.intents, b.intents),
-    goals: mergeByID(a.goals, b.goals),
-    edges: mergeEdges(a.edges, b.edges),
-    boundary: mergeByID(a.boundary, b.boundary),
-    details: mergeOptionalByID(a.details, b.details),
-    fact_meta: mergeOptionalByID<GraphFactMeta>(a.fact_meta, b.fact_meta),
-    intents_total: b.intents_total ?? a.intents_total,
-    facts_total: b.facts_total ?? a.facts_total,
-    goals_total: b.goals_total ?? a.goals_total,
-    edges_total: b.edges_total ?? a.edges_total,
-    boundary_total: b.boundary_total ?? a.boundary_total,
+/** Merge a complete read (or its consistent prefix) in one pass. */
+export function collectGraphPages(pages: readonly [GraphRead, ...GraphRead[]]): GraphRead {
+  if (pages.length === 1) return pages[0]
+  const last = pages[pages.length - 1]
+  const merge = <T>(read: (page: GraphRead) => readonly T[] | undefined, key: (row: T) => string): T[] => {
+    const rows = new Map<string, T>()
+    for (const page of pages) {
+      for (const row of read(page) ?? []) rows.set(key(row), row)
+    }
+    return [...rows.values()]
   }
+  const id = (row: { id: string }) => row.id
+  const total = (key: 'intents_total' | 'facts_total' | 'goals_total' | 'edges_total' | 'boundary_total') =>
+    pages.findLast((page) => page[key] !== undefined)?.[key]
+  return {
+    ...last,
+    facts: merge((page) => page.facts, id),
+    intents: merge((page) => page.intents, id),
+    goals: merge((page) => page.goals, id),
+    edges: merge((page) => page.edges, (e) => JSON.stringify([e.source, e.target, e.kind])),
+    boundary: merge((page) => page.boundary, id),
+    details: pages.some((page) => page.details) ? merge((page) => page.details, id) : undefined,
+    fact_meta: pages.some((page) => page.fact_meta) ? merge((page) => page.fact_meta, id) : undefined,
+    intents_total: total('intents_total'),
+    facts_total: total('facts_total'),
+    goals_total: total('goals_total'),
+    edges_total: total('edges_total'),
+    boundary_total: total('boundary_total'),
+  }
+}
+
+/** Merge a pair of pages of the same snapshot. The later row wins by identity. */
+export function mergeGraphPages(a: GraphRead, b: GraphRead): GraphRead {
+  return collectGraphPages([a, b])
 }
 
 /** Snapshot identity of a page: pages of one snapshot share this key. */

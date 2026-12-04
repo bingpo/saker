@@ -56,5 +56,7 @@ test('the overview names a project waiting on the operator by the backend note',
 
 test('the inbox says how long each row has waited next to its time', async () => {
   const inbox = await read('components/OperatorInboxCard.tsx')
-  assert.match(inbox, /\{fmtTime\(at\)\}[\s\S]{0,160}\{fmtAgo\(at\)\}/, 'absolute time first, then the age')
+  assert.match(inbox, /const time = fmtTime\(at\)/)
+  assert.match(inbox, /const age = fmtAgo\(at\)/)
+  assert.match(inbox, /\{time\}[\s\S]{0,160}!time\.startsWith\(age\)[\s\S]{0,80}\{age\}/, 'absolute time first, then the age when it adds information')
 })

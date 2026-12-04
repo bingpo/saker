@@ -133,6 +133,34 @@ func TestReportPrecheckNamesLiveFactsNoReportCites(t *testing.T) {
 	}
 }
 
+// Each merged citation counts independently. A correction to one source must
+// stay visible even when the primary assertion is still current.
+func TestReportPrecheckCountsMergedCitationsByClaimVersion(t *testing.T) {
+	s, st, mux := newBatchServer(t, &batchExec{})
+	first := addVerifyFact(t, st, "vuln")
+	second := addVerifyFact(t, st, "vuln")
+	finding := report.Finding{Fact: first.ID, FactClaimVersion: first.ClaimVersion}
+	finding.Merged = []report.FindingCitation{{Fact: second.ID, FactClaimVersion: second.ClaimVersion}}
+	write := func() {
+		raw, err := json.Marshal([]report.Finding{finding})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeReportFixture(t, s.CaseRoot, "r-merged", report.StatusReady, string(raw), true)
+	}
+	write()
+	if cited := citedOf(t, precheck(t, mux)); cited != 2 {
+		t.Fatalf("cited = %v, want both source facts", cited)
+	}
+	finding.Merged[0].FactClaimVersion++
+	write()
+	out := precheck(t, mux)
+	total, items := unreportedOf(t, out)
+	if citedOf(t, out) != 1 || total != 1 || len(items) != 1 || items[0]["fact"] != second.ID {
+		t.Fatalf("precheck = %+v, want only %s uncovered", out, second.ID)
+	}
+}
+
 // A report whose rows cannot be parsed must not be counted as citing nothing:
 // that would present its facts as unreported while the opposite may be true. A
 // draft that has not written rows yet is normal, not an error.

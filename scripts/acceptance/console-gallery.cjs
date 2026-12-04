@@ -44,6 +44,7 @@ const chainArg = argValue('chain');
 // --timeline 40 scrubs the time axis to 40% before the shot, so a still capture
 // can show what "not revealed yet" looks like.
 const timelineArg = argValue('timeline');
+const exportGraphArg = argv.includes('--export-graph');
 // --allow-overflow keeps the capture going when a page is expected to overflow
 // (it is how a before/after pair is taken of the broken vs fixed layout).
 const allowOverflow = argv.includes('--allow-overflow');
@@ -111,7 +112,7 @@ if (themeArg && themeArg !== 'dark' && themeArg !== 'light') throw Error('bad --
 // Page table used by both the original gallery and the parameterized runs.
 const PAGES = {
   fleet: { route: '/g/?view=fleet', expected: '运行时间线', name: 'fleet.png', height: 900 },
-  settings: { route: '/g/?view=settings', expected: '统一模型连接', name: 'models.png', height: 1000 },
+  settings: { route: '/g/?view=settings', expected: '模型与扩展', name: 'models.png', height: 1000 },
   workers: { route: '/p/fixture/?view=runs&tab=workers', expected: '核对账户访问边界', name: 'workers.png', height: 1000 },
   projects: { route: '/g/?view=projects', expected: '应用安全评估示例', name: 'projects.png', height: 640 },
   overview: { route: '/p/fixture/?view=overview', expected: '项目状态', name: 'overview.png', height: 900 },
@@ -257,7 +258,7 @@ const fixtureIntentFacts = {
 // into a zero. Offline sample data.
 const fixtureReports = [
   { id: 'rep_fixture_1', status: 'ready', created_at: at, finished_at: at,
-    source_digest: 'sha256:fixture', findings: 3, run_id: 'r_report',
+    source_digest: 'sha256:fixture', findings: 2, run_id: 'r_report',
     checks: [
       { rule: 'fact_exists', ok: true, detail: '三条结论都能在账本里找到' },
       { rule: 'evidence_present', ok: true, detail: '每条结论都有证据行' },
@@ -267,20 +268,31 @@ const fixtureReports = [
     checks: [{ rule: 'ledger_snapshot', ok: false, detail: '账本在生成后发生变化' }] },
 ];
 const fixtureReportFindings = [
-  { fact: 'f_a', verdict: 'confirmed', title: '示例：网关 OPTIONS 绕过鉴权', severity: 'medium' },
-  { fact: 'f_b', verdict: 'confirmed', title: '示例：网关白名单直通下游 actuator', severity: 'high' },
-  { fact: 'f_d', verdict: 'candidate', title: '示例：管理端导出接口缺少角色校验', severity: 'high' },
+  {
+    fact: 'f_a', fact_claim_version: 2, title: '管理端导出权限校验缺失',
+    description: '普通成员能够读取管理端导出记录，影响该工作区导出数据的访问控制。',
+    reproduction: '两次离线核验均记录了普通成员账户可读取导出记录。',
+    evidence: ['evidence/e_fixture_1-export-log.txt'],
+    review: { verdict: 'pass', claim_version: 2, at, by: 'operator', notes: '已核对测试账户的角色与记录。' },
+    merged: [{ fact: 'f_d', fact_claim_version: 1, evidence: ['evidence/e_fixture_2-role-audit.txt'] }],
+  },
+  {
+    fact: 'f_b', fact_claim_version: 1, title: '调试信息暴露',
+    description: '示例服务的响应中包含内部组件与版本信息。',
+    reproduction: '在离线响应样本中发现组件信息。',
+    evidence: ['evidence/e_fixture_3-response.txt'],
+  },
 ];
 const fixturePrecheck = {
-  reportable: 5, unverified: 1, rejected: 0, withdrawn: 1, running: false,
+  reportable: 6, cited: 3, withdrawn: 1, running: false,
   unreported: {
-    total: 23, limit: 20,
+    total: 3, limit: 20,
     items: [
       { fact: 'f_c', title: '示例：登录验证码可绕过' },
       { fact: 'f_e', title: '示例：对象存储列举权限外露' },
       { fact: 'f_g', title: '示例：预发环境调试端口可从办公网访问' },
     ],
-    note: '只按已通过校验（status=ready）报告的 findings.json 里的 fact id 算差：命中即算已入，不判断该报告是否已过期。',
+    note: '按当前断言版本统计。',
     unreadable: ['rep_old_1'],
     uncounted: ['rep_old_2'],
   },
@@ -298,13 +310,13 @@ const fixtureInboxPending = {
     action: '【报告已交付（20:50）】报告已挂到项目报告页，等待复核',
     created_at: at, updated_at: at }],
   handoff: [
-    { intent_id: 'in_evidence', title: '整理本轮原始证据', status: 'waiting',
+    { intent_id: 'in_evidence', title: '整理本轮原始证据', status: 'waiting', at: '2026-11-15T08:00:00Z',
       request: { id: 'ow_fixture_1', request: '需要你确认证据目录的保留期' } },
-    { intent_id: 'in_entry', title: '确认示例环境入口', status: 'waiting',
+    { intent_id: 'in_entry', title: '确认示例环境入口', status: 'waiting', at: '2026-11-15T07:00:00Z',
       request: { id: 'ow_fixture_2', request: '入口清单里有两个地址无法连通，是否跳过' } },
   ],
-  acceptance: [{ goal_id: 'g_access', statement: '核对边界外主机的访问是否受限', receipt_changed: ['f_2'] }],
-  warnings: [{ run: 'r_verify', intent_id: 'in_review', warnings: ['示例告警：交接缺少验收条目'] }],
+  acceptance: [{ goal_id: 'g_access', statement: '核对边界外主机的访问是否受限', receipt_changed: ['f_2'], at }],
+  warnings: [{ run: 'r_verify', intent_id: 'in_review', warnings: ['示例告警：交接缺少验收条目'], at }],
   guardrail: { state: 'unavailable', reason: '没有可用会话' },
   // Closed requests, read-only and outside the todo counts. Both carry the two
   // states that disagree, so the access page has to show both sides.
@@ -604,6 +616,7 @@ function api(url) {
       { id: 'g_evidence', statement: '每一条结论都有可复核证据', met: true, created_at: at },
     ] };
     case 'access': return { access: [] };
+    case 'operator-requests': return { requests: pendingArg ? fixtureInboxPending.handoff : [] };
     case 'usage/breakdown': return {
       commander: { total: 3200, runs: 4 }, executor: { total: 5100, runs: 9 },
       executor_total: { total: 5100 }, judge: { jev: { total: 400 }, llm: { total: 120 } },
@@ -750,6 +763,7 @@ function api(url) {
       pending.set(id, { resolve(value) { clearTimeout(timer); resolve(value); }, reject(error) { clearTimeout(timer); reject(error); } });
       ws.send(JSON.stringify({ id, method, params }));
     });
+    const exportRequests = [];
     ws.addEventListener('message', async event => {
       const msg = JSON.parse(event.data);
       if (msg.id) { const p = pending.get(msg.id); if (p) { pending.delete(msg.id); msg.error ? p.reject(Error(JSON.stringify(msg.error))) : p.resolve(msg.result); } return; }
@@ -765,6 +779,21 @@ function api(url) {
           body = fs.readFileSync(file);
           type = assetTypes[path.extname(file)] ?? 'application/octet-stream';
         } else if (url.pathname.includes('/api/')) {
+          if (exportGraphArg && url.pathname.endsWith('/api/graph/export')) {
+            exportRequests.push({ method: request.method, search: url.search });
+            const fail = exportRequests.length === 1;
+            const payload = fail ? { error: '示例快照暂不可读' } : {
+              schema_version: 1, project_id: 'fixture', snapshot_version: fixtureGraph.snapshot_version,
+              facts: fixtureGraph.facts, intents: fixtureGraph.intents, edges: fixtureGraph.edges,
+            };
+            await call('Fetch.fulfillRequest', { requestId, responseCode: fail ? 503 : 200,
+              responseHeaders: [
+                { name: 'Content-Type', value: 'application/json' },
+                ...(!fail ? [{ name: 'Content-Disposition', value: 'attachment; filename=saker-fixture-graph-v1.json' }] : []),
+              ],
+              body: Buffer.from(JSON.stringify(payload)).toString('base64') });
+            return;
+          }
           // One write is answered synthetically, and only when --append-goal is
           // set: the dialog's outcome line is rendered from the server's answer,
           // so there is no other honest way to capture it. Every other route
@@ -842,6 +871,7 @@ function api(url) {
     const captured = [];
     for (const id of selectedPages) {
       const page = PAGES[id];
+      let fullCanvas = '';
       const width = viewportArg ? viewportWidth : 1440;
       const height = viewportArg ? viewportHeight : page.height;
       await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
@@ -999,8 +1029,8 @@ function api(url) {
         await pause(600);
       }
       if (chainArg === 'path' && id === 'graph') {
-        // The single-chain view: the node is already selected by the route hash,
-        // so the button exists in the strip (wide) or the node panel (narrow).
+        // Shared premises used to keep sibling branches in the focused map.
+        fullCanvas = await evaluate(`document.querySelector('[data-testid="graph-canvas"]').getAttribute('aria-label')`);
         const clicked = await evaluate(`(() => {
           const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes('只看主路径'));
           if (!btn) return false;
@@ -1009,6 +1039,15 @@ function api(url) {
         })()`);
         assert.ok(clicked, 'chain path button not found');
         await pause(700);
+        const path = await evaluate(`(() => {
+          const counts = document.querySelector('[data-testid="graph-canvas"]').getAttribute('aria-label');
+          return { counts, panel: Boolean(document.querySelector('.saker-graph-panel')), back: [...document.querySelectorAll('button')].some(b => b.textContent.includes('看全图')) };
+        })()`);
+        const [, nodes, edges] = path.counts.match(/^(\d+) 个节点，(\d+) 条边/) || [];
+        assert.ok(Number(nodes) > 1 && Number(edges) === Number(nodes) - 1, 'the canvas contains one consecutive path');
+        assert.ok(Number(nodes) < Number(fullCanvas.match(/^(\d+)/)?.[1]), 'sibling nodes are excluded from the focused map');
+        assert.ok(path.back, 'the focused map offers a way back');
+        if (width < 704) assert.equal(path.panel, false, 'on narrow screens the details yield to the map');
       }
       // graph-map / graph-brief are graph pages too: the axis switch and slider
       // live on any graph view, not only on the fact-detail capture.
@@ -1045,6 +1084,15 @@ function api(url) {
         })()`);
         assert.ok(scrubbed, 'timeline slider not found');
         await pause(500);
+        assert.ok(await evaluate(`(() => {
+          const range = document.querySelector('input[aria-label="按入账顺序揭示节点"]');
+          const next = Math.round(Number(range.max) * ${Number(timelineArg)} / 100);
+          if (!range.getAttribute('aria-valuetext').startsWith('第 ' + (next + 1) + ' 条')) return false;
+          const speed = document.querySelector('button[aria-label="当前播放速度 1 倍，切换速度"]');
+          speed?.click();
+          return Boolean(speed);
+        })()`), 'the timeline commits the scrubbed position and exposes playback speed');
+        assert.ok(await evaluate(`Boolean(document.querySelector('button[aria-label="当前播放速度 2 倍，切换速度"]'))`));
       }
       if (expandArg) {
         await evaluate(`(() => {
@@ -1158,6 +1206,181 @@ function api(url) {
       assert.ok(png.length > 15000);
       fs.writeFileSync(path.join(out, name), png);
       captured.push({ page: id, file: path.relative(root, path.join(out, name)), width, height, theme: themeArg || 'default', bytes: png.length });
+      if ((id === 'projects' || id === 'overview') && !themeArg && !clickArg) {
+        // The project footer used to expose every action at once. Verify the
+        // compact menu with real pointer input, including inside the mobile drawer.
+        const projectRail = id === 'overview';
+        const mobile = width < 1024;
+        const rail = mobile ? '[role="dialog"]' : `aside[aria-label="${projectRail ? '项目工作区' : '全局控制台'}导航"]`;
+        const footerButton = selector => `document.querySelector(${JSON.stringify(rail + ' ' + selector)})`;
+        const menuTrigger = footerButton('button[aria-label="控制台选项"]');
+        const menuItem = label => `[...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.trim() === ${JSON.stringify(label)})`;
+        const settings = projectRail ? menuItem('全局设置') : footerButton('nav[aria-label="控制台设置"] button');
+        const light = projectRail ? menuItem('切换到浅色') : footerButton('button[aria-label="切换到浅色"]');
+        const dark = projectRail ? menuItem('切换到深色') : footerButton('button[aria-label="切换到深色"]');
+        const footerControl = projectRail ? menuTrigger : settings;
+        const pointerClick = async control => {
+          const hitTest = `(() => {
+            const element = ${control};
+            const box = element?.getBoundingClientRect();
+            if (!box) return null;
+            const x = box.left + box.width / 2, y = box.top + box.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            return { x, y, clickable: element.contains(hit), hit: hit?.tagName };
+          })()`;
+          let point;
+          for (let i = 0; i < 20 && !point?.clickable; i++) {
+            point = await evaluate(hitTest);
+            if (!point?.clickable) await pause(25);
+          }
+          assert.ok(point?.clickable, 'console option is visible and clickable: ' + JSON.stringify(point));
+          const { x, y } = point;
+          await call('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+          await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+        };
+        const openRail = async () => {
+          if (mobile) await evaluate('document.querySelector(\'button[aria-label="打开导航"]\').click()');
+          for (let i = 0; i < 60; i++) {
+            if (await evaluate(`Boolean(${footerControl}?.getClientRects().length)`)) return;
+            await pause(50);
+          }
+          assert.fail('global settings footer did not render');
+        };
+        await openRail();
+        assert.ok(await evaluate(`(() => {
+          const footer = ${footerControl}.getBoundingClientRect();
+          const links = document.querySelector(${JSON.stringify(rail + ` nav[aria-label="${projectRail ? '项目' : '全局'}导航"]`)});
+          return footer.top >= links.getBoundingClientRect().bottom && footer.bottom <= innerHeight;
+        })()`), 'settings stays below the scrolling links and within the rail');
+        if (projectRail) {
+          assert.ok(await evaluate(`(() => {
+            const home = ${footerButton('a[href="/g/"]')}?.getBoundingClientRect();
+            const trigger = ${menuTrigger}.getBoundingClientRect();
+            return home?.width > 0 && home.top === trigger.top && home.right <= trigger.left
+              && !(${settings}) && !(${light});
+          })()`), 'project footer hides settings and theme until the menu opens');
+          await pointerClick(menuTrigger);
+          assert.ok(await evaluate(`(${settings})?.getBoundingClientRect().bottom <= ${menuTrigger}.getBoundingClientRect().top`), 'project menu opens above the footer');
+        }
+        assert.ok(await evaluate(`document.documentElement.classList.contains('dark') && Boolean(${light})`), 'the default theme is dark');
+        if (projectRail) await pointerClick(light);
+        else await evaluate(`${light}.click()`);
+        assert.ok(await evaluate(`!document.documentElement.classList.contains('dark') && (${projectRail ? `${menuTrigger}.getAttribute('aria-expanded') === 'false'` : `Boolean(${dark})`})`), 'theme switches in place');
+        const beforeReload = await evaluate('performance.timeOrigin');
+        await call('Page.reload', { ignoreCache: true });
+        for (let i = 0; i < 60; i++) {
+          if (await evaluate(`performance.timeOrigin !== ${beforeReload} && Boolean(document.querySelector('button[aria-label="打开导航"]'))`)) break;
+          await pause(50);
+        }
+        await openRail();
+        if (projectRail) {
+          await evaluate(`(() => {
+            const trigger = ${menuTrigger};
+            trigger.focus();
+            trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          })()`);
+        }
+        assert.ok(await evaluate(`Boolean(${dark}) && getComputedStyle(document.documentElement).colorScheme === 'light'`), 'light theme survives reload');
+        if (!projectRail) {
+          await evaluate(`${dark}.click()`);
+          assert.ok(await evaluate(`document.documentElement.classList.contains('dark') && Boolean(${light})`), 'dark theme can be restored');
+        }
+        if (projectRail) await pointerClick(settings);
+        else await evaluate(`${settings}.click()`);
+        let settingsReady = false;
+        for (let i = 0; i < 60 && !settingsReady; i++) {
+          settingsReady = await evaluate(`document.body.innerText.includes(${JSON.stringify(PAGES.settings.expected)})`);
+          if (!settingsReady) await pause(50);
+        }
+        assert.ok(settingsReady, 'settings content renders after navigation from the footer');
+        assert.ok(await evaluate(`location.pathname === '/g/' && location.search === '?view=settings'`), 'footer opens global settings');
+        if (mobile) {
+          assert.ok(await evaluate(`!document.querySelector('[role="dialog"][data-state="open"]')`), 'settings closes the mobile drawer');
+        } else {
+          assert.ok(await evaluate(`document.querySelector('aside[aria-label="全局控制台导航"] nav[aria-label="控制台设置"] button')?.getAttribute('aria-current') === 'page'`), 'footer marks settings as the current page');
+        }
+        if (projectRail) {
+          assert.ok(await evaluate(`!document.documentElement.classList.contains('dark')`), 'theme survives the move from project to global settings');
+          await evaluate(`localStorage.removeItem('aspect-theme')`);
+        }
+        assert.deepEqual(errors, []);
+      }
+      if (exportGraphArg && id === 'graph') {
+        // The original download link gave no feedback on HTTP errors and did
+        // not distinguish a full export from the filtered canvas in the UI.
+        const downloadPath = fs.mkdtempSync(path.join(out, 'download-'));
+        await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath });
+        async function clickExport() {
+          if (width < 768) {
+            await evaluate(`document.querySelector('button[aria-label="更多图谱操作"]')
+              .dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))`);
+            await pause(100);
+          }
+          assert.ok(await evaluate(`(() => {
+            const item = ${width} < 768
+              ? Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent.includes('导出全图'))
+              : document.querySelector('button[aria-label="导出全图"]');
+            if (!item) return false;
+            item.click();
+            return true;
+          })()`), 'export remains accessible from the graph header');
+        }
+        await clickExport();
+        await pause(200);
+        assert.ok(await evaluate(`document.querySelector('[role="alert"].saker-graph-export-notice')
+          ?.textContent.includes('示例快照暂不可读')`), 'export reports the server error inside the graph');
+        await clickExport();
+        const downloaded = path.join(downloadPath, 'saker-fixture-graph-v1.json');
+        for (let i = 0; i < 60 && !fs.existsSync(downloaded); i++) await pause(75);
+        assert.ok(fs.existsSync(downloaded), 'retry downloads the named JSON file');
+        assert.deepEqual(JSON.parse(fs.readFileSync(downloaded, 'utf8')).edges, fixtureGraph.edges);
+        assert.deepEqual(exportRequests, [{ method: 'GET', search: '' }, { method: 'GET', search: '' }],
+          'filters, time cutoff and path selection do not change the export request');
+        assert.ok(await evaluate(`document.querySelector('[role="status"].saker-graph-export-notice')
+          ?.textContent.includes('saker-fixture-graph-v1.json')`), 'export confirms the downloaded filename');
+      }
+      if (id === 'overview' && pendingArg && !realCountsArg && !clickArg) {
+        // Three newer rows used to fill the preview and hide both handoffs.
+        // Open the second request to catch navigation to the list or the wrong item.
+        assert.ok(await evaluate(`(() => {
+          const inbox = document.querySelector('[data-testid="overview-pending"]');
+          const toggle = inbox.querySelector('button[aria-expanded="false"]');
+          if (!toggle?.textContent.includes('展开其余 2 条待办')) return false;
+          toggle.click();
+          return true;
+        })()`), 'the remaining inbox rows can be expanded');
+        assert.ok(await evaluate(`(() => {
+          const inbox = document.querySelector('[data-testid="overview-pending"]');
+          const toggle = inbox.querySelector('button[aria-expanded="true"]');
+          if (!inbox.textContent.includes('运行 r_verify 有交接告警') || !toggle) return false;
+          toggle.click();
+          return true;
+        })()`), 'expanded inbox shows the remaining warning and can collapse again');
+        const clicked = await evaluate(`(() => {
+          const button = document.querySelector('button[aria-label="处理请求：确认示例环境入口"]');
+          const inbox = document.querySelector('[data-testid="overview-pending"]');
+          const metrics = document.querySelector('[aria-label="关键指标"]');
+          if (!button || !(inbox.compareDocumentPosition(metrics) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+          button.click();
+          return true;
+        })()`);
+        assert.ok(clicked, 'the handoff action is visible above metrics even with newer inbox rows');
+        let focused = false;
+        for (let i = 0; i < 100 && !focused; i++) {
+          focused = await evaluate(`new URLSearchParams(location.search).get('handoff') === 'ow_fixture_2'
+            && document.activeElement.id === 'focused-handoff'
+            && document.activeElement.innerText.includes('入口清单里有两个地址无法连通')`);
+          if (!focused) await pause(75);
+        }
+        assert.ok(focused, 'handling a handoff focuses the matching request and receipt form');
+        assert.deepEqual(errors, []);
+      }
+      if (fullCanvas) {
+        await evaluate(`Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '看全图').click()`);
+        await pause(100);
+        assert.equal(await evaluate(`document.querySelector('[data-testid="graph-canvas"]').getAttribute('aria-label')`),
+          fullCanvas, 'leaving the path restores the full canvas and its selection');
+      }
     }
     console.log(JSON.stringify({ passed: true, screenshots: captured, synthetic: true, runtimeErrors: errors }));
   } finally {

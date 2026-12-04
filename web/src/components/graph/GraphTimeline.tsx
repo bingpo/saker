@@ -41,6 +41,8 @@ export interface GraphTimelineProps {
   stripRef?: Ref<HTMLDivElement>
   onCursor: (cursor: number | null) => void
   playing: boolean
+  speed: number
+  onCycleSpeed: () => void
   onTogglePlay: () => void
   /** Why the axis cannot move (no timestamps, or a single row). */
   disabledReason?: string
@@ -64,6 +66,8 @@ export function GraphTimeline({
   stripRef,
   onCursor,
   playing,
+  speed,
+  onCycleSpeed,
   onTogglePlay,
   disabledReason,
 }: GraphTimelineProps) {
@@ -91,7 +95,7 @@ export function GraphTimeline({
       }}
     >
       <div className="saker-graph-timeline-heading flex min-w-0 items-center gap-2.5">
-        <Clock className="size-4 shrink-0 text-info" aria-hidden="true" />
+        <Clock className="saker-graph-timeline-icon size-4 shrink-0 text-info" aria-hidden="true" />
         <span className="shrink-0 text-ui font-semibold text-ink">时间轴</span>
         {usable && (
           <span className="saker-nums whitespace-nowrap rounded-md bg-surface-2 px-2 py-1 font-mono text-caption text-ink">
@@ -117,6 +121,16 @@ export function GraphTimeline({
               onClick={onTogglePlay}
             >
               {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="saker-nums px-2"
+              aria-label={`当前播放速度 ${speed} 倍，切换速度`}
+              title="切换播放速度：1×、2×、4×"
+              onClick={onCycleSpeed}
+            >
+              {speed}×
             </Button>
             <Button
               size="sm"

@@ -14,6 +14,7 @@
 // 订阅者随相机变化重渲染，图谱根组件不因平移/缩放而重渲染。点击或拖动把屏幕
 // 坐标换算回世界坐标交给 onCenter（GraphPanel 接 canvas.centerOn）。
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { isRevealed, type TimelineGate } from '@/graph/timeline'
 import type { EdgeKind, GraphModel, GraphNode } from '@/graph/model'
 import { DEFAULT_GRAPH_PALETTE, type GraphPalette } from '@/graph/palette'
 import { edgeStyle, halfExtentX, nodeColor } from '@/graph/render'
@@ -218,6 +219,7 @@ export function GraphMinimap({
   onFit,
   live = false,
   matches = null,
+  timeGate,
   defaultSide = MINI_LONG,
   palette = DEFAULT_GRAPH_PALETTE,
 }: {
@@ -230,6 +232,7 @@ export function GraphMinimap({
   live?: boolean
   /** 搜索命中的节点 id：在缩略图上圈出来，整图范围也能看到命中位置。 */
   matches?: ReadonlySet<string> | null
+  timeGate?: TimelineGate | null
   defaultSide?: number
   palette?: GraphPalette
 }) {
@@ -353,6 +356,7 @@ export function GraphMinimap({
     // 1. 关系骨架：只有小图才画边；大图的边见 edges memo，全部跳过。
     ctx.lineWidth = 0.7
     for (const e of current.edges) {
+      if (!isRevealed(timeGate, e.source.id) || !isRevealed(timeGate, e.target.id)) continue
       ctx.globalAlpha = e.alpha * 0.55
       ctx.strokeStyle = e.color
       ctx.beginPath()
@@ -368,10 +372,12 @@ export function GraphMinimap({
       ctx.globalAlpha = 0.42
       ctx.fillStyle = palette.colors.ink3
       for (const n of current.dust) {
+        if (!isRevealed(timeGate, n.id)) continue
         ctx.fillRect(xOf(n.x) - 0.7, yOf(n.y) - 0.7, 1.4, 1.4)
       }
     } else {
       for (const n of current.dust) {
+        if (!isRevealed(timeGate, n.id)) continue
         ctx.globalAlpha = n.type === 'ghost' ? 0.6 : 0.9
         ctx.fillStyle = nodeColor(n, palette)
         ctx.fillRect(xOf(n.x) - 1, yOf(n.y) - 1, 2, 2)
@@ -382,6 +388,7 @@ export function GraphMinimap({
     //    跑、待处理或失败的意图保持高对比：既看得到意图的分布，又不会被一片完成
     //    状态的色块淹没；小图信息量小，全部保留完整状态色。
     for (const n of current.marks) {
+      if (!isRevealed(timeGate, n.id)) continue
       const x = xOf(n.x)
       const y = yOf(n.y)
       const quiet = n.status === 'done' || n.status === 'parked'
@@ -448,6 +455,7 @@ export function GraphMinimap({
       ctx.lineWidth = 1
       ctx.strokeStyle = palette.rings.match
       for (const n of current.matched) {
+        if (!isRevealed(timeGate, n.id)) continue
         ctx.beginPath()
         ctx.arc(xOf(n.x), yOf(n.y), 3.2, 0, TAU)
         ctx.stroke()
@@ -455,7 +463,7 @@ export function GraphMinimap({
     }
     if (current.hovered) {
       const n = current.model.byId.get(current.hovered)
-      if (n) {
+      if (n && isRevealed(timeGate, n.id)) {
         ctx.lineWidth = 1.2
         ctx.strokeStyle = palette.rings.selection
         ctx.beginPath()
@@ -465,6 +473,7 @@ export function GraphMinimap({
     }
     if (current.live) {
       for (const n of current.active) {
+        if (!isRevealed(timeGate, n.id)) continue
         const pulse = current.motion ? (Math.sin(now / 520) + 1) / 2 : 0.55
         const color = nodeColor(n, palette)
         ctx.globalAlpha = 0.28 + pulse * 0.45
@@ -489,7 +498,7 @@ export function GraphMinimap({
   // 关掉实时或系统减少动态效果时必须补画一帧，否则上一帧的呼吸环会留在画布上。
   useEffect(() => {
     drawRef.current(typeof performance !== 'undefined' ? performance.now() : 0)
-  }, [bounds, model, view, live, motion, hovered, matches, palette])
+  }, [bounds, model, view, live, motion, hovered, matches, palette, timeGate])
 
   // prefers-reduced-motion 是无障碍设置：环仍画出来，但不再转动。
   useEffect(() => {

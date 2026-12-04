@@ -181,8 +181,8 @@ func TestReportSnapshotDigestAndValidationShareOneFrozenMoment(t *testing.T) {
 	if meta.Status != StatusReady {
 		t.Fatalf("report status = %q, want ready; checks = %+v", meta.Status, meta.Checks)
 	}
-	if len(meta.Checks) != 4 {
-		t.Fatalf("checks = %+v, want the four evidence-integrity rules", meta.Checks)
+	if len(meta.Checks) != 6 {
+		t.Fatalf("checks = %+v, want six report checks", meta.Checks)
 	}
 	for _, c := range meta.Checks {
 		if !c.OK {
@@ -191,6 +191,39 @@ func TestReportSnapshotDigestAndValidationShareOneFrozenMoment(t *testing.T) {
 	}
 	if _, err := os.ReadFile(filepath.Join(g.Dir(meta.ID), ChecksFile)); err != nil {
 		t.Fatalf("checks.json not written: %v", err)
+	}
+}
+
+// The report list used to count source facts as findings even when the writer
+// produced fewer rows. The completed artifact supplies the delivered count.
+func TestReportCountsMergedFindingOnce(t *testing.T) {
+	st, root, first, ev := reportRunFixture(t)
+	second, err := st.AddFact(model.Fact{
+		IntentID: first.IntentID, Kind: "vuln", Title: "同一问题的第二次观察", EvidenceIDs: []string{ev.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := EvidenceDir + "/" + ev.ID + "-proof.txt"
+	ex := &hookExec{run: func(_ context.Context, req executor.Request, _ func(executor.Event)) (executor.Result, error) {
+		writeCompleteReport(t, req.WorkDir, first.ID, proof)
+		rows, err := ReadFindings(req.WorkDir)
+		if err != nil {
+			return executor.Result{}, err
+		}
+		rows[0].Merged = []FindingCitation{{
+			Fact: second.ID, FactClaimVersion: second.ClaimVersion, Evidence: []string{proof},
+		}}
+		writeFindings(t, req.WorkDir, string(mustJSON(t, rows)))
+		return executor.Result{}, nil
+	}}
+	meta, err := (&Generator{Store: st, Exec: ex, CaseRoot: root}).Generate(context.Background())
+	if err != nil || meta.Status != StatusReady || meta.Findings != 1 {
+		t.Fatalf("merged report = %+v, err = %v, want one deliverable finding", meta, err)
+	}
+	run, ok := st.GetRun(meta.RunID)
+	if !ok || run.Purpose != "report" || run.Status != model.RunDone {
+		t.Fatalf("report run = %+v, want completed report run", run)
 	}
 }
 

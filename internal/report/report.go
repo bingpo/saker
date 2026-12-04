@@ -46,11 +46,8 @@ const (
 	StatusStale      = "stale"
 )
 
-// Finding is one line of findings.json: the machine-readable half of a report.
-// A report carries only the conclusion's description, how to reproduce it, the
-// evidence files it cites and the review record for the assertion it describes.
-// There is no report-side verdict and no grade: those were the report inventing a
-// state the ledger does not have.
+// Finding is one report entry. Its primary citation uses the original fields
+// so reports written before grouping still decode.
 type Finding struct {
 	Fact string `json:"fact"`
 	// FactClaimVersion is the claim version the row was written against. It
@@ -68,6 +65,22 @@ type Finding struct {
 	// and grade); those keys are ignored on read, and the new fields render with
 	// fallbacks.
 	Review *ReviewRecord `json:"review,omitempty"`
+	// Merged lists additional assertions summarized by this finding.
+	Merged []FindingCitation `json:"merged,omitempty"`
+}
+
+type FindingCitation struct {
+	Fact             string        `json:"fact"`
+	FactClaimVersion uint64        `json:"fact_claim_version,omitempty"`
+	Evidence         []string      `json:"evidence"`
+	Review           *ReviewRecord `json:"review,omitempty"`
+}
+
+// Citations includes the primary assertion used by existing reports.
+func (f Finding) Citations() []FindingCitation {
+	return append([]FindingCitation{{
+		Fact: f.Fact, FactClaimVersion: f.FactClaimVersion, Evidence: f.Evidence, Review: f.Review,
+	}}, f.Merged...)
 }
 
 // ReviewRecord is one review of the assertion a finding row describes. It is a
@@ -107,13 +120,13 @@ type Meta struct {
 
 // Generator owns one report run at a time.
 type Generator struct {
-	ScopeFor   func() string
-	Admit      func(context.Context) (func(), error)
-	Store      *store.Store
-	Exec       executor.Executor
-	CaseRoot   string
-	Scope      string
-	Timeout    time.Duration
+	ScopeFor func() string
+	Admit    func(context.Context) (func(), error)
+	Store    *store.Store
+	Exec     executor.Executor
+	CaseRoot string
+	Scope    string
+	Timeout  time.Duration
 	// Node is where the report is written; empty means the executor's default.
 	Node string
 	// NodeFor overrides Node at generation time. The report is a documentation
@@ -293,7 +306,6 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 		CreatedAt:    time.Now(),
 		SourceDigest: board.ContentDigest(board.BuildFromDB(db, 20)),
 		ScopeDigest:  ScopeDigest(scope),
-		Findings:     len(facts),
 		RunID:        run.ID,
 	}
 	if err := writeMeta(dir, meta); err != nil {
@@ -411,7 +423,9 @@ func (g *Generator) generate(ctx context.Context, run model.Run) (Meta, error) {
 		recordRun(status, reason)
 		return Meta{}, fmt.Errorf("报告生成未成功结束：%s", reason)
 	}
-	checks := Validate(dir, db)
+	findings, findingsErr := readFindings(dir)
+	checks := validateFindings(dir, db, findings, findingsErr)
+	meta.Findings = len(findings)
 	meta.Checks = checks
 	meta.FinishedAt = &now
 	meta.Status = StatusReady
@@ -552,7 +566,7 @@ type factView struct {
 	Title        string   `json:"title"`
 	Summary      string   `json:"summary"`
 	Doc          string   `json:"doc,omitempty"`
-	Surface      string   `json:"surface,omitempty"`
+	EntityRef    string   `json:"entity_ref,omitempty"`
 	Evidence     []string `json:"evidence"`
 	// Review is the review record bound to the current assertion. The report
 	// attaches it as-is; it is not a ledger state.
@@ -597,7 +611,7 @@ func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope 
 	for _, f := range reportable(db.Facts) {
 		v := factView{
 			ID: f.ID, ClaimVersion: f.ClaimVersion, Kind: f.Kind, Title: f.Title, Summary: f.Summary,
-			Doc: f.Doc, Evidence: evidence[f.ID], Refs: f.Refs,
+			Doc: f.Doc, EntityRef: f.EntityRef, Evidence: evidence[f.ID], Refs: f.Refs,
 		}
 		if r, ok := model.LatestReviewForClaim(f, reviews[f.ID]); ok {
 			v.Review = viewOf(r)

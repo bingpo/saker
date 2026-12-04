@@ -1,7 +1,26 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Menu } from 'lucide-react'
-import { Button, Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from '@cyber/ui'
+import { useTheme } from '@cyber/theme'
+import { Button, Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger, ThemeToggle } from '@cyber/ui'
 import { Brand } from './Brand'
+
+export function ConsoleRailPreferences({ children }: { children: ReactNode }) {
+  const { isDark, toggle } = useTheme()
+  return (
+    <div className="flex items-center gap-2">
+      <nav aria-label="控制台设置" className="min-w-0 flex-1">
+        {children}
+      </nav>
+      <ThemeToggle
+        isDark={isDark}
+        onToggle={toggle}
+        toLightLabel="切换到浅色"
+        toDarkLabel="切换到深色"
+        className="size-10 rounded-lg border border-hairline bg-surface-2 hover:bg-surface-3"
+      />
+    </div>
+  )
+}
 
 /** The shell's first tab stop: jump past the rail and its repeated navigation
  *  into the page's <main> landmark (Page renders it with `tabIndex={-1}`). */

@@ -23,24 +23,32 @@ import {
   BookMarked,
   BrainCircuit,
   Bug,
+  ChevronUp,
   FileText,
   Gauge,
-  Globe,
   LayoutDashboard,
   MessagesSquare,
+  Moon,
   Paperclip,
   Pause,
   Play,
   Plus,
   ScrollText,
   Server,
+  Settings,
   ShieldCheck,
+  Sun,
   Target,
   Waypoints,
 } from 'lucide-react'
+import { useTheme } from '@cyber/theme'
 import {
   Badge,
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -210,7 +218,7 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
 // authorization request (Access), a stale goal receipt (状态) and one fact's
 // claim/review/evidence panel (图谱). All are the same param-on-existing-view
 // pattern as `run`/`intent` — no new route.
-const RECORD_KEYS = ['run', 'run_group', 'intent', 'vuln', 'call', 'session', 'id', 'goal', 'fact', 'report', 'participant'] as const
+const RECORD_KEYS = ['run', 'run_group', 'intent', 'vuln', 'call', 'session', 'id', 'handoff', 'goal', 'fact', 'report', 'participant'] as const
 type RecordKey = (typeof RECORD_KEYS)[number]
 
 const RECORD_OWNERS: Record<RecordKey, ViewID> = {
@@ -224,6 +232,7 @@ const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   session: 'runs',
   // One authorization request, opened on the page that owns access decisions.
   id: 'access',
+  handoff: 'access',
   // One goal's receipt, opened on the 状态 page.
   goal: 'state',
   // One fact's claim version, reviews and original evidence, opened on the map.
@@ -341,6 +350,44 @@ interface Props {
   boardState: AsyncState<BoardResponse>
   loadError?: string
   onRefresh: () => void
+}
+
+function ProjectConsoleLinks() {
+  const { isDark, toggle } = useTheme()
+  const ThemeIcon = isDark ? Sun : Moon
+
+  return (
+    <div className="flex items-center rounded-lg border border-hairline bg-surface-2">
+      <Button asChild variant="ghost" className="h-10 flex-1 justify-start rounded-r-none px-3">
+        <a href="/g/">全局控制台</a>
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-10 shrink-0 rounded-l-none border-l border-hairline data-[state=open]:bg-surface-3"
+            aria-label="控制台选项"
+            title="控制台选项"
+          >
+            <ChevronUp aria-hidden="true" className="size-4" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="top" align="end" sideOffset={8} className="z-[60]">
+          <DropdownMenuItem asChild>
+            <a href="/g/?view=settings">
+              <Settings aria-hidden="true" className="size-4" />
+              全局设置
+            </a>
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={toggle}>
+            <ThemeIcon aria-hidden="true" className="size-4" />
+            {isDark ? '切换到浅色' : '切换到深色'}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  )
 }
 
 export function GraphView({ current, projects, board, boardState, onRefresh, loadError }: Props) {
@@ -524,7 +571,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
       // the panel later must not re-open an approval the operator already read.
       // `fact` is the same: a report/premise link names one record to read now,
       // and a remembered `?fact=` would reopen it after the operator moved on.
-      if (key === 'call' || key === 'session' || key === 'fact') continue
+      if (key === 'call' || key === 'session' || key === 'fact' || key === 'handoff') continue
       // A link from the graph filters this visit. The communication rail still
       // opens the whole conversation when coming from another page.
       if (key === 'participant' && returning) continue
@@ -585,7 +632,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
 
   /** Cross-page link: one authorization request on the access page (`?id=`). */
   function openAuthorization(requestID: string) {
-    openView('access', { params: { id: requestID } })
+    openView('access', { params: { id: requestID, handoff: undefined } })
   }
 
   /** Cross-page link: one goal's receipt on the 状态 page (`?goal=`). */
@@ -677,11 +724,8 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         onRefresh={refresh}
         onNavigate={selectView}
         onOpenNode={openGraphNode}
-        // A todo row opens the record it names, not just the page that hosts
-        // records: `?intent=` is the direction's own detail, `?run=` its event
-        // stream. The overview card keeps the view-level link for anything that
-        // has no record URL.
         onOpenIntent={openIntent}
+        onOpenHandoff={(id) => openView('access', { params: { handoff: id, id: undefined } })}
         onOpenRun={openRun}
         onOpenAuthorization={openAuthorization}
         onOpenGoal={openGoal}
@@ -927,16 +971,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         footer={
           <div className="space-y-1.5">
             <FreshnessPill state={boardState} intervalMs={5000} label="项目数据" />
-            <Button
-              size="sm"
-              variant="ghost"
-              className="w-full justify-start gap-2 text-ink-2"
-              onClick={() => window.location.assign('/g/')}
-              title="项目、全局漏洞库、POC 库与模型设置"
-            >
-              <Globe className="h-4 w-4 text-ink-3" />
-              全局控制台
-            </Button>
+            <ProjectConsoleLinks />
           </div>
         }
       >

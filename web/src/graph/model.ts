@@ -809,19 +809,30 @@ export function buildGraph(
     child.y = parent.y + 58 * (index + 1)
   }
 
-  let maxDepth = 0
-  for (const n of nodes) maxDepth = Math.max(maxDepth, n.depth)
+  return indexGraph(nodes, edges, byId, stepByIntent, new Map(facts.map((f) => [f.id, f])))
+}
 
-  // Indexes the view layer reuses instead of rescanning nodes/edges for every
-  // lookup: selection, inspector, fact detail and neighbourhood focus.
+export function indexGraph(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  byId = new Map(nodes.map((node) => [node.id, node])),
+  stepByIntent = new Map(nodes.flatMap((node) =>
+    node.type === 'step' && node.meta?.intent ? [[node.meta.intent.id, node] as const] : [])),
+  factsById = new Map(nodes.flatMap((node) => node.meta?.fact ? [[node.meta.fact.id, node.meta.fact] as const] : [])),
+): GraphModel {
   const edgesById = new Map(edges.map((e) => [e.id, e]))
-  const factsById = new Map(facts.map((f) => [f.id, f]))
   const incoming = new Map<string, string[]>()
   const outgoing = new Map<string, string[]>()
+  let maxDepth = 0
+  for (const node of nodes) maxDepth = Math.max(maxDepth, node.depth)
   for (const e of edges) {
     if (!byId.has(e.source) || !byId.has(e.target)) continue
-    outgoing.set(e.source, [...(outgoing.get(e.source) ?? []), e.target])
-    incoming.set(e.target, [...(incoming.get(e.target) ?? []), e.source])
+    const targets = outgoing.get(e.source)
+    if (targets) targets.push(e.target)
+    else outgoing.set(e.source, [e.target])
+    const sources = incoming.get(e.target)
+    if (sources) sources.push(e.source)
+    else incoming.set(e.target, [e.source])
   }
   return { nodes, edges, byId, maxDepth, edgesById, stepByIntent, factsById, incoming, outgoing }
 }
@@ -938,21 +949,33 @@ function chainOrder(a: GraphNode, b: GraphNode): number {
 function chainDepth(adj: Map<string, string[]>, byId: Map<string, GraphNode>) {
   const memo = new Map<string, number>()
   const visiting = new Set<string>()
-  const walk = (id: string): number => {
+  return (id: string): number => {
     const hit = memo.get(id)
     if (hit !== undefined) return hit
-    if (visiting.has(id)) return 0
+    const stack = [{ id, children: adj.get(id) ?? [], index: 0, best: 0 }]
     visiting.add(id)
-    let best = 0
-    for (const next of adj.get(id) ?? []) {
-      if (!byId.has(next)) continue
-      best = Math.max(best, 1 + walk(next))
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      if (frame.index >= frame.children.length) {
+        visiting.delete(frame.id)
+        memo.set(frame.id, frame.best)
+        stack.pop()
+        const parent = stack.at(-1)
+        if (parent) parent.best = Math.max(parent.best, 1 + frame.best)
+        continue
+      }
+      const child = frame.children[frame.index++]
+      if (!byId.has(child)) continue
+      const known = memo.get(child)
+      if (known !== undefined || visiting.has(child)) {
+        frame.best = Math.max(frame.best, 1 + (known ?? 0))
+        continue
+      }
+      visiting.add(child)
+      stack.push({ id: child, children: adj.get(child) ?? [], index: 0, best: 0 })
     }
-    visiting.delete(id)
-    memo.set(id, best)
-    return best
+    return memo.get(id)!
   }
-  return walk
 }
 
 /** The neighbour that continues the longest chain; ties go to the newer row. */
@@ -1011,9 +1034,10 @@ export function mainPath(
     const next = deepestNext(cur, up, byId, depthUp)
     if (!next || seen.has(next)) break
     seen.add(next)
-    path.unshift(next)
+    path.push(next)
     cur = next
   }
+  path.reverse()
   cur = seed
   for (;;) {
     const next: string | null = deepestNext(cur, down, byId, depthDown)

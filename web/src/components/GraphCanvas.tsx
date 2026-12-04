@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useRef } from 'react'
 import { edgeFocus, edgeKindLabel, focusTarget, type GraphEdge, type GraphModel, type GraphNode } from '@/graph/model'
 import { chainView } from '@/graph/chain'
+import { isRevealed, type TimelineGate } from '@/graph/timeline'
 import {
   ForceSim,
   createMoveCoalescer,
@@ -88,6 +89,7 @@ interface Props {
   showLabels: boolean
   /** Force map or left-to-right penetration layers. */
   layout: LayoutMode
+  pathMode?: boolean
   /** Drawing-only: draw the derived 发起边 provenance lines. */
   /** Drawing-only: draw the native-subagent satellites on step pills. */
   showHelpers?: boolean
@@ -117,7 +119,7 @@ interface Props {
 
   /** Time axis gate (graph/timeline.ts): rows ranked beyond the cursor are not
    *  drawn. Null = the axis is at "latest" (everything revealed). */
-  timeGate?: { rank: ReadonlyMap<string, number>; cursor: number } | null
+  timeGate?: TimelineGate | null
   /**
    * 悬停预览（默认开，工具条上的开关用来关掉）。开：指针碰到节点/线就高亮并弹右侧
    * 卡片，与点击用同一套集合（graph/chain.ts 的整条主干 + 一跳旁支）；关：指针移动
@@ -170,7 +172,7 @@ const NO_DRAG: DragState = { mode: null, sx: 0, sy: 0, cx: 0, cy: 0, moved: fals
  * so the frame loop always paints the current selection.
  */
 export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas(
-  { model, palette, selected, matches, activeMatch = null, showLabels, layout, cameraKey, ready = true, timeGate, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
+  { model, palette, selected, matches, activeMatch = null, showLabels, layout, pathMode = false, cameraKey, ready = true, timeGate, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
   ref,
 ) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
@@ -253,6 +255,10 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   // from the deterministic layout, so a drop has to be re-applied to each new
   // sim. Only 重新布局 (or a layout switch) clears it.
   const manualRef = useRef(new Map<string, { x: number; y: number }>())
+  const pathManualRef = useRef(new Map<string, { x: number; y: number }>())
+  const appliedPath = useRef(pathMode)
+  const fullCamera = useRef<Camera | null>(null)
+  const manualPositions = pathMode ? pathManualRef : manualRef
   const stateRef = useRef({ palette, selected, matches, activeMatch, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim })
   stateRef.current = { palette, selected, matches, activeMatch, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim }
   // The 发起边 drawing switch filters sim.edges (so paint AND hit-testing agree),
@@ -314,10 +320,20 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   // them: the new anchors are the layout.
   useEffect(() => {
     const prev = simRef.current
-    const prevNodes = prev && prev.mode === layout ? prev.nodes : null
+    const scopeChanged = appliedPath.current !== pathMode
+    if (scopeChanged && pathMode) {
+      if (saveDirtyRef.current) saveCamera()
+      fullCamera.current = { ...camRef.current }
+    } else if (scopeChanged && fullCamera.current) {
+      camRef.current = fullCamera.current
+      fullCamera.current = null
+    }
+    appliedPath.current = pathMode
+    const prevNodes = prev && prev.mode === layout && !scopeChanged ? prev.nodes : null
     // Picking another layout is an explicit re-lay: manual drops belong to the
     // picture they were made on, not to the new one.
-    if (prev && prev.mode !== layout) manualRef.current.clear()
+    if (scopeChanged) pathManualRef.current.clear()
+    else if (prev && prev.mode !== layout) manualPositions.current.clear()
     measureNodes(model)
     // The chain-tree view derives every x/y from the model (placeLayered), so a
     // poll has to rebuild its anchors instead of pinning yesterday's coordinates
@@ -328,8 +344,12 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     if (prevNodes && layout === 'force') {
       for (const n of prevNodes) kept.set(n.id, { x: n.x, y: n.y })
     }
-    const sim = new ForceSim(model, { mode: layout })
-    sim.edges = model.edges
+    const sim = new ForceSim(model, {
+      mode: layout,
+      pathMode,
+      previousLayered: layout === 'layered' && prevNodes ? prev ?? undefined : undefined,
+      animate: motionRef.current,
+    })
     if (kept.size > 0) {
       for (const n of sim.nodes) {
         const old = kept.get(n.id)
@@ -344,7 +364,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     // A poll rebuilds the chain tree from scratch; put the operator's drops back
     // on top of it so a refresh does not silently undo their arrangement.
     if (layout === 'layered') {
-      for (const [id, at] of manualRef.current) {
+      for (const [id, at] of manualPositions.current) {
         if (model.byId.has(id)) sim.holdAt(id, at.x, at.y)
       }
     }
@@ -360,7 +380,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     const next = new Map<string, number>()
     let rippleUntil = 0
     for (const n of model.nodes) {
-      const at = prev ? seen.get(n.id) ?? now : 0
+      const at = prev && !scopeChanged ? seen.get(n.id) ?? now : 0
       next.set(n.id, at)
       if (at > 0 && at + RIPPLE_MS > rippleUntil) rippleUntil = at + RIPPLE_MS
     }
@@ -386,11 +406,8 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     // a warm, and everything that survives keeps the position the model carried
     // over (lib/graph-model-cache.ts carryNodePositions).
     const highlightOnly = prior !== null && added === 0
-    if (layout === 'layered' || highlightOnly) {
-      // The chain tree is deterministic, and a poll that added nothing must not
-      // animate a settled picture. warmTicks() also returns 0 for that case.
-      sim.alpha = 0
-    } else {
+    if (layout === 'force' && highlightOnly) sim.alpha = 0
+    else if (layout === 'force') {
       const warm = warmTicks(prev, model, layout)
       if (warm <= 0) sim.alpha = 0
       else warmWithin(sim, { maxTicks: warm })
@@ -409,7 +426,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     start()
     requestPublish()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, layout])
+  }, [model, layout, pathMode])
 
   // A queued hover test must not fire after the canvas is gone, and the frame
   // loop/paint publishes must not outlive it either.
@@ -580,7 +597,14 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     // on a settled canvas.
     if (focusFadeUntilRef.current > performance.now()) start()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [palette, selected, matches, activeMatch, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, coldDim])
+  }, [palette, selected, matches, activeMatch, showLabels, showHelpers, hoverPreview, rightInset, leftInset, coldDim])
+
+  // Several scrub events can arrive before a screen refresh. Paint the latest
+  // cutoff once; an already-running canvas loop will pick it up on its own.
+  useEffect(() => {
+    if (!rafRef.current) schedulePaint()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeGate])
 
   /** One coalesced size measurement per frame (see the resize effect). */
   function scheduleSizeSync() {
@@ -826,6 +850,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
       appear: appearRef.current,
       bands: sim.depthBands,
       settled,
+      pathMode: appliedPath.current,
       keyboardFocus: keyboardFocusRef.current,
       showHelpers: state.showHelpers,
       timeGate: state.timeGate,
@@ -1061,7 +1086,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   function saveCamera() {
     // Nothing to remember until this canvas has an opening camera: before that
     // camRef is still the placeholder and a leave-before-data would freeze it.
-    if (!cameraKey || !centeredRef.current) return
+    if (appliedPath.current || !cameraKey || !centeredRef.current) return
     saveDirtyRef.current = false
     try {
       window.localStorage.setItem(cameraKey, JSON.stringify(camRef.current))
@@ -1072,7 +1097,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
 
   /** Wheel and resize fire many times per second; write once they pause. */
   function saveCameraSoon() {
-    if (!cameraKey || !centeredRef.current) return
+    if (appliedPath.current || !cameraKey || !centeredRef.current) return
     saveDirtyRef.current = true
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
     saveTimerRef.current = window.setTimeout(() => {
@@ -1154,7 +1179,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     relayout: () => {
       // Explicit 重新布局: the operator asks for the computed tree again, so the
       // manual drops are discarded rather than springs that now point at them.
-      manualRef.current.clear()
+      manualPositions.current.clear()
       simRef.current?.relayout()
       invalidateIndex()
       start()
@@ -1254,8 +1279,9 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     // While the layout is at rest the grid is valid; while it runs or a node is
     // dragged the positions move every frame, so scanning is cheaper than
     // rebuilding an index that would be stale by the next pointer sample.
-    if (isSettled()) return ensureIndex(sim).pickAt(p.x, p.y, pad, edgeTolerance())
-    return pickLinear(sim.nodes, sim.edges, indexOf(sim), p.x, p.y, pad, edgeTolerance(), sim.mode === 'layered')
+    const gate = stateRef.current.timeGate
+    if (isSettled()) return ensureIndex(sim).pickAt(p.x, p.y, pad, edgeTolerance(), gate)
+    return pickLinear(sim.nodes, sim.edges, indexOf(sim), p.x, p.y, pad, edgeTolerance(), sim.mode === 'layered', gate)
   }
 
   /** Nearest selectable/hoverable edge, sampled on the same curve the renderer draws. */
@@ -1263,8 +1289,9 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     const sim = simRef.current
     if (!sim) return null
     const p = toWorld(clientX, clientY)
-    if (isSettled()) return ensureIndex(sim).edgeAt(p.x, p.y, edgeTolerance())
-    return edgeHitTest(sim.edges, indexOf(sim), p.x, p.y, edgeTolerance(), sim.mode === 'layered')
+    const gate = stateRef.current.timeGate
+    if (isSettled()) return ensureIndex(sim).edgeAt(p.x, p.y, edgeTolerance(), gate)
+    return edgeHitTest(sim.edges, indexOf(sim), p.x, p.y, edgeTolerance(), sim.mode === 'layered', gate)
   }
 
   function onWheel(e: React.WheelEvent) {
@@ -1508,7 +1535,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
       const node = sim ? indexOf(sim).get(d.id) : undefined
       if (sim && node && sim.mode === 'layered') {
         sim.holdAt(d.id, node.x, node.y)
-        manualRef.current.set(d.id, { x: node.x, y: node.y })
+        manualPositions.current.set(d.id, { x: node.x, y: node.y })
       }
     }
     paintOnce()
@@ -1549,17 +1576,20 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   /** Keyboard order: depth, then y, then x, then id — deterministic and stable. */
   function keyboardOrder(sim: ForceSim): GraphNode[] {
     const cached = keyboardOrderRef.current
-    if (cached.sim === sim) return cached.nodes
-    const nodes = sim.nodes
-      .filter((n) => n.type !== 'ghost')
-      .sort((a, b) => {
-        if (a.depth !== b.depth) return a.depth - b.depth
-        if (a.y !== b.y) return a.y - b.y
-        if (a.x !== b.x) return a.x - b.x
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-      })
-    keyboardOrderRef.current = { sim, nodes }
-    return nodes
+    if (cached.sim !== sim) {
+      const nodes = sim.nodes
+        .filter((n) => n.type !== 'ghost')
+        .sort((a, b) => {
+          if (a.depth !== b.depth) return a.depth - b.depth
+          if (a.y !== b.y) return a.y - b.y
+          if (a.x !== b.x) return a.x - b.x
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+        })
+      keyboardOrderRef.current = { sim, nodes }
+    }
+    const { timeGate: gate } = stateRef.current
+    const nodes = keyboardOrderRef.current.nodes
+    return gate ? nodes.filter((node) => isRevealed(gate, node.id)) : nodes
   }
 
   /**
@@ -1597,7 +1627,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     }
     if (e.key === 'Enter') {
       const id = keyboardFocusRef.current
-      if (!id) return
+      if (!id || !indexOf(sim).has(id) || !isRevealed(stateRef.current.timeGate, id)) return
       e.preventDefault()
       onSelect(id === stateRef.current.selected ? null : id)
       announceKeyboardFocus(id, keyboardOrder(sim))

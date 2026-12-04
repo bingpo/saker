@@ -33,6 +33,9 @@ export type LayoutMode = 'force' | 'layered'
 
 export interface SimOptions {
   mode?: LayoutMode
+  previousLayered?: ForceSim
+  animate?: boolean
+  pathMode?: boolean
 }
 
 /** What a rebuild needs to know about the simulation it replaces. Only the mode
@@ -237,6 +240,7 @@ export function warmWithin(sim: ForceSim, opts: WarmWithinOptions = {}): WarmWit
 // before the whole chain was readable, so the initial span now leans compact and
 // the operator zooms in to read instead of zooming out to find the end.
 const COLUMN_GAP = 104 // clear space between two columns' drawn extents
+const PATH_COLUMN_GAP = 64
 const ROW_H = 22 // vertical slot of one leaf (a fact or ghost dot)
 const SIBLING_GAP = 10 // between two stacked subtrees
 const BAND_PAD = 18
@@ -262,13 +266,54 @@ export class ForceSim {
   readonly depthBands: DepthBand[] = []
   private index = new Map<string, GraphNode>()
   private anchors = new Map<string, { x: number; y: number }>()
+  private readonly columnGap: number
 
   constructor(model: GraphModel, opts: SimOptions = {}) {
     this.nodes = model.nodes
     this.edges = model.edges
     this.mode = opts.mode ?? 'force'
+    this.columnGap = opts.pathMode ? PATH_COLUMN_GAP : COLUMN_GAP
     for (const n of model.nodes) this.index.set(n.id, n)
-    if (this.mode === 'layered') this.placeLayered()
+    if (this.mode !== 'layered') return
+    const previous = opts.previousLayered
+    if (previous && this.samePlacement(previous)) {
+      for (const band of previous.depthBands) this.depthBands.push(band)
+      this.anchors = new Map(previous.anchors)
+      this.alpha = previous.alpha
+      this.copyPositions(previous)
+      return
+    }
+    this.placeLayered()
+    this.alpha = 0
+    if (previous && opts.animate && this.copyPositions(previous)) this.reheat(1)
+  }
+
+  private samePlacement(previous: ForceSim): boolean {
+    return this.columnGap === previous.columnGap
+      && this.nodes.length === previous.nodes.length
+      && this.edges.length === previous.edges.length
+      && this.nodes.every((node, i) => {
+        const old = previous.nodes[i]
+        return node.id === old.id && node.type === old.type && node.label === old.label
+          && node.orderTime === old.orderTime && node.depth === old.depth
+          && node.h === old.h && node.w === old.w && radiusOf(node) === radiusOf(old)
+      })
+      && this.edges.every((edge, i) => {
+        const old = previous.edges[i]
+        return edge.source === old.source && edge.target === old.target && edge.kind === old.kind
+      })
+  }
+
+  private copyPositions(previous: ForceSim): boolean {
+    let moved = false
+    for (const node of this.nodes) {
+      const old = previous.index.get(node.id)
+      if (!old) continue
+      moved ||= node.x !== old.x || node.y !== old.y
+      node.x = old.x
+      node.y = old.y
+    }
+    return moved
   }
 
   /**
@@ -355,61 +400,85 @@ export class ForceSim {
         const ra = rank(a)
         const rb = rank(b)
         if (ra !== rb) return ra - rb
-        return a.label < b.label ? -1 : a.label > b.label ? 1 : 0
+        if (a.label !== b.label) return a.label < b.label ? -1 : 1
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
       })
     }
 
-    // ---- columns: one hop per column, depth-first from the brief ----
+    // Keep traversal iterative. A long chain should cost one visit per node,
+    // even when a tall ancestor shifts the entire subtree down.
     const column = new Map<string, number>()
-    const walk = (n: GraphNode, col: number) => {
-      if (column.has(n.id)) return
-      column.set(n.id, col)
-      for (const child of children.get(n.id) ?? []) walk(child, col + 1)
-    }
-    walk(project, 0)
-    for (const n of this.nodes) if (!column.has(n.id)) column.set(n.id, 0)
-
-    // ---- rows: tidy-tree packing, parent centred on its children ----
-    const clearance = (n: GraphNode) => (isCard(n) ? CARD_CLEAR : 0)
-    const slotOf = (n: GraphNode) => Math.max(ROW_H, 2 * n.h + 2 * clearance(n))
-    const shiftSubtree = (n: GraphNode, dy: number) => {
-      n.y += dy
-      for (const kid of children.get(n.id) ?? []) shiftSubtree(kid, dy)
-    }
-    const place = (n: GraphNode, top: number): number => {
-      const kids = children.get(n.id) ?? []
-      const pad = clearance(n)
-      const own = slotOf(n)
-      if (kids.length === 0) {
-        n.y = top + own / 2
-        return own
+    const ordered: GraphNode[] = []
+    const roots: GraphNode[] = []
+    const treeChildren = new Map<string, GraphNode[]>()
+    for (const root of [project, ...this.nodes]) {
+      if (column.has(root.id)) continue
+      roots.push(root)
+      const stack: { node: GraphNode; parent?: GraphNode; col: number }[] = [{ node: root, col: 0 }]
+      while (stack.length) {
+        const { node, parent, col } = stack.pop()!
+        if (column.has(node.id)) continue
+        column.set(node.id, col)
+        ordered.push(node)
+        if (parent) {
+          const siblings = treeChildren.get(parent.id)
+          if (siblings) siblings.push(node)
+          else treeChildren.set(parent.id, [node])
+        }
+        const kids = children.get(node.id) ?? []
+        for (let i = kids.length - 1; i >= 0; i--) stack.push({ node: kids[i], parent: node, col: col + 1 })
       }
-      let cursor = top
+    }
+
+    // Measure each subtree from its own top. Placement then adds the parent's
+    // offset once, instead of revisiting every descendant for each shift.
+    const blocks = new Map<string, { height: number; center: number; childOffset: number }>()
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      const node = ordered[i]
+      const half = node.type === 'fact' || node.type === 'ghost'
+        ? Math.max(node.h, radiusOf(node))
+        : node.h + (isCard(node) ? CARD_CLEAR : 0)
+      const own = Math.max(ROW_H, 2 * half)
+      const kids = treeChildren.get(node.id) ?? []
+      if (kids.length === 0) {
+        blocks.set(node.id, { height: own, center: own / 2, childOffset: 0 })
+        continue
+      }
+      let bottom = 0
       let first = 0
       let last = 0
-      for (const [i, kid] of kids.entries()) {
-        const h = place(kid, cursor)
-        if (i === 0) first = kid.y
-        last = kid.y
-        cursor += h
-        if (i < kids.length - 1) cursor += SIBLING_GAP
+      for (const [index, kid] of kids.entries()) {
+        if (index > 0) bottom += SIBLING_GAP
+        const block = blocks.get(kid.id)!
+        last = bottom + block.center
+        if (index === 0) first = last
+        bottom += block.height
       }
-      n.y = (first + last) / 2
-      // A card is centred on its fan, and a short fan (one fact, or none) is
-      // much shorter than the card: the box then reached above its own block
-      // and sat on the sibling above. Move the whole subtree down until the
-      // card's top clearance is inside the block, then return the block that
-      // actually contains the box.
-      const overTop = top - (n.y - n.h - pad)
-      if (overTop > 0) {
-        n.y += overTop
-        for (const kid of kids) shiftSubtree(kid, overTop)
-        cursor += overTop
-      }
-      const bottom = Math.max(cursor, n.y + n.h + pad)
-      return Math.max(bottom - top, own)
+      const center = (first + last) / 2
+      const childOffset = Math.max(0, half - center)
+      blocks.set(node.id, {
+        height: Math.max(own, bottom + childOffset, center + childOffset + half),
+        center: center + childOffset,
+        childOffset,
+      })
     }
-    place(project, 0)
+
+    const tops = new Map<string, number>()
+    let rootTop = 0
+    for (const root of roots) {
+      tops.set(root.id, rootTop)
+      rootTop += blocks.get(root.id)!.height + SIBLING_GAP
+    }
+    for (const node of ordered) {
+      const top = tops.get(node.id)!
+      const block = blocks.get(node.id)!
+      node.y = top + block.center
+      let childTop = top + block.childOffset
+      for (const child of treeChildren.get(node.id) ?? []) {
+        tops.set(child.id, childTop)
+        childTop += blocks.get(child.id)!.height + SIBLING_GAP
+      }
+    }
 
     // Centre the whole tree on y = 0 so "fit to canvas" keeps it in the middle.
     let minY = Infinity
@@ -427,15 +496,16 @@ export class ForceSim {
       return Math.max(n.w, 8)
     }
     const widest = new Map<number, number>()
+    let lastColumn = 0
     for (const n of this.nodes) {
       const col = column.get(n.id) ?? 0
       widest.set(col, Math.max(widest.get(col) ?? 0, halfWidth(n)))
+      lastColumn = Math.max(lastColumn, col)
     }
-    const lastColumn = Math.max(0, ...widest.keys())
     const columnX: number[] = [0]
     for (let col = 1; col <= lastColumn; col++) {
       columnX[col] =
-        columnX[col - 1] + (widest.get(col - 1) ?? 0) + COLUMN_GAP + (widest.get(col) ?? 0)
+        columnX[col - 1] + (widest.get(col - 1) ?? 0) + this.columnGap + (widest.get(col) ?? 0)
     }
     for (const n of this.nodes) {
       n.x = columnX[column.get(n.id) ?? 0]
@@ -525,16 +595,21 @@ export class ForceSim {
       // still lift a node off its slot, so a gentle spring returns it once the
       // pointer lets go (the same elastic feel the force map has).
       const a = this.alpha
+      this.alpha *= 0.985
       for (const n of this.nodes) {
         const anchor = this.anchors.get(n.id)
         if (anchor) {
-          n.x += (anchor.x - n.x) * 0.12 * a
-          n.y += (anchor.y - n.y) * 0.12 * a
+          if (this.running) {
+            n.x += (anchor.x - n.x) * 0.12 * a
+            n.y += (anchor.y - n.y) * 0.12 * a
+          } else {
+            n.x = anchor.x
+            n.y = anchor.y
+          }
         }
         n.vx = 0
         n.vy = 0
       }
-      this.alpha *= 0.985
       return
     }
 

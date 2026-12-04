@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Button, EmptyState } from '@cyber/ui'
 import type { GraphModel, GraphNode } from '@/graph/model'
+import { isRevealed, type TimelineGate } from '@/graph/timeline'
 import { graphNodeOrder } from '@/lib/graph-filter'
 import { INTENT_STOPPED_LABEL } from '@/graph/status'
 import { statusLabel } from '@/lib/format'
@@ -71,6 +72,7 @@ function rowID(index: number): string {
 
 export function GraphListView({
   model,
+  timeGate,
   selected,
   matches,
   activeMatch,
@@ -78,6 +80,7 @@ export function GraphListView({
   onClose,
 }: {
   model: GraphModel
+  timeGate?: TimelineGate | null
   selected: string | null
   /** Optional search hits; a matched row gets the same info tint as on canvas. */
   matches?: Set<string> | null
@@ -90,10 +93,11 @@ export function GraphListView({
   // deliberately picks nothing on a ghost (see graph/hit.ts). Listing them would
   // add a second row for the same direction that pins a panel the map refuses to
   // open — so the list, like the canvas keyboard order, leaves them out.
-  const ordered = useMemo(
+  const rows = useMemo(
     () => graphNodeOrder(model.nodes.filter((node) => node.type !== 'ghost')),
     [model],
   )
+  const ordered = useMemo(() => timeGate ? rows.filter((node) => isRevealed(timeGate, node.id)) : rows, [rows, timeGate])
   const containerRef = useRef<HTMLDivElement | null>(null)
   const selectedIndex = selected ? ordered.findIndex((node) => node.id === selected) : -1
   const [active, setActive] = useState(() => (selectedIndex >= 0 ? selectedIndex : 0))

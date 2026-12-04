@@ -10,6 +10,7 @@
 //
 // 图上主干按顺序编号，邻域次亮，其余节点按冷热压暗设置绘制。
 import {
+  indexGraph,
   mainPath,
   type EdgeKind,
   type GraphEdge,
@@ -73,17 +74,11 @@ export function chainView(model: GraphModel, id: string | null): Chain | null {
   if (!path || path.length === 0) return null
   const main = new Set(path)
 
-  // 一次遍历建两张索引：无序点对 → 边（跳与跳之间），节点 → 边（旁支）。
-  const byPair = new Map<string, GraphEdge[]>()
+  // 一次遍历建立节点到边的索引，主干和旁支共用。
   const incident = new Map<string, GraphEdge[]>()
-  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
   for (const e of model.edges) {
     if (!CHAIN_KINDS.has(e.kind) && e.kind !== 'delegation') continue
     if (!model.byId.has(e.source) || !model.byId.has(e.target)) continue
-    const key = pairKey(e.source, e.target)
-    const bucket = byPair.get(key)
-    if (bucket) bucket.push(e)
-    else byPair.set(key, [e])
     for (const end of [e.source, e.target]) {
       const rows = incident.get(end)
       if (rows) rows.push(e)
@@ -98,7 +93,9 @@ export function chainView(model: GraphModel, id: string | null): Chain | null {
   for (let i = 1; i < path.length; i++) {
     const a = path[i - 1]
     const b = path[i]
-    const between = byPair.get(pairKey(a, b)) ?? []
+    const between = (incident.get(a) ?? []).filter(
+      (edge) => edge.source === a && edge.target === b && CHAIN_KINDS.has(edge.kind),
+    )
     if (between.length === 0) continue
     hopEdges[i] = between.map((e) => e.id)
     hopRelations[i] = between[0].kind === 'premise' ? 'premise' : 'produce'
@@ -121,18 +118,20 @@ export function chainView(model: GraphModel, id: string | null): Chain | null {
   }
 
   const nearEdges = new Set<string>()
-  for (const [key, rows] of byPair) {
-    const [a, b] = key.split('|')
-    if (mainEdges.size > 0 && rows.every((e) => mainEdges.has(e.id))) continue
-    if (!main.has(a) && !main.has(b) && !near.has(a) && !near.has(b)) continue
-    for (const e of rows) if (!mainEdges.has(e.id)) nearEdges.add(e.id)
+  for (const id of [...path, ...near]) {
+    for (const edge of incident.get(id) ?? []) {
+      if (!mainEdges.has(edge.id)) nearEdges.add(edge.id)
+    }
   }
 
   const hops: ChainHop[] = path.map((nodeID, i) => {
     const node = model.byId.get(nodeID)
     const others =
       node?.type === 'fact'
-        ? premiseConsumers(model, nodeID)
+        ? [...new Set((incident.get(nodeID) ?? [])
+            .filter((e) => e.kind === 'premise' && e.source === nodeID)
+            .map((e) => e.target))]
+            .filter((id) => ['step', 'intent'].includes(model.byId.get(id)?.type ?? ''))
             .filter((intentID) => !main.has(intentID))
             .map((intentID) => ({ id: intentID, title: model.byId.get(intentID)?.label ?? intentID }))
         : []
@@ -157,6 +156,28 @@ export function chainView(model: GraphModel, id: string | null): Chain | null {
     mainEdges,
     nearEdges,
   }
+}
+
+/** The visible main path has exactly its consecutive relations. Copy the
+ * nodes because the canvas places and drags them independently of the full map. */
+export function projectMainPath(model: GraphModel, chain: Pick<Chain, 'main' | 'hops'>): GraphModel | null {
+  const nodes: GraphNode[] = []
+  const edges: GraphEdge[] = []
+  for (const [i, id] of chain.main.entries()) {
+    const node = model.byId.get(id)
+    if (!node) return null
+    nodes.push({ ...node, depth: i, degree: 0 })
+    if (i === 0) continue
+    const edge = chain.hops[i].edges.map((edgeID) => model.edgesById.get(edgeID)).find(Boolean)
+    if (!edge) return null
+    edges.push(edge)
+  }
+  const path = indexGraph(nodes, edges)
+  for (const edge of edges) {
+    path.byId.get(edge.source)!.degree++
+    path.byId.get(edge.target)!.degree++
+  }
+  return path
 }
 
 /** 链上的上游/下游邻居（只沿 premise / intent，与 mainPath 同一口径）。 */

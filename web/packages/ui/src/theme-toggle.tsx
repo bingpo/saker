@@ -21,17 +21,19 @@ export function ThemeToggle({
 }: ThemeToggleProps) {
   const iconSize = size === 'sm' ? 'h-3.5 w-3.5' : 'h-4 w-4'
   const btnSize = size === 'sm' ? 'h-7 w-7' : 'h-9 w-9'
+  const label = isDark ? toLightLabel : toDarkLabel
 
   return (
     <Button
       type="button"
       variant="ghost"
       size="icon"
-      aria-label={isDark ? toLightLabel : toDarkLabel}
+      aria-label={label}
+      title={label}
       onClick={onToggle}
       className={cn(btnSize, 'shrink-0 text-muted-foreground', className)}
     >
-      {isDark ? <Sun className={iconSize} /> : <Moon className={iconSize} />}
+      {isDark ? <Sun aria-hidden="true" className={iconSize} /> : <Moon aria-hidden="true" className={iconSize} />}
     </Button>
   )
 }

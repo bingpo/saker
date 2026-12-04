@@ -10,8 +10,8 @@
 // polls (runs/changes) stop with the map, as before.
 
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Crosshair, Download, Map as MapIcon, MoreHorizontal, Plus, RefreshCw } from 'lucide-react'
-import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, EmptyState, buttonVariants } from '@cyber/ui'
+import { Crosshair, Download, GitBranch, LoaderCircle, Map as MapIcon, MoreHorizontal, Plus, RefreshCw, X } from 'lucide-react'
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, EmptyState } from '@cyber/ui'
 import { cn } from '@cyber/theme'
 import { BoardSummary, MetaRule } from '@/components/BoardCounters'
 import { CommanderCard } from '@/components/CommanderCard'
@@ -25,8 +25,8 @@ import { useViewWidth } from '@/graph/view-store'
 import { useGraphPalette } from '@/graph/use-palette'
 import type { GraphNode } from '@/graph/model'
 import type { LayoutMode } from '@/graph/sim'
-import { buildTimelineFromSnapshot, playbackCursorAt, revealedCount, timelineGate, revealedIn } from '@/graph/timeline'
-import { chainView, subtree } from '@/graph/chain'
+import { buildTimelineFromSnapshot, playbackCursorAt, revealedCount, timelineGate, revealedIn, timelineAnchor, timelineCursor, type TimelineAnchor } from '@/graph/timeline'
+import { chainView, projectMainPath, type Chain } from '@/graph/chain'
 import { fmtTime } from '@/lib/format'
 import { hasNewContent, liveReloadDelay, shouldLiveReload } from '@/lib/graph-live'
 import { graphSelectionRoot } from '@/lib/graph-pages'
@@ -108,6 +108,41 @@ export function GraphPanel({
   onError,
 }: GraphPanelProps) {
   const canvas = useRef<GraphControls | null>(null)
+  const exporting = useRef<AbortController | null>(null)
+  const [exportBusy, setExportBusy] = useState(false)
+  const [exportNotice, setExportNotice] = useState<{ error: boolean; text: string }>()
+  useEffect(() => () => exporting.current?.abort(), [])
+
+  async function downloadGraph() {
+    if (exporting.current) return
+    const controller = new AbortController()
+    exporting.current = controller
+    setExportBusy(true)
+    setExportNotice(undefined)
+    try {
+      const { blob, filename } = await api.exportGraph(controller.signal)
+      if (controller.signal.aborted) return
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      document.body.append(link)
+      try {
+        link.click()
+        setExportNotice({ error: false, text: `已发起下载 · ${filename}` })
+      } finally {
+        link.remove()
+        window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setExportNotice({ error: true, text: `导出全图失败：${error instanceof Error ? error.message : String(error)}` })
+      }
+    } finally {
+      exporting.current = null
+      if (!controller.signal.aborted) setExportBusy(false)
+    }
+  }
   // Warm the node inspector's chunk while the operator is still reading the map.
   // A click on a node must open the dock in the same frame; before this, the
   // first pin suspended on a download whose fallback is `null` (see below), so
@@ -143,9 +178,11 @@ export function GraphPanel({
       const narrow = stage.clientWidth < NARROW_MAP_PX
       const leftEdge = (el: HTMLDivElement) => el.offsetWidth > 0 ? el.offsetLeft + el.offsetWidth + OVERLAY_GAP : 0
       const filterEdge = leftEdge(filter)
-      const bottomOverlay = narrow ? stack : footer
       const left = narrow ? filterEdge : Math.max(filterEdge, leftEdge(stack))
-      const bottom = bottomOverlay ? stage.clientHeight - bottomOverlay.offsetTop + OVERLAY_GAP : 0
+      const bottom = Math.max(
+        ...[narrow ? stack : null, footer].map((overlay) =>
+          overlay && overlay.offsetHeight > 0 ? stage.clientHeight - overlay.offsetTop + OVERLAY_GAP : 0),
+      )
       setInsets((previous) =>
         previous.left === left && previous.bottom === bottom
           ? previous
@@ -195,6 +232,7 @@ export function GraphPanel({
   // engagement; the snapshot contract itself does not change either way.
   const [live, setLive] = useSessionState('graph.live', true)
   const lastLiveReload = useRef(0)
+  const attemptedUpdate = useRef('')
 
   const [savedFilters, saveFilters] = useSessionState('graph.filters', { ...defaultGraphFilters(), hiddenKinds: [] as string[] })
   // A session saved before a switch existed must not read as "off": merge over the
@@ -236,8 +274,9 @@ export function GraphPanel({
   // Time axis. The cursor is ephemeral on purpose: opening the map means "show me
   // the whole thing", and a half-scrubbed map that survived a reload would hide
   // facts for no stated reason. `null` = latest = everything revealed.
-  const [timeCursor, setTimeCursor] = useState<number | null>(null)
+  const [timeAnchor, setTimeAnchor] = useState<TimelineAnchor | null>(null)
   const [timelinePlaying, setTimelinePlaying] = useState(false)
+  const [timelineSpeed, setTimelineSpeed] = useState(1)
   // The time axis strip is opened from the map toolbar and starts closed: a
   // graph screen pays nothing for a tool the operator reaches for occasionally.
   // 悬停预览：默认开。开着时指针碰到节点/线就高亮并弹右侧卡片，与点击走同一套集合
@@ -272,61 +311,44 @@ export function GraphPanel({
     }
   }
 
-  // Switching the drawing mode is an explicit operator action, so it re-frames:
-  // the two layouts are different shapes, and keeping the previous camera left
-  // the map off-centre at a zoom that belonged to the other mode. Data arrivals
-  // still never re-frame (that was 253-256's rule, and it stays true for them).
-  const framedLayout = useRef(layout)
-  useEffect(() => {
-    if (framedLayout.current === layout) return
-    framedLayout.current = layout
-    const id = requestAnimationFrame(() => canvas.current?.fit({ margin: 0.12, capAtOne: true }))
-    return () => cancelAnimationFrame(id)
-  }, [layout])
-
   const defaultModel = connection.data?.model ?? ''
+  const fullModel = useGraphModel({ data: graph.data, project, runs: runs.data ?? [], defaultModel }, filters)
+  const [pathScope, setPathScope] = useState<{ root: string; chain: Chain } | null>(null)
+  const [showPathMap, setShowPathMap] = useState(false)
+  const projected = useMemo(() => pathScope ? projectMainPath(fullModel, pathScope.chain) : null, [fullModel, pathScope])
+  const chainRoot = pathScope?.root ?? null
+  // A click within the path opens that node without changing the path that was
+  // framed. Links outside the path return to the full map.
+  const chainActive = Boolean(projected && (!selected || selected === chainRoot
+    || projected.byId.has(selected) || projected.edgesById.has(selected)))
+  const model = chainActive && projected ? projected : fullModel
+  const activeLayout = chainActive ? 'layered' : layout
+  const canvasSelection = chainActive && selected?.startsWith('w:') ? `s:${selected.slice(2)}` : selected
 
-  /**
-   * 「只看这棵树」：显式的一次查看动作，不是默认行为——不点的时候图上永远是
-   * 全量。集合来自 `subtree`（全部祖先 + 自己 + 向下两跳），只在这里当过滤用，
-   * 不进持久化的筛选（那是 JSON，Set 存不住）。
-   */
-  const [treeIds, setTreeIds] = useState<ReadonlySet<string> | null>(null)
-  const modelFilters = useMemo(
-    () => (treeIds ? { ...filters, onlyIds: treeIds } : filters),
-    [filters, treeIds],
-  )
-  const model = useGraphModel({ data: graph.data, project, runs: runs.data ?? [], defaultModel }, modelFilters)
-
-  // 这棵树属于一个节点：换了选中就把过滤收掉，否则会出现「点了别的节点还是旧树」。
   useEffect(() => {
-    setTreeIds(null)
-  }, [selected])
+    if (chainRoot && !chainActive) setPathScope(null)
+  }, [chainRoot, chainActive])
 
-  // 过滤生效后重新适配镜头：树比全图小，留着旧取景等于看一片空白。左右两张浮层
-  // （左上筛选卡、右侧面板）都会盖住画布，`fit()` 按实测宽度把树框进它们之间的那条
-  // 可见带——窄屏也一样，宁可整棵树小一点，也不能框到卡片底下再让操作员自己拖。
+  const frameMode = chainActive ? 'chain' : layout
+  const framedMode = useRef({ frameMode, layout })
   useEffect(() => {
-    if (!treeIds) return
-    const id = requestAnimationFrame(() => canvas.current?.fit({ margin: 0.16, capAtOne: true }))
+    const previous = framedMode.current
+    framedMode.current = { frameMode, layout }
+    if (previous.frameMode === frameMode) return
+    if (previous.frameMode === 'chain' && previous.layout === layout) return
+    const id = requestAnimationFrame(() => canvas.current?.fit({
+      margin: frameMode === 'chain' ? 0.06 : 0.12,
+      leftInset: frameMode === 'chain' ? 0 : undefined,
+      capAtOne: true,
+    }))
     return () => cancelAnimationFrame(id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [treeIds])
+  }, [frameMode, layout])
 
   useEffect(() => {
     onError(graph.error || runs.error)
   }, [graph.error, runs.error, onError])
 
-  // Match the canvas's focus chain for screen reader labels and tree actions.
-  const chain = useMemo(() => (selected ? chainView(model, selected) : null), [model, selected])
-
-  /** 只看这棵树：把画布换成「全部祖先 + 自己 + 向下两跳」，其余节点不绘制。 */
-  const showOnlyTree = () => {
-    if (!selected) return
-    const ids = subtree(model, selected)
-    if (ids) setTreeIds(ids)
-  }
-  const showWholeGraph = () => setTreeIds(null)
+  const chain = useMemo(() => selected ? chainView(model, canvasSelection) : null, [model, selected, canvasSelection])
 
   /*
    * 链上事实的短标签同时进 DOM。画布上的节点文字读屏与自动化都取不到，而
@@ -343,16 +365,6 @@ export function GraphPanel({
     return rows
   }, [chain, model])
 
-  // Data changes never re-frame: `fit()` frames the whole canvas, which includes
-  // the area under the node panel, and on a narrow map a five-hop path fits only
-  // by zooming out past legibility. A layout switch does re-frame (see
-  // chooseLayout); the toolbar's 适配 stays the operator's own call.
-
-  // Selecting a node never changes what the map draws: the closure stays whole and
-  // the chain is drawn on top of it. There is no mode that hides nodes any more —
-  // a penetration path is a DAG, and cutting it into one line drops "this fact
-  // also feeds another intent".
-
   // Deep link: a hash naming a node that is not in the snapshot (yet) asks the
   // snapshot for the neighborhood around it. The shell owns the hash; this is
   // just the read side that turns it into a focused page. An edge selection
@@ -361,8 +373,8 @@ export function GraphPanel({
   useEffect(() => {
     if (!graph.data || graph.loading || !selected) return
     const root = graphSelectionRoot(selected)
-    if (root && graph.root !== root && !model.byId.has(selected)) void graph.focus(root)
-  }, [graph.data, graph.loading, graph.root, selected, model])
+    if (root && graph.root !== root && !fullModel.byId.has(selected)) void graph.focus(root)
+  }, [graph.data, graph.loading, graph.root, selected, fullModel])
 
   // The three ledger polls that shaped the old graph are now one snapshot, so
   // "settled" is simply "the snapshot request finished". Settled (not "has
@@ -414,9 +426,9 @@ export function GraphPanel({
 
   // Selection lookup goes through the model indexes (T2): no linear scans on a
   // 5k-node graph, and an edge id resolves to the direction it stands for.
-  const selectedEdge = selected ? model.edgesById.get(selected) : undefined
+  const selectedEdge = selected ? fullModel.edgesById.get(selected) : undefined
   const selectedStep = selectedEdge?.intent?.id
-    ? model.stepByIntent.get(selectedEdge.intent.id)
+    ? fullModel.stepByIntent.get(selectedEdge.intent.id)
     : undefined
   const node: GraphNode | null = selectedEdge?.intent
     ? {
@@ -441,8 +453,9 @@ export function GraphPanel({
         meta: { intent: selectedEdge.intent },
       }
     : selected
-      ? (model.byId.get(selected) ?? null)
+      ? (fullModel.byId.get(selected) ?? null)
       : null
+  const showNodePanel = !chatDock && Boolean(node) && !(chainActive && compactMap && showPathMap)
 
   /** The intent a selection names, for the focus overlay. Edges and step/goal
    *  nodes all resolve to the direction whose work they describe. */
@@ -457,37 +470,28 @@ export function GraphPanel({
   }, [selected, model])
 
 
-  // The axis is a pure function of what is drawn: same model, same order. It is
-  // built from the model (not the raw snapshot) so its counts describe the map on
-  // screen, including a chain-only view.
-  // Built from the snapshot, not the drawn model: the single-chain view and the
-  // kind chips change what is drawn, never how many rows the axis has.
-  const timeline = useMemo(() => {
-    const axis = buildTimelineFromSnapshot(graph.data ?? {})
-    for (const edge of model.edges) {
-      if (edge.kind !== 'delegation') continue
-      const parentRank = axis.rank.get(edge.source)
-      if (parentRank !== undefined) axis.rank.set(edge.target, parentRank)
-    }
-    return axis
-  }, [graph.data, model])
+  // Filters and path mode leave the ledger axis intact. Helper satellites
+  // follow their parent only in the drawing gate.
+  const { facts, intents, goals } = graph.data ?? {}
+  const timeline = useMemo(() => buildTimelineFromSnapshot({ facts, intents, goals }), [facts, intents, goals])
   const timelineUsable = timeline.order.length > 1
-  // A shorter snapshot (chain-only view, a dropped fact) can leave the cursor past
-  // the end: fall back to "latest" instead of pinning the map to a dead row.
-  useEffect(() => {
-    if (timeCursor !== null && timeCursor > timeline.order.length - 1) {
-      setTimeCursor(null)
-      setTimelinePlaying(false)
+  const timeCursor = timelineCursor(timeline, timeAnchor)
+  const setTimeCursor = useCallback((cursor: number | null) => {
+    setTimeAnchor(timelineAnchor(timeline, cursor))
+  }, [timeline])
+  const timeRanks = useMemo(() => {
+    if (!timelineOpen) return timeline
+    const rank = new Map(timeline.rank)
+    for (const edge of fullModel.edges) {
+      if (edge.kind !== 'delegation') continue
+      const parentRank = rank.get(edge.source)
+      if (parentRank !== undefined) rank.set(edge.target, parentRank)
     }
-  }, [timeCursor, timeline.order.length])
+    return { ...timeline, rank }
+  }, [timeline, timelineOpen, fullModel])
 
-  // Playback: one row per step, the whole axis in 60 s, no speed control. The
-  // map paints from the axis rank, so a tick is a cursor change, never a scan.
-  //
-  // Frames, not a 100 ms interval: the interval quantised every reveal to a tenth
-  // of a second and made the strip stutter on a long axis. A frame loop also
-  // stops in a hidden tab by itself; the capped gap below keeps that pause from
-  // turning into a jump to the end.
+  // Playback resumes from the same ledger record after a refresh. Frame gaps
+  // are capped so a background tab does not jump to the end on return.
   useEffect(() => {
     if (!timelinePlaying) return
     const last = timeline.order.length - 1
@@ -496,7 +500,7 @@ export function GraphPanel({
       return
     }
     const from = Math.max(0, Math.min(last - 1, timeCursor ?? 0))
-    const duration = (Math.max(1, last - from) / last) * TIMELINE_PLAY_MS
+    const duration = (Math.max(1, last - from) / last) * TIMELINE_PLAY_MS / timelineSpeed
     let raf = 0
     let elapsed = 0
     let previous = performance.now()
@@ -528,13 +532,13 @@ export function GraphPanel({
     // `timeCursor` is the start row, captured once by the click; re-running on
     // every tick would restart the clock.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timelinePlaying, timeline.order.length])
+  }, [timelinePlaying, timelineSpeed, timeline.order.length, setTimeCursor])
 
   // 门只在时间轴开着时生效：关掉时间轴 = 看完整张图，光标留着也不算数（否则收起
   // 时间轴后图还停在被截断的那一帧，操作员看到的与「已收起」不符）。
   const timeGate = useMemo(
-    () => timelineGate(timeline, timelineOpen, timeCursor),
-    [timeline, timelineOpen, timeCursor],
+    () => timelineGate(timeRanks, timelineOpen, timeCursor),
+    [timeRanks, timelineOpen, timeCursor],
   )
 
   // Locate one search hit: a boundary is a reference the snapshot does not
@@ -568,7 +572,7 @@ export function GraphPanel({
     const narrow = stageWidth < NARROW_MAP_PX
     if (!narrow) onSelect(hit.node.id)
     canvas.current?.focusNode(hit.node.id, { rightInset: narrow ? 0 : dock.width })
-  }, [search.hits, graph, timeGate, onSelect, dock.width, stageWidth])
+  }, [search.hits, graph, timeGate, setTimeCursor, onSelect, dock.width, stageWidth])
 
   // Enter walks the results: the first press locates the active hit, later
   // presses advance from the one already located (Shift reverses).
@@ -637,13 +641,16 @@ export function GraphPanel({
     watermark,
     probeMatchesSnapshot ? (changes.data?.pending ?? 0) : 0,
   )
+  const updateKey = watermark && snapshotVersion
+    ? JSON.stringify([current, graph.root, snapshotVersion.epoch, snapshotVersion.seq, watermark.epoch, watermark.seq])
+    : ''
 
   // 实时: a newer ledger watermark with content rows swaps in a whole new
   // snapshot; it never merges pages of two versions and never touches the
   // operator's camera. The throttle keeps a busy run from re-reading the whole
   // ledger on every poll.
   useEffect(() => {
-    if (
+    if (!updateKey || attemptedUpdate.current === updateKey ||
       !shouldLiveReload({
         live,
         hidden: document.visibilityState === 'hidden',
@@ -655,11 +662,12 @@ export function GraphPanel({
     }
     const timer = window.setTimeout(() => {
       if (document.visibilityState === 'hidden') return
+      attemptedUpdate.current = updateKey
       lastLiveReload.current = Date.now()
       graph.reload()
     }, liveReloadDelay(Date.now(), lastLiveReload.current))
     return () => window.clearTimeout(timer)
-  }, [live, graph.loading, graph.reload, hasNewChanges])
+  }, [live, graph.loading, graph.reload, hasNewChanges, updateKey])
 
   // The shell's refresh already reloads the snapshot whenever the map is on
   // screen (GraphPanel only renders then), so this must not reload it a second
@@ -683,6 +691,7 @@ export function GraphPanel({
       void graph.focus(picked.boundary)
       return
     }
+    setShowPathMap(false)
     onSelect(id)
   }
 
@@ -692,14 +701,14 @@ export function GraphPanel({
     <Page
       title="图谱"
       scroll={false}
-      className={`relative saker-graph-stage${timelineOpen ? ' has-timeline' : ''}`}
+      className={cn('relative saker-graph-stage', timelineOpen && 'has-timeline', chainActive && 'has-path')}
       meta={
         // 一条状态线：账本计数（收纳成下拉）→ 用量 → 实时。整行 28px 高、垂直居中，
         // 组间只用同一条 1px 竖线（两侧各 10px），不再混字符 `|`；数字全部
         // tabular-nums。计数与快照节点都收在同一个下拉里，窄窗口也不隐藏。
         <div className="flex h-7 items-center text-[11px] leading-4 text-ink-3">
           <BoardSummary board={board} running={running} loadedNodes={loadedNodes} totalNodes={totalNodes} />
-          {!live && hasNewChanges && (
+          {(!live || graph.error) && hasNewChanges && !graph.loading && (
             <Button
               size="xs"
               variant="soft"
@@ -707,7 +716,7 @@ export function GraphPanel({
               onClick={refresh}
               title="账本已有新变化。刷新会重取一份新快照；旧快照的页面不会被静默拼接。"
             >
-              有新变化，点击刷新
+              {graph.error ? '重试更新' : '有新变化，点击刷新'}
             </Button>
           )}
           {graph.root && (
@@ -735,7 +744,10 @@ export function GraphPanel({
             variant="ghost"
             className="h-6 gap-1.5 px-1.5"
             aria-pressed={live}
-            onClick={() => setLive((value) => !value)}
+            onClick={() => {
+              attemptedUpdate.current = ''
+              setLive((value) => !value)
+            }}
             title={
               live
                 ? '实时刷新已开：账本出现新变化时自动重取一份完整新快照（相机保留，载入进度不丢）'
@@ -753,16 +765,21 @@ export function GraphPanel({
         // 页头动作共用紧凑按钮尺寸，只有「新建意图」用
         // accent（primary），其余 ghost / outline——一条横幅里只有一个主操作。
         <>
-          <a
-            className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'hidden gap-1.5 px-3 md:inline-flex')}
-            href={`/p/${encodeURIComponent(current)}/api/graph/export`}
-            download
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="hidden gap-1.5 px-3 md:inline-flex"
             aria-label="导出全图"
-            title="导出账本里的全图（不是当前快照页）"
+            aria-busy={exportBusy}
+            disabled={exportBusy}
+            title="下载整个项目的图谱 JSON，含关系与证据索引"
+            onClick={() => void downloadGraph()}
           >
-            <Download className="h-4 w-4" />
-            <span className="whitespace-nowrap">导出全图</span>
-          </a>
+            {exportBusy ? <LoaderCircle className="size-4 motion-safe:animate-spin" /> : <Download className="size-4" />}
+            <span className="whitespace-nowrap">{exportBusy ? '正在导出' : '导出全图'}</span>
+            <span className="rounded bg-surface-2 px-1 font-mono text-[10px] text-ink-3">JSON</span>
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -771,8 +788,8 @@ export function GraphPanel({
             onClick={refresh}
             title="立即重取最新快照"
           >
-            <RefreshCw className="h-4 w-4" />
-            <span className="whitespace-nowrap">刷新</span>
+            <RefreshCw className={cn('h-4 w-4', graph.loading && 'motion-safe:animate-spin')} />
+            <span className="whitespace-nowrap">{graph.loading && graph.data ? '更新中' : '刷新'}</span>
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -781,10 +798,9 @@ export function GraphPanel({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem asChild>
-                <a href={`/p/${encodeURIComponent(current)}/api/graph/export`} download>
-                  <Download className="size-4" /> 导出全图
-                </a>
+              <DropdownMenuItem disabled={exportBusy} onSelect={() => void downloadGraph()}>
+                {exportBusy ? <LoaderCircle className="size-4 motion-safe:animate-spin" /> : <Download className="size-4" />}
+                {exportBusy ? '正在导出' : '导出全图'}
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={refresh}>
                 <RefreshCw className="size-4" /> 刷新
@@ -801,16 +817,17 @@ export function GraphPanel({
         ref={canvas}
         palette={palette}
         model={model}
-        selected={selected}
+        selected={canvasSelection}
         matches={matches}
         activeMatch={activeMatchId}
         showLabels={showLabels}
         // The dock (node panel / 下发) covers the right edge; hand its width to
         // the canvas so a label flips to the other side instead of hiding.
-        rightInset={chatDock || node ? dock.width : 0}
-        leftInset={insets.left}
+        rightInset={chatDock || showNodePanel ? dock.width : 0}
+        leftInset={chainActive ? 0 : insets.left}
         bottomInset={insets.bottom}
-        layout={layout}
+        layout={activeLayout}
+        pathMode={chainActive}
         // One camera per project: a reload or a visit to another panel comes
         // back to the same pan/zoom instead of the opening centre.
         cameraKey={cameraStorageKey(current)}
@@ -821,6 +838,21 @@ export function GraphPanel({
         coldDim={coldDim}
         onSelect={handleCanvasSelect}
       />
+
+      {exportNotice && (
+        <div
+          role={exportNotice.error ? 'alert' : 'status'}
+          className={cn(
+            'saker-graph-export-notice absolute z-30 flex max-w-[calc(100%-1.5rem)] items-center gap-2 rounded-lg border bg-card py-1.5 pl-3 pr-1.5 text-[12px] shadow-lifted',
+            exportNotice.error ? 'border-warning/35 text-warning' : 'border-hairline text-ink',
+          )}
+        >
+          <span className="saker-break min-w-0">{exportNotice.text}</span>
+          <Button size="icon-xs" variant="ghost" className="shrink-0" aria-label="关闭导出提示" onClick={() => setExportNotice(undefined)}>
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      )}
 
       <div
         ref={filterCard}
@@ -879,6 +911,8 @@ export function GraphPanel({
           setTimeCursor(next)
         }}
         playing={timelinePlaying}
+        speed={timelineSpeed}
+        onCycleSpeed={() => setTimelineSpeed((speed) => speed === 4 ? 1 : speed * 2)}
         onTogglePlay={toggleTimeline}
         disabledReason={
           timeline.order.length === 1
@@ -893,8 +927,12 @@ export function GraphPanel({
           setChatDock((open) => !open)
           onSelect(null)
         }}
-        layout={layout}
-        onLayout={chooseLayout}
+        layout={activeLayout}
+        onLayout={(next) => {
+          if (chainActive && next === activeLayout) return
+          setPathScope(null)
+          chooseLayout(next)
+        }}
         showLabels={showLabels}
         onToggleLabels={() => setShowLabels((value) => !value)}
         listView={listView}
@@ -910,6 +948,19 @@ export function GraphPanel({
         hoverPreview={hoverPreview}
         onToggleHoverPreview={() => setHoverPreview((value) => !value)}
       />
+
+      {chainActive && projected && !showNodePanel && (
+        <div className="saker-graph-path-bar saker-graph-under-toolbar absolute z-10 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-primary/25 bg-card px-2.5 py-1.5 shadow-lifted">
+          <GitBranch className="size-3.5 text-primary" aria-hidden="true" />
+          <span className="text-[12px] font-medium">主路径</span>
+          <span className="saker-nums text-[11px] text-ink-3">{projected.nodes.length} 个节点</span>
+          <Button size="xs" variant="ghost" onClick={() => {
+            setShowPathMap(false)
+            if (!selected) onSelect(chainRoot)
+          }}>节点详情</Button>
+          <Button size="xs" variant="ghost" onClick={() => setPathScope(null)}>看全图</Button>
+        </div>
+      )}
 
       {/* The bottom-anchored stack scrolls if the open cards outgrow its space. */}
       <div
@@ -971,15 +1022,16 @@ export function GraphPanel({
 
       {/* The minimap shares its corner with the pinned inspector and chat dock. */}
       <div className="saker-graph-corner-br absolute flex flex-col items-end gap-1.5">
-        {!node && !chatDock && !listView && (
+        {!chainActive && !node && !chatDock && !listView && (
           <div className="saker-graph-minimap flex flex-col items-end gap-1.5">
             {(!compactMap || minimapOpen) && <GraphMinimap
               model={model}
               palette={palette}
-              layout={layout}
+              layout={activeLayout}
               defaultSide={stageWidth >= 2000 ? 184 : stageWidth >= 1150 ? 160 : undefined}
               live={running > 0}
               matches={matches}
+              timeGate={timeGate}
               onCenter={(x, y) => canvas.current?.centerOn(x, y)}
               onFit={() => canvas.current?.fit()}
             />}
@@ -992,7 +1044,7 @@ export function GraphPanel({
         )}
       </div>
 
-      {!chatDock && node && (
+      {showNodePanel && node && (
         <Suspense fallback={null}>
           <GraphNodePanel
             node={node}
@@ -1000,16 +1052,20 @@ export function GraphPanel({
             runs={runs.data ?? []}
             dock={dock}
             onSelectFact={(id) => {
-              if (!model.byId.get(`f:${id}`)?.meta?.fact) void graph.focus(`fact:${id}`)
+              if (!fullModel.byId.get(`f:${id}`)?.meta?.fact) void graph.focus(`fact:${id}`)
               onSelect(`f:${id}`)
             }}
             onClose={() => onSelect(null)}
             onChanged={refresh}
             onOpenRun={onOpenRun}
             onOpenParticipantConversation={onOpenParticipantConversation}
-            treeActive={Boolean(treeIds)}
-            onOnlyTree={chain ? showOnlyTree : undefined}
-            onShowAll={showWholeGraph}
+            chainCount={chainActive ? projected?.nodes.length : undefined}
+            onOnlyPath={selected && chain && chain.main.length > 1 ? () => {
+              setPathScope({ root: selected, chain })
+              setShowPathMap(true)
+            } : undefined}
+            onViewPath={chainActive && compactMap ? () => setShowPathMap(true) : undefined}
+            onShowAll={() => setPathScope(null)}
           />
         </Suspense>
       )}
@@ -1019,7 +1075,7 @@ export function GraphPanel({
           When a node is pinned the right side belongs to its full NodePanel, so
           hovering other nodes must not cover it with a second card. 悬停预览关着
           时整张卡片也不存在：右侧栏只由点击打开。 */}
-      {hoverPreview && !chatDock && !listView && !node && (
+      {hoverPreview && !chainActive && !chatDock && !listView && !node && (
         <GraphHoverInspector model={model} selected={selected} pulseFor={pulseFor} width={dock.width} />
       )}
 
@@ -1041,7 +1097,8 @@ export function GraphPanel({
       {listView && (
         <GraphListView
           model={model}
-          selected={selected}
+          timeGate={timeGate}
+          selected={canvasSelection}
           matches={matches}
           activeMatch={activeMatchId}
           onSelect={handleCanvasSelect}

@@ -14,6 +14,7 @@ export interface AccessEntry {
   id: string; name: string; kind: 'browser' | 'state' | 'request'; origin: string; url: string
   account?: string; role?: string; tenant?: string; note?: string; session?: string; profile?: string; created_at: string
   lease?: BrowserLease
+  browser_control?: { mode: 'cdp' | 'managed'; session_recorded: boolean }
   intent_id?: string
 }
 export interface BrowserLease {
@@ -1756,29 +1757,24 @@ export interface ReviewRecord {
   verifier_run?: string
 }
 
-/**
- * One row of a report's `findings.json` after 4.1b: a report carries only the
- * conclusion's description, how to reproduce it, the evidence files it cites
- * and the review record for that assertion. There is no fixed outline, no
- * report-side grade and no confirmed/candidate state — the console renders these
- * four things and never re-grades or fills a missing value.
- *
- * Rows written before 4.1b may still carry `verdict`/`severity`/`location`/
- * `preconditions`/`impact`/`trace`; they are ignored (the fields do not exist on
- * this type) and the four fields below are rendered with fallbacks.
- */
-export interface ReportFinding {
+/** One assertion cited by a finding, with the supporting record. */
+export interface ReportFindingCitation {
   fact: string
   /** The assertion version the row described; absent on reports written before
    *  citations carried a version (unknown, never assumed current). */
   fact_claim_version?: number
-  title: string
-  description: string
-  reproduction: string
   /** Evidence file paths inside the report directory (`evidence/<id>-<name>`). */
   evidence: string[]
   /** The current assertion's review record, when one exists. */
   review?: ReviewRecord
+}
+
+/** One report entry, with additional citations when observations were merged. */
+export interface ReportFinding extends ReportFindingCitation {
+  title: string
+  description: string
+  reproduction: string
+  merged?: ReportFindingCitation[]
 }
 
 /** Something the review queue accepted: how many were queued, how many were

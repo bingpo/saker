@@ -31,6 +31,25 @@ export interface Camera {
   k: number
 }
 
+/** Right boundary of a lane, halfway to the next lane (or outer padding). */
+function laneEnd(bands: readonly DepthBand[], index: number): number {
+  const here = bands[index]
+  const next = bands[index + 1]
+  return next ? (here.x2 + next.x1) / 2 : here.x2 + 60
+}
+
+/** Bands are in ascending column order. Find the first one in the viewport. */
+export function firstVisibleLane(bands: readonly DepthBand[], left: number): number {
+  let start = 0
+  let end = bands.length
+  while (start < end) {
+    const middle = (start + end) >>> 1
+    if (laneEnd(bands, middle) < left) start = middle + 1
+    else end = middle
+  }
+  return start
+}
+
 /**
  * The circle drawn for one node at dot-level zoom.
  *
@@ -92,6 +111,7 @@ export interface PaintOptions {
   /** True = layout and drags are at rest: edge geometry and label buckets may be
    *  reused. False = rebuild the geometry every frame (nodes are still moving). */
   settled: boolean
+  pathMode?: boolean
   /** 0..1 eased focus dim (selection transition). undefined/1 = the cold alpha
    *  applies in full; a smaller value fades the dim in without moving anything. */
   focusMix?: number
@@ -1070,6 +1090,7 @@ export function paint(o: PaintOptions) {
   }
 
   // ---- depth bands (layered mode only) ----
+  const firstLane = o.layered ? firstVisibleLane(o.bands, vp.x0) : 0
   if (o.layered && o.bands.length > 0) {
     // Bands span the visible world (not just the nodes) so the columns read as
     // lanes. They tile the whole width — a column owns the space up to the
@@ -1077,26 +1098,21 @@ export function paint(o: PaintOptions) {
     // the hops instead of floating around each node cluster.
     const top = -cam.y / Math.max(cam.k, 0.001) - 40
     const bottom = (height - cam.y) / Math.max(cam.k, 0.001) + 40
-    const lanes = o.bands.map((band, i) => {
-      const prev = o.bands[i - 1]
-      const next = o.bands[i + 1]
-      const left = prev ? (prev.x2 + band.x1) / 2 : band.x1 - 60
-      const right = next ? (band.x2 + next.x1) / 2 : band.x2 + 60
-      return { band, left, right }
-    })
-    for (const [i, lane] of lanes.entries()) {
-      if (lane.right < vp.x0 || lane.left > vp.x1) continue
+    for (let i = firstLane; i < o.bands.length; i++) {
+      const left = i === 0 ? o.bands[0].x1 - 60 : laneEnd(o.bands, i - 1)
+      if (left > vp.x1) break
+      const right = laneEnd(o.bands, i)
       if (i % 2 === 0) {
         ctx.fillStyle = palette.band
-        ctx.fillRect(lane.left, top, lane.right - lane.left, bottom - top)
+        ctx.fillRect(left, top, right - left, bottom - top)
       }
-      if (i < lanes.length - 1) {
+      if (i < o.bands.length - 1) {
         ctx.strokeStyle = palette.divider
         ctx.lineWidth = 1 / Math.max(cam.k, 0.5)
         ctx.setLineDash([2 / cam.k, 8 / cam.k])
         ctx.beginPath()
-        ctx.moveTo(lane.right, top)
-        ctx.lineTo(lane.right, bottom)
+        ctx.moveTo(right, top)
+        ctx.lineTo(right, bottom)
         ctx.stroke()
         ctx.setLineDash([])
       }
@@ -1142,6 +1158,22 @@ export function paint(o: PaintOptions) {
     ctx.font = `${11}px "JetBrains Mono","Cascadia Code",monospace`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
+    if (o.pathMode) {
+      // Put the caption below the path so a selected title cannot cover an arrow.
+      const label = fitText(ctx, n.label, 132)
+      const labelWidth = ctx.measureText(label).width
+      const y = n.y + r + 24
+      const box = { x1: n.x - labelWidth / 2 - 4, x2: n.x + labelWidth / 2 + 4, y1: y - 8, y2: y + 8 }
+      if (tier !== 'always' && boxes.overlaps(box, 2)) return
+      boxes.insert(box)
+      ctx.globalAlpha = alpha * 0.92
+      ctx.fillStyle = palette.labelBg
+      ctx.fillRect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+      ctx.textAlign = 'center'
+      ctx.fillStyle = palette.labelInk
+      ctx.fillText(label, n.x, y)
+      return
+    }
     // The pointer asks for the name: give hover/selection more of the title
     // before it is ellipsised. Background labels stay short so they do not
     // crowd the map; a chain fact gets just enough to tell two facts apart.
@@ -1926,7 +1958,7 @@ export function paint(o: PaintOptions) {
     // The short label is the answer to "which fact is this", nothing more; a
     // closure too large for a readable map stays unlabelled.
     const onChain =
-      n.type === 'fact' && o.focus !== null && o.focus !== undefined && o.focus.has(n.id) && o.focus.size <= FOCUS_LABEL_MAX
+      n.type === 'fact' && (o.pathMode || (o.focus?.has(n.id) && o.focus.size <= FOCUS_LABEL_MAX))
     if (
       (n.type === 'fact' || n.type === 'boundary') &&
       (isSel || isHover || isMatch || level.factLabels || onChain)
@@ -1989,10 +2021,12 @@ export function paint(o: PaintOptions) {
     ctx.font = `600 11px "Inter","PingFang SC","Microsoft YaHei",sans-serif`
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
-    const left = 252
+    const left = o.leftInset || 24
     const right = width - 268
-    for (const band of o.bands) {
-      if (band.x2 < vp.x0 || band.x1 > vp.x1) continue
+    for (let i = firstLane; i < o.bands.length; i++) {
+      const band = o.bands[i]
+      if (band.x1 > vp.x1) break
+      if (band.x2 < vp.x0) continue
       const sx = cam.x + ((band.x1 + band.x2) / 2) * cam.k
       if (sx < left || sx > right) continue
       ctx.fillStyle = colors.ink3

@@ -116,6 +116,33 @@ export function cursorFraction(timeline: GraphTimeline, cursor: number): number 
   return Math.min(1, Math.max(0, cursor / last))
 }
 
+export interface TimelineAnchor {
+  id: string
+  at: number
+}
+
+export function timelineAnchor(timeline: GraphTimeline, index: number | null): TimelineAnchor | null {
+  if (index === null || index < 0 || index >= timeline.order.length) return null
+  return { id: timeline.order[index], at: Date.parse(timeline.times[index]) }
+}
+
+/** Keep the same historical record when refresh inserts rows before it.
+ * If it disappears, keep the preceding cutoff in ledger order. */
+export function timelineCursor(timeline: GraphTimeline, anchor: TimelineAnchor | null): number | null {
+  if (!anchor || timeline.order.length === 0) return null
+  const rank = timeline.rank.get(anchor.id)
+  if (rank !== undefined) return rank
+  let first = 0
+  let end = timeline.order.length
+  while (first < end) {
+    const index = (first + end) >>> 1
+    const at = Date.parse(timeline.times[index])
+    if (at < anchor.at || (at === anchor.at && timeline.order[index] < anchor.id)) first = index + 1
+    else end = index
+  }
+  return Math.max(0, first - 1)
+}
+
 /**
  * Playback position after `elapsed` of `duration`: a row index, or null once the
  * last row is reached (the bar stores that same state as "latest").
@@ -164,7 +191,7 @@ export function revealedIn(
   cursor: number,
   id: string,
 ): boolean {
-  const at = rank.get(id)
+  const at = rank.get(id) ?? (id.startsWith('w:') ? rank.get(`s:${id.slice(2)}`) : undefined)
   return at === undefined || at <= cursor
 }
 
@@ -180,6 +207,10 @@ export function visibleAt(timeline: GraphTimeline, id: string, cursor: number): 
 export interface TimelineGate {
   rank: ReadonlyMap<string, number>
   cursor: number
+}
+
+export function isRevealed(gate: TimelineGate | null | undefined, id: string): boolean {
+  return !gate || revealedIn(gate.rank, gate.cursor, id)
 }
 
 /**

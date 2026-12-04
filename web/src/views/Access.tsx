@@ -1,29 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowRight, Check, ChevronDown, FileKey2, Fingerprint, History, KeyRound, Loader2, Monitor, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowDownRight, ArrowRight, Check, FileKey2, History, KeyRound, Loader2, Monitor, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import {
   Badge,
   Button,
   Callout,
   EmptyState,
-  Field,
-  Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   SkeletonList,
   StatusIndicator,
   Textarea,
   useConfirm,
 } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
+import { BrowserConnectionForm } from '@/components/BrowserConnectionForm'
 import { BrowserOccupancy } from '@/components/BrowserOccupancy'
 import { api } from '@/lib/api'
 import { useConsoleLocation, usePoll } from '@/lib/hooks'
 import type { AsyncState } from '@/lib/hooks'
-import { createRequestGate } from '@/lib/requests'
-import { canOperateBrowser } from '@/lib/access'
+import { browserOccupancyLabel, canOperateBrowser } from '@/lib/access'
 import { fmtTime } from '@/lib/format'
 import { navigate } from '@/lib/navigation'
 import { findAuthorization } from '@/lib/record-links'
@@ -32,21 +25,12 @@ import type { AccessEntry, OperatorInbox, OperatorRequest } from '@/lib/types'
 
 const LABEL = { browser: '浏览器现场', state: '登录状态文件', request: '已认证请求' }
 const message = (e: unknown) => e instanceof Error ? e.message : String(e)
-type Mode = 'cdp' | 'new' | 'state' | 'request'
-/** Radix Select forbids an empty item value; this sentinel means "use a browser". */
-const USE_BROWSER = '__browser'
+type BrowserAction = 'open' | 'detach'
+const browserResult = {
+  open: '浏览器已准备',
+  detach: '浏览器会话操作已结束',
+}
 
-/**
- * Access is two jobs on one page, read top to bottom:
- *   1. 待你处理 — live human handoffs (scan a QR code, solve a captcha). These are
- *      time-sensitive cards, each with its own completion form.
- *   2. 浏览器与已保存材料 — the durable resources. Each card separates "what the
- *      material is" (header) from "who is holding it" (the recessed occupancy
- *      strip) from "what I can do" (the action row).
- *
- * Every destructive action (delete a material) goes through the shared confirm
- * dialog with the destructive style.
- */
 export function Access({ inbox }: {
   /** The shell's inbox poll. It used to be a second read of the same endpoint at
    *  its own cadence (8s while a record was open, else 15s); one source now feeds
@@ -60,6 +44,11 @@ export function Access({ inbox }: {
   // current degrades to "not found" instead of showing the first row.
   const location = useConsoleLocation()
   const focusedID = location.searchParams.get('id') ?? ''
+  const handoffID = location.searchParams.get('handoff')
+  const hasHandoff = Boolean(handoffID && waiting.data?.some((item) => item.request.id === handoffID))
+  useEffect(() => {
+    if (hasHandoff) document.getElementById('focused-handoff')?.focus()
+  }, [handoffID, hasHandoff])
   // The inbox read is the shell's (passed in), not a page-owned poll. It serves
   // the ?id= record and the recently closed requests whose status and
   // resolution disagree; the pending requests list below has its own poll.
@@ -87,88 +76,73 @@ export function Access({ inbox }: {
     params.delete('id')
     navigate(`${window.location.pathname}?${params}`)
   }
-  const [adding, setAdding] = useState(false)
-  const [context, setContext] = useState<OperatorRequest | null>(null)
-  const [mode, setMode] = useState<Mode>('cdp')
-  const [name, setName] = useState('')
-  const [origin, setOrigin] = useState('')
-  const [cdp, setCDP] = useState('')
-  const [material, setMaterial] = useState('')
-  const [reading, setReading] = useState(false)
-  const [fileReads] = useState(() => createRequestGate<string>())
+  const [formConfig, setFormConfig] = useState<{ context?: OperatorRequest }>()
   const [busy, setBusy] = useState('')
-  const [error, setError] = useState('')
-  const [receipt, setReceipt] = useState('')
+  const operation = useRef(false)
+  const [notice, setNotice] = useState<{ id: string; summary: string; output?: string; error?: boolean }>()
+  const [handoffReceipt, setHandoffReceipt] = useState('')
   const form = useRef<HTMLDivElement>(null)
   const confirm = useConfirm()
-  // A manual refresh has to cover the shell-owned inbox too: this page reads the
-  // focused record and the overlap list from it, so a create/complete action
-  // would otherwise leave the record it just changed stale until the next shell
-  // period.
   const refresh = () => { list.reload(); waiting.reload(); inbox.reload() }
-  useEffect(() => () => fileReads.invalidate(), [fileReads])
-  function changeMode(next: Mode) {
-    fileReads.invalidate(); setReading(false); setMaterial(''); setMode(next); setError('')
+
+  function prepare(context?: OperatorRequest) {
+    setFormConfig({ context })
+    requestAnimationFrame(() => form.current?.focus())
   }
-  function prepare(item: OperatorRequest | null = null) {
-    setContext(item); setAdding(true); setName(''); setOrigin(''); setCDP(''); setReceipt('')
-    changeMode(item ? 'new' : 'cdp')
-    requestAnimationFrame(() => form.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
-  }
-  function readMaterial(file?: File) {
-    if (!file) return
-    void fileReads.run(async () => {
-      if (file.size > 2 * 1024 * 1024) throw new Error('材料超过 2 MiB')
-      return file.text()
-    }, {
-      start: () => { setMaterial(''); setError(''); setReading(true) }, value: setMaterial,
-      error: e => setError(message(e)), finish: () => setReading(false),
-    }, true)
-  }
-  async function openBrowser(entry: AccessEntry) {
-    let lease = entry.lease
-    if (!lease) lease = (await api.browserLease(entry.id, { action: 'acquire' })).lease
-    if (!lease || !canOperateBrowser({ ...entry, lease })) throw new Error('浏览器正在由执行者使用，或需要先确认恢复')
-    const result = await api.browserAction(entry.id, 'open', lease.id)
-    setReceipt(`${entry.name}\n${result.output}`)
-  }
-  async function create(e: FormEvent) {
-    e.preventDefault()
-    if (reading || busy) return
-    setBusy('create'); setError(''); setReceipt('')
+
+  async function runChange(id: string, change: () => Promise<void>) {
+    if (operation.current) return false
+    operation.current = true
+    setBusy(id)
+    setNotice(current => current?.id === id ? undefined : current)
     try {
-      const browser = mode === 'cdp' || mode === 'new'
-      const entry = await api.createAccess({ name: name.trim(), kind: browser ? 'browser' : mode,
-        origin: mode === 'cdp' ? '' : origin.trim(), cdp_url: mode === 'cdp' ? cdp.trim() : '',
-        ...(context ? { intent_id: context.intent_id, request_id: context.request.id } : {}),
-        ...(!browser ? { material: JSON.parse(material) } : {}) })
-      setAdding(false); setMaterial(''); setName(''); setCDP(''); setContext(null)
-      // Keep successful registration if connecting fails, so retrying uses the
-      // same resource instead of registering an external browser twice.
-      if (browser) await openBrowser(entry)
-    } catch (e) { setError(message(e)) } finally { setBusy(''); refresh() }
-  }
-  async function action(entry: AccessEntry, op: 'open' | 'inspect' | 'save' | 'detach') {
-    if (busy) return
-    setBusy(entry.id); setError(''); setReceipt('')
-    try {
-      if (op === 'open') await openBrowser(entry)
-      else {
-        if (!canOperateBrowser(entry) || !entry.lease) return
-        const result = await api.browserAction(entry.id, op, entry.lease.id)
-        setReceipt(`${entry.name}\n${result.output}`)
-      }
-    } catch (e) { setError(message(e)) } finally { setBusy(''); list.reload() }
-  }
-  async function changeLease(entry: AccessEntry, action: 'acquire' | 'release' | 'recover', note?: string) {
-    if (busy) return false
-    setBusy(entry.id); setError('')
-    try {
-      await api.browserLease(entry.id, { action, lease_id: entry.lease?.id, note, ...(action === 'recover' ? { confirmed_idle: true } : {}) })
+      await change()
       return true
-    } catch (e) { setError(message(e)); return false }
-    finally { setBusy(''); list.reload() }
+    } finally {
+      operation.current = false
+      setBusy('')
+      refresh()
+    }
   }
+
+  async function browserAction(entry: AccessEntry, action: BrowserAction) {
+    try {
+      let lease = entry.lease
+      if (action === 'open' && !lease) lease = (await api.browserLease(entry.id, { action: 'acquire' })).lease
+      if (!lease || !canOperateBrowser({ ...entry, lease })) throw new Error('浏览器现场当前不可操作，请查看占用状态。')
+      const result = await api.browserAction(entry.id, action, lease.id)
+      setNotice({
+        id: entry.id,
+        summary: browserResult[action],
+        output: result.output,
+      })
+    } catch (e) {
+      setNotice({ id: entry.id, summary: message(e), error: true })
+    }
+  }
+
+  async function create(input: Parameters<typeof api.createAccess>[0]) {
+    await runChange('create', async () => {
+      const entry = await api.createAccess(input)
+      setFormConfig(undefined)
+      await browserAction(entry, 'open')
+    })
+  }
+
+  async function changeLease(entry: AccessEntry, action: 'acquire' | 'release' | 'recover', note?: string) {
+    return runChange(entry.id, async () => {
+      await api.browserLease(entry.id, {
+        action, lease_id: entry.lease?.id, note,
+        ...(action === 'recover' ? { confirmed_idle: true } : {}),
+      })
+      const summary = { acquire: '现场已由你领取', release: '现场已归还', recover: '现场已恢复为空闲' }
+      setNotice({ id: entry.id, summary: summary[action] })
+    }).catch(e => {
+      setNotice({ id: entry.id, summary: message(e), error: true })
+      return false
+    })
+  }
+
   async function remove(entry: AccessEntry) {
     if (!await confirm({
       title: '删除登录材料',
@@ -177,20 +151,22 @@ export function Access({ inbox }: {
       confirmLabel: '删除材料',
       cancelLabel: '取消',
     })) return
-    setBusy(entry.id); setError('')
-    try { await api.deleteAccess(entry.id) } catch (e) { setError(message(e)) } finally { setBusy(''); list.reload() }
+    await runChange(entry.id, async () => { await api.deleteAccess(entry.id) }).catch(e => {
+      setNotice({ id: entry.id, summary: message(e), error: true })
+    })
   }
 
   const pending = (waiting.data ?? []).filter(item => !item.request.completed_at)
-  const completed = (waiting.data ?? []).some(item => item.request.completed_at)
-  const browser = mode === 'cdp' || mode === 'new'
+  const submitted = (waiting.data ?? []).filter(item => item.request.completed_at)
   const entries = list.data ?? []
+  const browsers = entries.filter(entry => entry.kind === 'browser')
+  const materials = entries.filter(entry => entry.kind !== 'browser')
   const refreshing = list.refreshing || waiting.refreshing
 
   return (
     <Page
       title="访问与交接"
-      subtitle="执行者处理登录，需要扫码或验证码时在这里接手"
+      subtitle="接手执行者关联的浏览器，处理扫码、验证码和人工确认。"
       className="@container"
       actions={
         <Button
@@ -206,25 +182,7 @@ export function Access({ inbox }: {
         </Button>
       }
     >
-      <div className="mx-auto max-w-[1200px] space-y-5 pb-6">
-        <Panel
-          title={
-            <span className="flex items-center gap-2">
-              <Fingerprint className="h-4 w-4 text-ink-3" />
-              扫码、验证码与人工确认
-            </span>
-          }
-          extra={
-            <Button size="sm" variant="outline" onClick={() => prepare()}>
-              <Plus className="h-3.5 w-3.5" /> 连接浏览器
-            </Button>
-          }
-        >
-          <p className="text-[13px] leading-relaxed text-ink-2">
-            用户名密码可直接通过意图或插话提供，执行者自行登录。需要人工操作时会带着浏览器现场来申请，完成后继续原意图。
-          </p>
-        </Panel>
-
+      <div className="mx-auto max-w-[1440px] space-y-5 pb-6">
         {focusedID && (
           <Panel
             data-testid="access-authorization"
@@ -305,62 +263,167 @@ export function Access({ inbox }: {
           </Panel>
         )}
 
-        {(error || list.error || waiting.error) && (          <div role="alert">
-            <Callout tone="destructive">
-              {error || list.error || waiting.error}
-              <Button size="xs" variant="outline" className="ml-2" onClick={refresh}>
-                重试
-              </Button>
-            </Callout>
-          </div>
-        )}
-
-        <section aria-label="等待人工处理" className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="saker-section-title">人工操作请求</h2>
-            <Badge size="sm" variant={pending.length > 0 ? 'warning' : 'muted'}>
-              <span className="saker-nums font-mono">{pending.length}</span>
-            </Badge>
-            <span className="ml-auto text-[11px] leading-4 text-ink-3">
-              需要扫码 / 验证码时，执行者会带着现场来申请
-            </span>
-          </div>
-          {waiting.loading ? (
-            <SkeletonList count={1} />
-          ) : waiting.error && !waiting.data ? (
-            <Callout tone="warning">
-              暂时无法确认人工请求，请刷新重试。
-            </Callout>
-          ) : pending.length === 0 ? (
-            <div className="saker-panel flex items-start gap-3 rounded-xl px-4 py-5">
-              <Check className="mt-0.5 h-4 w-4 shrink-0 text-success" />
-              <div className="min-w-0">
-                <p className="text-[13px] font-medium leading-5 text-ink">当前没有人工操作请求</p>
-                <p className="mt-0.5 text-[12px] leading-relaxed text-ink-2">
-                  无需提前登录或准备材料，可以直接派发意图。
-                </p>
+        <div className="grid items-start gap-x-6 gap-y-8 @5xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+          <section aria-labelledby="access-handoff-title" className="min-w-0 space-y-3">
+            <header className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1">
+              <h2 id="access-handoff-title" className="text-base font-semibold text-ink">人工操作请求</h2>
+              {waiting.data && <Badge size="sm" variant={pending.length ? 'warning' : 'muted'}>{pending.length} 待处理</Badge>}
+            </header>
+            {waiting.error && (
+              <div role="alert"><Callout tone="warning">读取人工请求失败。{waiting.error}</Callout></div>
+            )}
+            {handoffID && waiting.data && !waiting.error && !hasHandoff && (
+              <p role="status" className="rounded-lg border border-hairline px-3 py-2 text-xs text-ink-2">这条人工操作请求已不在当前列表中。</p>
+            )}
+            {waiting.loading && !waiting.data ? (
+              <SkeletonList count={1} />
+            ) : pending.length === 0 && waiting.data ? (
+              <div className="saker-panel flex items-start gap-3 rounded-xl p-4">
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-success/10 text-success"><Check className="h-4 w-4" /></span>
+                <div>
+                  <p className="text-[13px] font-medium text-ink">当前没有人工操作请求</p>
+                  <p className="mt-1 text-xs leading-relaxed text-ink-2">执行者需要扫码、验证码或人工确认时，请求会出现在这里。</p>
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="grid gap-3 @5xl:grid-cols-2">
-              {pending.map(item => (
+            ) : (
+              pending.map(item => (
                 <OperatorCard
                   key={item.request.id}
                   item={item}
-                  entries={entries}
+                  focused={item.request.id === handoffID}
+                  entries={list.data}
                   disabled={!!busy}
                   onPrepare={() => prepare(item)}
-                  onComplete={refresh}
+                  onSubmit={async change => {
+                    await runChange(item.request.id, async () => {
+                      await change()
+                      setHandoffReceipt(item.title)
+                    })
+                  }}
                 />
-              ))}
-            </div>
-          )}
-          {completed && (
-            <p className="text-[11px] leading-4 text-ink-3">
-              人工回执已提交，等待原意图恢复，无需重复提交。
+              ))
+            )}
+            {handoffReceipt && <p role="status" className="rounded-lg bg-success/10 px-3 py-2 text-xs text-ink">「{handoffReceipt}」的人工回执已提交。</p>}
+            {submitted.length > 0 && (
+              <details className="saker-panel rounded-lg px-4 py-3 text-xs text-ink-2" open>
+                <summary className="cursor-pointer font-medium">已提交的人工回执 · {submitted.length}</summary>
+                <ul className="mt-2 space-y-2">
+                  {submitted.map(item => (
+                    <li
+                      key={item.request.id}
+                      id={item.request.id === handoffID ? 'focused-handoff' : undefined}
+                      tabIndex={item.request.id === handoffID ? -1 : undefined}
+                      className="saker-break space-y-1 focus:outline-2 focus:outline-ring"
+                    >
+                      <span>{item.title} · {fmtTime(item.request.completed_at)}</span>
+                      <p>{item.request.resolution === 'unavailable' ? '人工操作未完成' : '人工已处理 · 登录结果待核对'}</p>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </section>
+
+          <section aria-labelledby="access-resources-title" className="min-w-0 space-y-3">
+            <header className="flex min-h-10 flex-wrap items-center justify-between gap-2">
+              <h2 id="access-resources-title" className="text-base font-semibold text-ink">浏览器现场</h2>
+              <Button size="sm" disabled={!!busy} onClick={() => prepare()}>
+                <Plus className="h-4 w-4" /> 连接浏览器
+              </Button>
+            </header>
+            <p className="px-1 text-xs leading-relaxed text-ink-2">
+              一个现场可包含多个站点和标签页。同一站点的不同账号使用独立浏览器配置文件。
             </p>
-          )}
-        </section>
+            {formConfig && (
+              <div ref={form} tabIndex={-1} className="rounded-xl focus-visible:outline-2 focus-visible:outline-ring">
+                <BrowserConnectionForm
+                  key={formConfig.context?.request.id ?? 'project'}
+                  context={formConfig.context}
+                  busy={!!busy}
+                  onClose={() => setFormConfig(undefined)}
+                  onSave={create}
+                />
+              </div>
+            )}
+            {list.error && <div role="alert"><Callout tone="warning">读取登录材料失败。{list.error}</Callout></div>}
+            {list.loading && !list.data ? (
+              <SkeletonList count={2} />
+            ) : browsers.length === 0 && list.data && !formConfig ? (
+              <Panel bodyClassName="p-0">
+                <EmptyState icon={FileKey2} title="暂无浏览器现场" description="可连接已有浏览器，也可打开新窗口用于登录。" />
+              </Panel>
+            ) : null}
+            {[{ name: '', rows: browsers }, { name: '历史登录材料', rows: materials }].map(({ name, rows }) => rows.length > 0 && (
+              <div key={name} className="space-y-2">
+                {name && <h3 className="px-1 text-xs font-medium text-ink-2">{name} · {rows.length}</h3>}
+                {rows.map(entry => (
+                  <Panel
+                    key={entry.id}
+                    id={resourceAnchor(entry.id)}
+                    tabIndex={-1}
+                    className="scroll-mt-3 focus:outline-2 focus:outline-ring"
+                    title={
+                      <span className="flex min-w-0 items-start gap-2">
+                        {entry.kind === 'browser' ? <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-ink-3" /> : <FileKey2 className="mt-0.5 h-4 w-4 shrink-0 text-ink-3" />}
+                        <span className="saker-break">{entry.name}</span>
+                      </span>
+                    }
+                    extra={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="text-ink-3 hover:bg-destructive/10 hover:text-destructive"
+                        title={entry.lease ? '先归还现场再删除' : '删除材料'}
+                        aria-label={`删除材料：${entry.name}`}
+                        disabled={!!busy || !!entry.lease}
+                        onClick={() => void remove(entry)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    }
+                  >
+                    {(entry.url || entry.origin) && <p className="saker-break mb-2 font-mono text-[11px] text-ink-2">{entry.url || entry.origin}</p>}
+                    {entry.kind === 'browser' ? (
+                      <>
+                        <BrowserOccupancy
+                          key={entry.lease?.id ?? 'idle'}
+                          entry={entry}
+                          busy={!!busy}
+                          onChange={(action, note) => changeLease(entry, action, note)}
+                        />
+                        <BrowserConsoleActions
+                          entry={entry}
+                          busy={!!busy}
+                          onAcquire={() => void changeLease(entry, 'acquire')}
+                          onAction={action => void runChange(entry.id, () => browserAction(entry, action))}
+                        />
+                      </>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-2">
+                        <Badge size="sm" variant="muted">{LABEL[entry.kind]}</Badge>
+                        {fmtTime(entry.created_at)}
+                      </div>
+                    )}
+                    {busy === entry.id && <p role="status" className="mt-3 text-xs text-ink-2">正在处理…</p>}
+                    {notice?.id === entry.id && (
+                      <div className="mt-3 space-y-2 border-t border-hairline pt-3">
+                        <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'saker-break text-xs text-destructive' : 'saker-break text-xs text-ink'}>
+                          {notice.summary}
+                        </p>
+                        {notice.output && (
+                          <details className="saker-inset rounded-lg p-2" open>
+                            <summary className="cursor-pointer text-xs text-ink-2">浏览器返回</summary>
+                            <pre className="saker-break mt-2 max-h-44 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-ink-2">{notice.output}</pre>
+                          </details>
+                        )}
+                      </div>
+                    )}
+                  </Panel>
+                ))}
+              </div>
+            ))}
+          </section>
+        </div>
 
         {/* Secondary: a closed request is not work waiting on the operator, so it
             sits below 待你处理 — but an inconsistent pair is still shown, because
@@ -404,328 +467,165 @@ export function Access({ inbox }: {
           </Panel>
         )}
 
-        {adding && (
-          <div ref={form}>
-            <Panel
-              title={context ? `为「${context.title}」准备登录现场` : '连接浏览器'}
-              extra={
-                <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setAdding(false)}>
-                  收起
-                </Button>
-              }
-            >
-              <form onSubmit={create} className="space-y-4">
-                <div className="flex flex-wrap gap-2" role="group" aria-label="连接方式">
-                  {([['cdp', '连接已有浏览器'], ['new', '打开新浏览器']] as const).map(([value, label]) => (
-                    <Button
-                      key={value}
-                      type="button"
-                      size="sm"
-                      disabled={!!busy}
-                      variant={mode === value ? 'soft' : 'outline'}
-                      active={mode === value}
-                      onClick={() => changeMode(value)}
-                    >
-                      {label}
-                    </Button>
-                  ))}
-                </div>
-                <p className="text-[12px] leading-relaxed text-ink-3">
-                  {context ? '关联这次人工请求，操作完成后回到原意图。' : '可直接连接，也可等待执行者申请后再处理。'}
-                </p>
-                {mode === 'cdp' ? (
-                  <Field
-                    label="CDP 地址"
-                    hint="连接整个浏览器，可保留多个站点的标签页。浏览器需已开启调试端口；WSL 可用 Windows 的端口转发，填网关地址（如 http://172.26.64.1:9222）。"
-                  >
-                    <Input
-                      required
-                      type="url"
-                      placeholder="http://127.0.0.1:9222"
-                      disabled={!!busy}
-                      value={cdp}
-                      onChange={e => setCDP(e.target.value)}
-                      className="h-8 font-mono text-[12px]"
-                      inputMode="url"
-                      autoComplete="url"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
-                    />
-                  </Field>
-                ) : (
-                  <Field label="站点 / 登录页">
-                    <Input
-                      required
-                      type="url"
-                      placeholder="https://app.example/login"
-                      disabled={!!busy}
-                      value={origin}
-                      onChange={e => setOrigin(e.target.value)}
-                      className="h-8 font-mono text-[12px]"
-                      inputMode="url"
-                      autoComplete="url"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      spellCheck={false}
-                    />
-                  </Field>
-                )}
-                <details className="rounded-lg border border-hairline bg-surface-2/40 p-3">
-                  <summary className="cursor-pointer select-none text-[12px] text-ink-2 hover:text-ink">
-                    更多：命名或导入已有材料
-                  </summary>
-                  <div className="mt-3 space-y-3 border-t border-hairline pt-3">
-                    <Field label="名称（可选）" hint="默认自动生成；多账号时可用名称区分各自的浏览器。">
-                      <Input
-                        maxLength={100}
-                        disabled={!!busy}
-                        value={name}
-                        onChange={e => setName(e.target.value)}
-                        className="h-8 text-[12px]"
-                        autoComplete="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                      />
-                    </Field>
-                    <Field label="导入材料">
-                      <Select
-                        value={browser ? USE_BROWSER : mode}
-                        onValueChange={v => changeMode((v === USE_BROWSER ? 'cdp' : v) as Mode)}
-                        disabled={!!busy}
-                      >
-                        <SelectTrigger className="h-8 text-[12px]" aria-label="导入材料">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value={USE_BROWSER}>使用浏览器</SelectItem>
-                          <SelectItem value="state">登录状态 JSON</SelectItem>
-                          <SelectItem value="request">已认证请求 JSON</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </Field>
-                    {!browser && (
-                      <Field label={mode === 'state' ? '状态 JSON（cookies / origins）' : '请求 JSON（method / url / headers / body）'}>
-                        <input
-                          aria-label="选择登录材料文件"
-                          type="file"
-                          accept=".json,application/json"
-                          disabled={!!busy}
-                          className="mb-2 block w-full rounded-lg border border-dashed border-hairline bg-surface-2/30 p-2.5 text-[12px] text-ink-2 file:mr-2 file:rounded file:border-0 file:bg-surface-2 file:px-2 file:py-1 file:text-[11px] file:text-ink-2"
-                          onChange={e => readMaterial(e.target.files?.[0])}
-                        />
-                        <Textarea
-                          required
-                          disabled={reading || !!busy}
-                          aria-label="登录材料 JSON"
-                          rows={6}
-                          className="font-mono text-[12px]"
-                          value={material}
-                          onChange={e => setMaterial(e.target.value)}
-                          placeholder={mode === 'state' ? '{"cookies":[],"origins":[]}' : '{"method":"GET","url":"https://app.example/me","headers":{"Authorization":"Bearer …"}}'}
-                        />
-                        {reading && (
-                          <p role="status" className="mt-2 text-[12px] text-ink-3">
-                            正在读取文件…
-                          </p>
-                        )}
-                      </Field>
-                    )}
-                  </div>
-                </details>
-                <Button type="submit" size="sm" disabled={!!busy || reading}>
-                  {busy === 'create' ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : null}
-                  {busy === 'create' ? '正在准备…' : browser ? '连接并打开' : '保存材料'}
-                </Button>
-              </form>
-            </Panel>
-          </div>
-        )}
-
-        <section aria-label="登录材料" className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="saker-section-title">浏览器与已保存材料</h2>
-            <Badge size="sm" variant="muted">
-              <span className="saker-nums font-mono">{entries.length}</span>
-            </Badge>
-            <span className="ml-auto text-[11px] leading-4 text-ink-3">
-              多个浏览器可并行；相同站点不同账号需独立浏览器会话
-            </span>
-          </div>
-
-          {list.loading ? (
-            <SkeletonList count={2} />
-          ) : entries.length === 0 ? (
-            <Panel bodyClassName="p-0">
-              <EmptyState
-                icon={FileKey2}
-                title="还没有登录现场"
-                description="执行者申请时可以直接关联自己的浏览器，也可以手动连接。"
-                action={
-                  <Button size="sm" variant="outline" onClick={() => prepare()}>
-                    <Plus className="h-3.5 w-3.5" /> 连接浏览器
-                  </Button>
-                }
-              />
-            </Panel>
-          ) : (
-            <div className="grid items-start gap-3 @3xl:grid-cols-2">
-              {entries.map(entry => (
-                <Panel
-                  key={entry.id}
-                  title={
-                    <span className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Badge size="sm" variant="muted">{LABEL[entry.kind]}</Badge>
-                      <span className="saker-break">{entry.name}</span>
-                    </span>
-                  }
-                  extra={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="text-ink-3 hover:bg-destructive/10 hover:text-destructive"
-                      title={entry.lease ? '先归还现场再删除' : '删除材料'}
-                      aria-label={`删除材料：${entry.name}`}
-                      disabled={!!busy || !!entry.lease}
-                      onClick={() => remove(entry)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  }
-                >
-                  {(entry.url || entry.origin) && (
-                    <p className="saker-break mb-3 font-mono text-[11px] leading-4 text-ink-3">
-                      {entry.url || entry.origin}
-                    </p>
-                  )}
-                  {entry.kind === 'browser' ? (
-                    <>
-                      <BrowserOccupancy
-                        key={entry.lease?.id ?? 'idle'}
-                        entry={entry}
-                        busy={!!busy}
-                        onChange={(op, note) => changeLease(entry, op, note)}
-                      />
-                      <div className="flex flex-wrap gap-1.5 border-t border-hairline pt-3">
-                        <Button
-                          size="sm"
-                          variant="soft"
-                          disabled={!!busy || (!!entry.lease && !canOperateBrowser(entry))}
-                          onClick={() => action(entry, 'open')}
-                        >
-                          <Monitor className="h-3.5 w-3.5" /> 打开 / 接管
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={!!busy || !canOperateBrowser(entry)} onClick={() => action(entry, 'inspect')}>
-                          查看页面
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={!!busy || !canOperateBrowser(entry)} onClick={() => action(entry, 'save')}>
-                          保存状态
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={!!busy || !canOperateBrowser(entry)} onClick={() => action(entry, 'detach')}>
-                          结束连接
-                        </Button>
-                      </div>
-                    </>
-                  ) : (
-                    <p className="text-[12px] leading-relaxed text-ink-2">派发或续轮时提供给执行者。</p>
-                  )}
-                </Panel>
-              ))}
-            </div>
-          )}
-
-          {receipt && (
-            // The last read page is a second confirmation surface for scanning
-            // and captcha, but it is reference material: closed until asked for.
-            <details className="saker-panel rounded-xl">
-              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-4 py-3 text-[12px] text-ink-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden [&[open]>svg]:rotate-180">
-                <Monitor className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" />
-                <span className="saker-section-title">最近一次读取的浏览器页面</span>
-                <Badge size="sm" variant="info" className="ml-auto">已读取</Badge>
-                <ChevronDown className="h-4 w-4 shrink-0 text-ink-3 transition-transform" aria-hidden="true" />
-              </summary>
-              <pre className="saker-inset saker-break max-h-48 overflow-auto whitespace-pre-wrap rounded-lg p-3 font-mono text-[11px] leading-relaxed text-ink-2">
-                {receipt}
-              </pre>
-            </details>
-          )}
-
-          <p className="text-[11px] leading-relaxed text-ink-3">
-            多站点可共用一个浏览器。相同站点的不同账号需独立浏览器会话；使用外部 CDP 时分别启动独立用户目录与端口。Chrome 136+ 的调试端口只监听 loopback，WSL 需先在 Windows 上把网关地址的端口转发到调试端口。标签页共享登录状态，不能用于隔离同站点账号。
-          </p>
-        </section>
       </div>
     </Page>
   )
 }
 
-function OperatorCard({ item, entries, disabled, onPrepare, onComplete }: { item: OperatorRequest; entries: AccessEntry[]; disabled: boolean; onPrepare: () => void; onComplete: () => void }) {
+function resourceAnchor(id: string) {
+  return `access-resource-${id}`
+}
+
+function BrowserConsoleActions({ entry, busy, onAcquire, onAction }: {
+  entry: AccessEntry
+  busy: boolean
+  onAcquire: () => void
+  onAction: (action: BrowserAction) => void
+}) {
+  const control = entry.browser_control
+  const owned = canOperateBrowser(entry)
+  if (entry.lease && !owned) return null
+  if (control?.session_recorded) {
+    return entry.lease ? (
+      <div className="space-y-1.5">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => onAction('detach')}>
+          {control.mode === 'cdp' ? '断开 CDP' : '关闭浏览器'}
+        </Button>
+        <p className="text-xs leading-relaxed text-ink-2">
+          {control.mode === 'cdp' ? '断开后，外部浏览器和标签页继续保留。' : '关闭会结束 Saker 打开的浏览器会话。'}
+        </p>
+      </div>
+    ) : (
+      <div className="space-y-1.5">
+        <Button size="sm" variant="soft" disabled={busy} onClick={onAcquire}>领取现场</Button>
+        <p className="text-xs leading-relaxed text-ink-2">领取后由你接手已有浏览器，原标签页继续保留。</p>
+      </div>
+    )
+  }
+
+  const label = control?.mode === 'cdp' ? '连接已有浏览器' : control?.mode === 'managed' ? '启动浏览器' : '准备浏览器'
+  return (
+    <div className="space-y-1.5">
+      <Button size="sm" variant="soft" disabled={busy} onClick={() => onAction('open')}>
+        <Monitor className="h-3.5 w-3.5" /> {label}
+      </Button>
+      {control && (
+        <p className="text-xs leading-relaxed text-ink-2">
+          {control.mode === 'cdp' ? '接入现有浏览器，保留标签页和登录状态。' : '在执行宿主上打开一个可见窗口。'}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function OperatorCard({ item, focused, entries, disabled, onPrepare, onSubmit }: {
+  item: OperatorRequest
+  focused: boolean
+  entries?: AccessEntry[]
+  disabled: boolean
+  onPrepare: () => void
+  onSubmit: (change: () => Promise<void>) => Promise<void>
+}) {
   const [response, setResponse] = useState('')
   const [skipping, setSkipping] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const linked = entries.filter(entry => item.request.access_ids?.includes(entry.id))
+  const references = item.request.access_ids ?? []
+  const linked = (entries ?? []).filter(entry => references.includes(entry.id))
+
   async function complete() {
-    if (busy || disabled) return
-    if (skipping && !response.trim()) { setError('请说明无法完成的原因或本次测试约束'); return }
-    setBusy(true); setError('')
+    if (busy || disabled || (skipping && !response.trim())) return
+    setBusy(true)
+    setError('')
     try {
-      const current = await api.access()
-      for (const entry of current.filter(entry => item.request.access_ids?.includes(entry.id) && entry.kind === 'browser')) {
-        if (canOperateBrowser(entry) && entry.lease) await api.browserLease(entry.id, { action: 'release', lease_id: entry.lease.id })
-        else if (entry.lease) throw new Error('关联浏览器仍在使用或需要确认恢复，请先在下方处理')
-      }
-      await api.completeOperator(item.intent_id, item.request.id, response, skipping ? 'unavailable' : 'completed')
-      onComplete()
-    } catch (e) { setError(message(e)); onComplete() } finally { setBusy(false) }
+      await onSubmit(async () => {
+        const current = await api.access()
+        const browsers = current.filter(entry => references.includes(entry.id) && entry.kind === 'browser')
+        // A held second browser used to leave the first one released even
+        // though the receipt was blocked by the second lease.
+        const blocked = browsers.find(entry => entry.lease && !canOperateBrowser(entry))
+        if (blocked) throw new Error(`「${blocked.name}」：${browserOccupancyLabel(blocked)}。请在浏览器现场处理后再提交。`)
+        for (const entry of browsers) {
+          if (entry.lease) await api.browserLease(entry.id, { action: 'release', lease_id: entry.lease.id })
+        }
+        await api.completeOperator(item.intent_id, item.request.id, response, skipping ? 'unavailable' : 'completed')
+      })
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setBusy(false)
+    }
   }
+
   return (
-    <article className="saker-panel overflow-hidden rounded-xl border-l-2 border-l-warning">
-      <header className="flex flex-wrap items-center gap-2 border-b border-hairline px-4 py-3">
-        <h3 className="saker-break saker-section-title min-w-0">{item.title}</h3>
-        <StatusIndicator compact status="pending" label="等待人工" className="ml-auto" />
+    <article
+      id={focused ? 'focused-handoff' : undefined}
+      tabIndex={focused ? -1 : undefined}
+      className="saker-panel scroll-mt-4 overflow-hidden rounded-xl border-l-2 border-l-warning focus:outline-2 focus:outline-ring"
+    >
+      <header className="border-b border-hairline px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="saker-break saker-section-title min-w-0">{item.title}</h3>
+          <StatusIndicator compact status="pending" label="等待人工" className="ml-auto" />
+        </div>
+        {(item.at || item.run_id) && (
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-ink-2">
+            {item.at && <time dateTime={item.at}>{fmtTime(item.at)}</time>}
+            {item.run_id && <a className="text-info hover:underline" href={`?view=runs&run=${encodeURIComponent(item.run_id)}`}>查看发起运行</a>}
+          </div>
+        )}
       </header>
       <div className="space-y-3 p-4">
-        <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-ink-2">{item.request.request}</p>
-        <div className="space-y-1">
-          {linked.map(entry => (
-            <p key={entry.id} className="saker-break font-mono text-[11px] leading-4 text-ink-3">
-              {entry.name}{entry.url ? ` · ${entry.url}` : ''}
-            </p>
-          ))}
-          {!linked.some(entry => entry.kind === 'browser') && (
-            <Button size="sm" variant="outline" disabled={busy || disabled} onClick={onPrepare}>
-              <Monitor className="h-3.5 w-3.5" /> 准备登录浏览器
-            </Button>
-          )}
-        </div>
-        {skipping && (
-          <Callout tone="warning">
-            无法完成时，执行者按现有访问能力继续，依赖登录的部分记录为未覆盖。
-          </Callout>
+        <p className="saker-break whitespace-pre-wrap text-[13px] leading-relaxed text-ink">{item.request.request}</p>
+        {references.length > 0 && !entries && <p className="text-xs text-ink-2">等待读取关联现场</p>}
+        {entries && references.length > linked.length && <p className="text-xs text-ink-2">部分关联材料已不可用。</p>}
+        {!!linked.length && (
+          <ul className="space-y-1.5">
+            {linked.map(entry => (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-lg border border-hairline px-2.5 py-2 text-left text-xs text-ink hover:border-info/50 focus-visible:outline-2 focus-visible:outline-ring"
+                  onClick={() => document.getElementById(resourceAnchor(entry.id))?.focus()}
+                >
+                  {entry.kind === 'browser' ? <Monitor className="h-4 w-4 shrink-0 text-ink-3" /> : <FileKey2 className="h-4 w-4 shrink-0 text-ink-3" />}
+                  <span className="saker-break min-w-0 flex-1">{entry.name}</span>
+                  {entry.kind === 'browser' && <span className="shrink-0 text-ink-2">{browserOccupancyLabel(entry)}</span>}
+                  <ArrowDownRight className="h-3.5 w-3.5 shrink-0 text-info" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {entries && !linked.some(entry => entry.kind === 'browser') && (
+          <Button size="sm" variant="outline" disabled={busy || disabled} onClick={onPrepare}>
+            <Monitor className="h-3.5 w-3.5" /> 准备登录浏览器
+          </Button>
         )}
         <Textarea
-          aria-label={skipping ? '无法完成的原因与测试约束' : '人工完成说明'}
+          aria-label={skipping ? '无法完成的原因' : '人工完成说明'}
           disabled={busy || disabled}
           rows={2}
           maxLength={2000}
-          placeholder={skipping ? '必填：无法完成的原因或仅测试未登录面的约束' : '可选：已扫码，可继续操作'}
+          placeholder={skipping ? '必填：说明遇到的问题' : '可选：写下站点和页面显示的结果，例如扫码后已进入个人中心'}
           value={response}
           onChange={e => setResponse(e.target.value)}
-          className="text-[12px]"
+          className="text-xs"
         />
-        {error && <p className="text-[12px] leading-relaxed text-destructive">{error}</p>}
+        {error && <div role="alert"><Callout tone="destructive">{error}</Callout></div>}
         <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={busy || disabled || (skipping && !response.trim())} onClick={complete}>
             {busy ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : !skipping ? <Check className="h-3.5 w-3.5" /> : null}
-            {busy ? '提交中…' : skipping ? '提交无法完成，继续评估' : '已完成，继续'}
+            {busy ? '提交中…' : skipping ? '提交无法完成' : '已完成，继续'}
             <ArrowRight className="h-3.5 w-3.5" />
           </Button>
           <Button size="sm" variant="outline" disabled={busy || disabled} onClick={() => { setSkipping(!skipping); setError('') }}>
-            {skipping ? '返回' : '无法完成 / 跳过'}
+            {skipping ? '返回' : '无法完成'}
           </Button>
         </div>
-        <p className="text-[11px] leading-relaxed text-ink-3">提交时自动归还你领取的关联浏览器；执行者继续后核对登录状态。</p>
+        {linked.some(entry => entry.kind === 'browser') && (
+          <p className="text-[11px] leading-relaxed text-ink-2">提交时会归还你领取的关联现场。原意图恢复后由执行者核对登录状态。</p>
+        )}
       </div>
     </article>
   )

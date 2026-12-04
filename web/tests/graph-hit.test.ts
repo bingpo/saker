@@ -52,6 +52,24 @@ function makeNodes(count: number, rand: () => number): GraphNode[] {
 
 const EDGE_KINDS: GraphEdge['kind'][] = [...HOVERABLE_EDGE_KINDS, 'host', 'goal']
 
+test('indexed and moving-canvas picks skip unrevealed nodes and relations', () => {
+  // A hidden node used to intercept pointer hits on a visible overlapping node.
+  const nodes = makeNodes(3, mulberry32(42))
+  Object.assign(nodes[0], { id: 'f:future', type: 'fact', x: 0, y: 0 })
+  Object.assign(nodes[1], { id: 'f:visible', type: 'fact', x: 0, y: 0 })
+  Object.assign(nodes[2], { id: 's:before', type: 'step', x: -220, y: 0, w: 30 })
+  const edges: GraphEdge[] = [{ id: 'later-edge', source: nodes[2].id, target: nodes[0].id, kind: 'intent' }]
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+  const gate = { rank: new Map([['f:future', 2]]), cursor: 1 }
+  const index = new GraphIndex(nodes, edges, { layered: true })
+  const mid = pointOnCurve(edgeCurve(nodes[2], nodes[0], true, 'intent'), 0.5)
+  assert.equal(index.pickAt(0, 0, 0, 4, gate).node?.id, 'f:visible')
+  assert.equal(pickAt(nodes, edges, byId, 0, 0, 0, 4, true, gate).node?.id, 'f:visible')
+  assert.equal(index.edgeAt(mid.x, mid.y, 4)?.id, 'later-edge')
+  assert.equal(index.edgeAt(mid.x, mid.y, 4, gate), null)
+  assert.equal(pickAt(nodes, edges, byId, mid.x, mid.y, 0, 4, true, gate).edge, null)
+})
+
 function makeEdges(nodes: GraphNode[], count: number, rand: () => number): GraphEdge[] {
   const edges: GraphEdge[] = []
   for (let i = 0; i < count; i++) {

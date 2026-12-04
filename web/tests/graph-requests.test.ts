@@ -135,6 +135,22 @@ test('a page that fails mid-read keeps the pages on hand and says the read is pa
   assert.equal(graph.loading, false)
 })
 
+test('a partial refresh keeps a previously complete map visible', async () => {
+  // A page failure during live refresh used to replace the whole graph with its first page.
+  let call = 0
+  await mount(async () => {
+    call++
+    if (call === 1) return page(1, '', ['f_left', 'f_right'])
+    if (call === 2) return page(2, 'partial', ['f_new'])
+    throw new Error('ledger unavailable')
+  })
+  await act(async () => graph.reload())
+  assert.deepEqual(factIDs(), ['f_left', 'f_right'])
+  assert.equal(graph.data?.snapshot_version.seq, 1)
+  assert.match(graph.error ?? '', /继续显示上次完整快照/)
+  assert.equal(graph.loading, false)
+})
+
 test('a snapshot that moves between pages keeps the consistent prefix and reports it', async () => {
   let call = 0
   await mount(async () => {

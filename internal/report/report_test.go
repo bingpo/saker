@@ -78,13 +78,59 @@ func writeFindings(t *testing.T, dir, body string) {
 func TestValidatePassesOnCompleteReport(t *testing.T) {
 	dir, fx := fixture(t)
 	checks := validate(t, dir, fx)
-	if len(checks) != 4 {
-		t.Fatalf("expected the four evidence-integrity rules to run, got %d: %v", len(checks), checks)
+	if len(checks) != 6 {
+		t.Fatalf("expected six report checks to run, got %d: %v", len(checks), checks)
 	}
 	for rule, c := range checks {
 		if !c.OK {
 			t.Errorf("rule %s failed: %s", rule, c.Detail)
 		}
+	}
+}
+
+// A writer could omit facts or cite one fact in multiple rows and still
+// produce a ready report. Grouping must account for each frozen assertion once.
+func TestValidateAccountsForEveryMergedFact(t *testing.T) {
+	dir, fx := fixture(t)
+	fx.db.Facts = append(fx.db.Facts, model.Fact{
+		ID: "f_2", Kind: "vuln", ClaimVersion: 2, EvidenceIDs: []string{"e_2"},
+	})
+	fx.db.Evidence = append(fx.db.Evidence, model.Evidence{ID: "e_2", Name: "sample.txt"})
+	if err := os.WriteFile(filepath.Join(dir, EvidenceDir, "e_2-sample.txt"), []byte("sample"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, rows, rule, detail string
+	}{
+		{"merged", `[{"fact":"f_1","fact_claim_version":1,"merged":[{"fact":"f_2","fact_claim_version":2,"evidence":["evidence/e_2-sample.txt"]}]}]`, "", ""},
+		{"omitted", `[{"fact":"f_1","fact_claim_version":1}]`, "finding_coverage", "缺少引用 f_2"},
+		{"repeated", `[{"fact":"f_1","fact_claim_version":1,"merged":[{"fact":"f_2","fact_claim_version":2}]},{"fact":"f_2","fact_claim_version":2}]`, "finding_coverage", "重复引用 f_2"},
+		{"stale merged assertion", `[{"fact":"f_1","fact_claim_version":1,"merged":[{"fact":"f_2","fact_claim_version":1}]}]`, "finding_claim_versions", "f_2"},
+		{"misattributed evidence", `[{"fact":"f_1","fact_claim_version":1,"merged":[{"fact":"f_2","fact_claim_version":2,"evidence":["evidence/e_1-admin.html"]}]}]`, "evidence_inside", "f_2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFindings(t, dir, tc.rows)
+			for rule, check := range validate(t, dir, fx) {
+				if rule == tc.rule {
+					if check.OK || !strings.Contains(check.Detail, tc.detail) {
+						t.Errorf("%s = %+v, want failure mentioning %q", rule, check, tc.detail)
+					}
+				} else if !check.OK {
+					t.Errorf("unexpected failure: %+v", check)
+				}
+			}
+		})
+	}
+}
+
+// A valid findings file alone used to advertise a download that did not exist.
+func TestValidateRequiresAReportBody(t *testing.T) {
+	dir, fx := fixture(t)
+	if err := os.Remove(filepath.Join(dir, IndexFile)); err != nil {
+		t.Fatal(err)
+	}
+	if check := validate(t, dir, fx)["report_body"]; check.OK {
+		t.Fatal("missing body passed report validation")
 	}
 }
 
@@ -497,7 +543,7 @@ func readSnapshotFile(t *testing.T, dir string) snapshot {
 // test noticing; this pins the single-source boundary.
 func TestBuildPromptDefersStyleToTheReportSkill(t *testing.T) {
 	p := BuildPrompt(2, "https://example.test")
-	for _, want := range []string{"saker-report", Snapshot, Findings, IndexFile, EvidenceDir, "可写结论 2 条", "https://example.test"} {
+	for _, want := range []string{"saker-report", Snapshot, Findings, IndexFile, EvidenceDir, "来源事实 2 条", "https://example.test"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt missing control-plane material %q:\n%s", want, p)
 		}

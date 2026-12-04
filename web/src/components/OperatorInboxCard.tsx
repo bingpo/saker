@@ -1,15 +1,13 @@
 import { useState } from 'react'
-import { Activity, CircleAlert, Flag, KeyRound, ShieldCheck } from 'lucide-react'
+import { Activity, ArrowRight, CircleAlert, Hand, KeyRound, ShieldCheck } from 'lucide-react'
 
 import { Button } from '@cyber/ui'
+import { cn } from '@cyber/theme'
 import { api } from '@/lib/api'
 import { fmtAgo, fmtTime } from '@/lib/format'
 import { GuardrailCard } from '@/components/GuardrailCard'
 import type { OperatorInbox } from '@/lib/types'
 
-/** The three headings the card keeps. acceptance and warnings share the third
- *  one: they are both "the operator has to look at this", and splitting them
- *  would make one of them a second-class row for no reason. */
 type InboxSection = 'authorization' | 'handoff' | 'verification'
 
 type PendingRow =
@@ -22,13 +20,8 @@ const SECTION_RANK: Record<InboxSection, number> = { authorization: 0, handoff: 
 const KIND_RANK: Record<PendingRow['kind'], number> = { authorization: 0, handoff: 1, acceptance: 2, warning: 3 }
 
 /**
- * One operator inbox: authorization requests, per-intent handoffs, stale goal
- * receipts and run warnings. Rows are mixed into one newest-first list instead of
- * being budgeted per category: a stack of authorization requests used to push
- * every handoff out of the visible three, and the operator could not see the row
- * that was actually newest. Category headings stay, printed whenever the list
- * crosses into another category. Rows with no time (older servers, or a receipt
- * with no stamp) sort after every timed row and still group by category.
+ * Keep requests that need a human action visible above the other inbox rows.
+ * Each preview is newest first, with unstamped rows after timed ones.
  */
 export function OperatorInboxCard({
   inbox,
@@ -36,6 +29,7 @@ export function OperatorInboxCard({
   onChanged,
   onLocateGuardrail,
   onOpenIntent,
+  onOpenHandoff,
   onOpenRun,
   onOpenAuthorization,
   onOpenGoal,
@@ -45,8 +39,9 @@ export function OperatorInboxCard({
   onChanged: () => void
   /** Point a pending tool approval at the raw call in a run's event stream. */
   onLocateGuardrail?: (target: { callID: string; sessionID: string }) => void
-  /** Record-level link: the direction behind a handoff (`?intent=`). */
+  /** Record-level link: the intent behind a handoff (`?intent=`). */
   onOpenIntent?: (intentID: string) => void
+  onOpenHandoff?: (requestID: string) => void
   /** Record-level link: the run behind a warning (`?run=`). */
   onOpenRun?: (runID: string) => void
   /** Record-level link: one authorization request (`?view=access&id=`). */
@@ -56,9 +51,6 @@ export function OperatorInboxCard({
 }) {
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
-  // The overview's first screen has to keep 目标进度 and 阻塞原因 in view, so the
-  // card lists three rows and expands in place: there is no separate 待办 page,
-  // and every row keeps its own record link.
   const [showAll, setShowAll] = useState(false)
 
   async function requestDetails(id: string) {
@@ -89,14 +81,8 @@ export function OperatorInboxCard({
     }
   }
 
-  // Tool approval always shows its state — including "never checked" and "not
-  // enabled" — so the operator learns the guardrail status without a failure.
-  // Every other section only exists when it has rows.
-  const actionable = inbox.total > 0
-  const MAX_ROWS = 3
-  const totalRows =
-    inbox.authorization.length + inbox.handoff.length + inbox.acceptance.length + inbox.warnings.length
-  const budget = showAll ? Number.POSITIVE_INFINITY : MAX_ROWS
+  const total = inbox.summary?.total ?? inbox.total
+  const actionable = total > 0
   const rows: PendingRow[] = [
     ...inbox.authorization.map((data, order): PendingRow => ({
       section: 'authorization', kind: 'authorization', at: data.created_at, order, data,
@@ -128,22 +114,28 @@ export function OperatorInboxCard({
     if (KIND_RANK[a.kind] !== KIND_RANK[b.kind]) return KIND_RANK[a.kind] - KIND_RANK[b.kind]
     return a.order - b.order
   })
-  const visible = rows.slice(0, budget)
-  const hiddenRows = rows.length - visible.length
+  const handoffs = rows.filter((row) => row.kind === 'handoff')
+  const otherRows = rows.filter((row) => row.kind !== 'handoff')
+  const handoffPreview = handoffs.slice(0, 2)
+  const otherPreview = otherRows.slice(0, 3 - handoffPreview.length)
+  const visibleHandoffs = showAll ? handoffs : handoffPreview
+  const visible = showAll ? otherRows : otherPreview
+  const overflow = rows.length - handoffPreview.length - otherPreview.length
   if (!actionable && !inbox.guardrail) return null
 
-  // The absolute time orders the rows; the age is what a request that has been
-  // waiting for hours needs to say at a glance.
-  const timeChip = (at: string) =>
-    at ? (
-      <span className="ml-auto shrink-0 font-mono saker-nums text-[10.5px] text-ink-3" title="待处理行按这个时间倒序混排">
-        {fmtTime(at)}
-        <span className="px-1" aria-hidden="true">·</span>
-        {fmtAgo(at)}
-      </span>
-    ) : null
+  const timeChip = (at: string) => {
+    if (!at) return null
+    const time = fmtTime(at)
+    const age = fmtAgo(at)
+    return (
+      <time dateTime={at} className="shrink-0 font-mono saker-nums text-[11px] text-ink-3">
+        {time}
+        {!time.startsWith(age) && <span className="ml-1">· {age}</span>}
+      </time>
+    )
+  }
 
-  function renderRow(row: PendingRow) {
+  function renderRow(row: (typeof otherRows)[number]) {
     if (row.kind === 'authorization') {
       const req = row.data
       return (
@@ -202,28 +194,6 @@ export function OperatorInboxCard({
         </div>
       )
     }
-    if (row.kind === 'handoff') {
-      const item = row.data
-      return (
-        <button
-          key={item.request.id}
-          type="button"
-          className="block w-full rounded-lg border border-hairline bg-card/60 px-3 py-1.5 text-left transition-colors hover:border-warning/30"
-          onClick={() => (onOpenIntent ? onOpenIntent(item.intent_id) : onNavigate('access'))}
-          title={item.request.request}
-        >
-          <span className="flex items-center gap-1.5">
-            <span className="line-clamp-1 block min-w-0 text-[12px] font-medium text-ink" title={item.title}>
-              {item.title}
-            </span>
-            {timeChip(row.at)}
-          </span>
-          <span className="line-clamp-2 block text-[11.5px] leading-relaxed text-ink-2">
-            {item.request.request}
-          </span>
-        </button>
-      )
-    }
     if (row.kind === 'acceptance') {
       const item = row.data
       return (
@@ -274,87 +244,120 @@ export function OperatorInboxCard({
       aria-label="待操作员处理"
       data-testid="operator-inbox"
     >
-      <div className="flex items-start gap-3">
+      <header className="flex flex-wrap items-center gap-2">
         <span
           className={
             actionable
-              ? 'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-warning/25 bg-warning/10 text-warning'
-              : 'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-hairline bg-surface-2 text-ink-3'
+              ? 'flex size-7 shrink-0 items-center justify-center rounded-md bg-warning/10 text-warning'
+              : 'flex size-7 shrink-0 items-center justify-center rounded-md bg-surface-2 text-ink-3'
           }
+          aria-hidden="true"
         >
           {actionable ? <CircleAlert className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}
         </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-baseline gap-x-2">
-            <h2 className="text-[13px] font-semibold text-ink">{actionable ? '待你处理' : '操作员收件箱'}</h2>
-            {/* Same number as the rail badge: an exact total only when every
-                category answered; otherwise the rows below are a lower bound. */}
-            {actionable && (
-              <span
-                className="font-mono saker-nums text-[11px] text-ink-3"
-                title={inbox.summary && !inbox.summary.countable ? '有类别没读到：这是已知的下限，不是精确总数' : undefined}
-              >
-                {inbox.summary && !inbox.summary.countable ? `${inbox.summary.total}+` : inbox.total}
-              </span>
-            )}
-            {!actionable && <span className="text-[11px] text-ink-3">当前没有需要你决定的请求</span>}
-          </div>
-
-          {inbox.guardrail && (
-            <div className="mt-2.5 rounded-lg border border-hairline bg-card/60 px-3 py-2">
-              <GuardrailCard summary={inbox.guardrail} onChanged={onChanged} onLocateCall={onLocateGuardrail} />
-            </div>
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+          <h2 className="text-[13px] font-semibold text-ink">{actionable ? '待你处理' : '操作员收件箱'}</h2>
+          {actionable && (
+            <span
+              className="font-mono saker-nums text-[11px] text-ink-3"
+              title={inbox.summary && !inbox.summary.countable ? '有类别没读到：这是已知的下限，不是精确总数' : undefined}
+            >
+              {inbox.summary && !inbox.summary.countable ? `${total}+` : total}
+            </span>
           )}
-
-          {visible.length > 0 && (
-            <div className="mt-2.5 space-y-2">
-              {visible.map((row, index) => {
-                const heading = index === 0 || visible[index - 1].section !== row.section
-                return (
-                  <div key={`${row.section}:${row.kind}:${row.order}`} className="space-y-1.5">
-                    {heading && (
-                      <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
-                        {row.section === 'authorization' ? (
-                          <>
-                            <KeyRound className="h-3.5 w-3.5 text-warning" /> 需要你授权
-                          </>
-                        ) : row.section === 'handoff' ? (
-                          <>
-                            <Flag className="h-3.5 w-3.5 text-warning" /> 等你操作
-                          </>
-                        ) : (
-                          <>
-                            <Activity className="h-3.5 w-3.5 text-warning" /> 需要你验收 / 证据告警
-                          </>
-                        )}
-                      </div>
-                    )}
-                    {renderRow(row)}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-
-          {hiddenRows > 0 && (
-            <div className="mt-2.5">
-              <Button size="xs" variant="outline" onClick={() => setShowAll(true)}>
-                还有 <span className="font-mono saker-nums">{hiddenRows}</span> 条待处理 · 展开全部
-              </Button>
-            </div>
-          )}
-          {showAll && totalRows > MAX_ROWS && (
-            <div className="mt-2">
-              <Button size="xs" variant="ghost" onClick={() => setShowAll(false)}>收起</Button>
-            </div>
-          )}
-
-          {notice && (            <div className="mt-2 text-[11px] leading-relaxed text-ink-3" role="status">
-              {notice}
-            </div>
-          )}
+          {!actionable && <span className="text-[11px] text-ink-3">当前没有需要你决定的请求</span>}
         </div>
+      </header>
+
+      <div className={cn(
+        'mt-3 grid gap-3',
+        handoffs.length > 0 && (otherRows.length > 0 || inbox.guardrail) &&
+          '@4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]',
+      )}>
+        {visibleHandoffs.length > 0 && (
+          <div className="@container/handoffs min-w-0">
+            <h3 className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+              <Hand className="size-3.5 text-warning" aria-hidden="true" />
+              人工操作请求 <span className="font-mono saker-nums text-ink-3">{handoffs.length}</span>
+            </h3>
+            <ul className="grid gap-2 @lg/handoffs:grid-cols-[repeat(auto-fit,minmax(15rem,1fr))]">
+              {visibleHandoffs.map(({ data: item, at }) => (
+                <li key={item.request.id} className="flex min-w-0 flex-col gap-2 rounded-lg border border-warning/25 border-l-2 border-l-warning bg-card px-3 py-2.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                    <p className="saker-break min-w-0 text-[11px] text-ink-3">{item.title}</p>
+                    {timeChip(at)}
+                  </div>
+                  <p className="saker-break line-clamp-3 whitespace-pre-line text-[13px] font-medium leading-relaxed text-ink">
+                    {item.request.request}
+                  </p>
+                  <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="soft"
+                      onClick={() => (onOpenHandoff ? onOpenHandoff(item.request.id) : onNavigate('access'))}
+                      aria-label={`处理请求：${item.title}`}
+                    >
+                      处理请求 <ArrowRight className="size-3.5" aria-hidden="true" />
+                    </Button>
+                    {onOpenIntent && (
+                      <Button type="button" size="sm" variant="ghost" onClick={() => onOpenIntent(item.intent_id)}>
+                        查看意图
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {(inbox.guardrail || visible.length > 0) && (
+          <div className="min-w-0 space-y-2">
+            {inbox.guardrail && (
+              <div className="rounded-lg border border-hairline bg-card/60 px-3 py-2">
+                <GuardrailCard summary={inbox.guardrail} onChanged={onChanged} onLocateCall={onLocateGuardrail} />
+              </div>
+            )}
+            {visible.map((row, index) => {
+              const heading = index === 0 || visible[index - 1].section !== row.section
+              const id = row.kind === 'authorization' ? row.data.id : row.kind === 'acceptance' ? row.data.goal_id : row.data.run
+              return (
+                <div key={`${row.kind}:${id}`} className="space-y-1.5">
+                  {heading && (
+                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
+                      {row.section === 'authorization' ? (
+                        <>
+                          <KeyRound className="h-3.5 w-3.5 text-warning" /> 需要你授权
+                        </>
+                      ) : (
+                        <>
+                          <Activity className="h-3.5 w-3.5 text-warning" /> 需要你验收 / 证据告警
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {renderRow(row)}
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
+
+      {overflow > 0 && (
+        <div className="mt-2.5">
+          <Button size="xs" variant="outline" aria-expanded={showAll} onClick={() => setShowAll((open) => !open)}>
+            {showAll ? '收起' : `展开其余 ${overflow} 条待办`}
+          </Button>
+        </div>
+      )}
+
+      {notice && (
+        <div className="mt-2 text-[11px] leading-relaxed text-ink-3" role="status">
+          {notice}
+        </div>
+      )}
     </section>
   )
 }

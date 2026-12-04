@@ -5,8 +5,8 @@
 // 图上、并且在跳表里数得出来——砍成单线就是把 DAG 读成了链表。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildGraph } from '../src/graph/model.ts'
-import { chainView } from '../src/graph/chain.ts'
+import { buildGraph, indexGraph } from '../src/graph/model.ts'
+import { chainView, projectMainPath } from '../src/graph/chain.ts'
 import type { Fact, Goal, Intent } from '../src/lib/types.ts'
 
 function fact(id: string, over: Partial<Fact> = {}): Fact {
@@ -146,4 +146,24 @@ test('没有上游的节点只有简报这一跳，未知 id 不造链', () => {
   assert.equal(chain.mainEdges.size, 1)
   assert.equal(chainView(model, 'f:missing'), null)
   assert.equal(chainView(model, null), null)
+})
+
+test('主路径视图只保留相邻的前提和产出，连在路径两端的额外边也不画', () => {
+  // Filtering only node IDs left cross-links between retained nodes on screen.
+  const base = fixture()
+  const model = indexGraph(base.nodes, [
+    ...base.edges,
+    { id: 'shortcut', source: 'p:project', target: 's:in_2', kind: 'premise' },
+    { id: 'reference', source: 'f:f_out', target: 's:in_2', kind: 'reference' },
+  ])
+  const chain = chainView(model, 'f:f_later')!
+  const path = projectMainPath(model, chain)!
+  assert.deepEqual(path.nodes.map((node) => node.id), chain.main)
+  assert.deepEqual(path.edges.map((edge) => [edge.source, edge.target]), chain.main.slice(1).map((id, i) => [chain.main[i], id]))
+  assert.equal(path.byId.has('f:f_branch'), false)
+  assert.equal(path.edgesById.has('shortcut'), false)
+  assert.equal(path.edgesById.has('reference'), false)
+  assert.notEqual(path.byId.get('f:f_out'), model.byId.get('f:f_out'), 'placing the path must not move the full graph')
+  const refreshed = indexGraph(model.nodes.filter((node) => node.id !== 's:in_2'), model.edges)
+  assert.equal(projectMainPath(refreshed, chain), null, 'a removed record cannot leave a broken path on screen')
 })

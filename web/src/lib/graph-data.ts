@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
 import { api, type GraphRead } from './api.ts'
 import {
   GRAPH_ALL_MAX_PAGES,
@@ -6,7 +6,7 @@ import {
   GRAPH_PAGE_LIMIT,
   graphHasRoot,
   graphPageKey,
-  mergeGraphPages,
+  collectGraphPages,
 } from './graph-pages.ts'
 
 // The pure page algebra also lives in graph-pages.ts (testable without React);
@@ -38,6 +38,7 @@ export function useGraphSnapshot(active: boolean, project: string) {
   const [root, setRoot] = useState('')
   const generation = useRef(0)
   const loaded = useRef(false)
+  const committed = useRef<{ root: string; complete: boolean } | null>(null)
   const projectRef = useRef(project)
   // The page read in flight. A newer load (live reload, manual refresh, project
   // switch) aborts it: the generation check already drops its result, but the
@@ -45,11 +46,6 @@ export function useGraphSnapshot(active: boolean, project: string) {
   // a busy engagement could stack several whole-snapshot reads on top of each
   // other — the map then spends its time parsing snapshots nobody will see.
   const inFlight = useRef<AbortController | null>(null)
-
-  const write = useCallback((next: GraphRead) => {
-    loaded.current = true
-    setData(next)
-  }, [])
 
   const load = useCallback(
     async (nextRoot: string) => {
@@ -65,11 +61,10 @@ export function useGraphSnapshot(active: boolean, project: string) {
         // stops as soon as the root is on hand. Everything else reads to the
         // end of the snapshot.
         const maxPages = nextRoot ? GRAPH_FOCUS_MAX_PAGES : GRAPH_ALL_MAX_PAGES
-        let acc: GraphRead | undefined
+        const pages: GraphRead[] = []
         let failure: unknown
         let snapshot = ''
         let cursor = ''
-        let pages = 0
         for (let page = 0; page < maxPages; page++) {
           let next: GraphRead
           try {
@@ -101,10 +96,9 @@ export function useGraphSnapshot(active: boolean, project: string) {
           if (page === 0) snapshot = key
           // The snapshot moved between pages: keep the consistent prefix.
           else if (key !== snapshot) break
-          acc = acc ? mergeGraphPages(acc, next) : next
-          pages += 1
+          pages.push(next)
           if (!next.has_more) break
-          if (nextRoot && graphHasRoot(acc, nextRoot)) break
+          if (nextRoot && graphHasRoot(next, nextRoot)) break
           const nextCursor = (next.next_cursor ?? '').trim()
           // A cursor that does not advance refetches the same page until the
           // page cap — a busy loop that reads as a frozen map. Stop and say so.
@@ -116,15 +110,27 @@ export function useGraphSnapshot(active: boolean, project: string) {
           if (!cursor) break
         }
         if (generation.current !== request) return
-        if (!acc) throw failure ?? new Error('graph snapshot is empty')
-        write(acc)
+        const [first, ...rest] = pages
+        if (!first) throw failure ?? new Error('graph snapshot is empty')
+        const next = collectGraphPages([first, ...rest])
         // Honest partial reads: a page that failed, a snapshot that moved
         // between pages, or a ledger so large the page budget ran out all leave
         // `has_more` set. Say it, so the node counter ("快照已载 x/y") and the map
         // never disagree silently. A deep-link focus is partial by design (it is
         // one neighborhood), so it is not an error.
-        if (failure) setError(failure instanceof Error ? failure.message : String(failure))
-        else if (!nextRoot && acc.has_more) setError(`快照未读完：已载入 ${pages} 页，刷新可重试`)
+        const readError = failure
+          ? (failure instanceof Error ? failure.message : String(failure))
+          : !nextRoot && next.has_more ? `快照未读完：已载入 ${pages.length} 页，刷新可重试` : undefined
+        if (readError && committed.current?.root === nextRoot && committed.current.complete) {
+          setError(`${readError}。继续显示上次完整快照。`)
+          return
+        }
+        setError(readError)
+        const publish = () => setData(next)
+        if (loaded.current) startTransition(publish)
+        else publish()
+        loaded.current = true
+        committed.current = { root: nextRoot, complete: !readError }
       } catch (e) {
         if (generation.current === request) {
           setError(e instanceof Error ? e.message : String(e))
@@ -136,7 +142,7 @@ export function useGraphSnapshot(active: boolean, project: string) {
         }
       }
     },
-    [write],
+    [],
   )
 
   useEffect(() => {
@@ -147,6 +153,7 @@ export function useGraphSnapshot(active: boolean, project: string) {
       projectRef.current = project
       generation.current++
       loaded.current = false
+      committed.current = null
       setData(undefined)
       setRoot('')
       setError(undefined)

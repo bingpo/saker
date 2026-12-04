@@ -5,6 +5,7 @@
 // 时间轴与悬停预览是低频开关，收进「视图」的「显示」段——条上不再既有时针又有箭头，
 // 也不再有第三条分隔线（291px 宽里三条线全是噪点）。
 //
+import { useState } from 'react'
 import {
   Clock,
   GitBranch,
@@ -207,6 +208,7 @@ export function GraphToolbar({
   hoverPreview,
   onToggleHoverPreview,
 }: GraphToolbarProps) {
+  const [viewOpen, setViewOpen] = useState(false)
   return (
     <div
       className="saker-graph-corner-tr saker-graph-toolbar absolute z-20 flex items-center gap-1 rounded-xl border border-hairline bg-card/95 p-1 shadow-lifted backdrop-blur"
@@ -268,7 +270,7 @@ export function GraphToolbar({
       >
         <RotateCcw className={ICON} />
       </Button>
-      <Popover>
+      <Popover open={viewOpen} onOpenChange={setViewOpen}>
         <PopoverTrigger asChild>
           <Button
             size="icon-sm"
@@ -290,7 +292,10 @@ export function GraphToolbar({
             listView={listView}
             onToggleListView={onToggleListView}
             timelineOpen={timelineOpen}
-            onToggleTimeline={onToggleTimeline}
+            onToggleTimeline={() => {
+              onToggleTimeline()
+              setViewOpen(false)
+            }}
             timelineCounts={timelineCounts}
             hoverPreview={hoverPreview}
             onToggleHoverPreview={onToggleHoverPreview}

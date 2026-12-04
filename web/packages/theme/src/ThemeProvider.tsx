@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, type ReactNode } from 'react'
+import { useState, useCallback, useLayoutEffect, type ReactNode } from 'react'
 import { ThemeContext, getTokens, type Theme } from './tokens'
 
 const STORAGE_KEY = 'aspect-theme'
@@ -39,7 +39,7 @@ export function ThemeProvider({ initial, storageKey, className, children }: Them
     setTheme(theme === 'dark' ? 'light' : 'dark')
   }, [theme, setTheme])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement
     root.classList.toggle('dark', theme === 'dark')
     root.style.colorScheme = theme

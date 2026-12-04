@@ -148,6 +148,16 @@ func TestPendingNativeCommandNeedsRecoveryAndKeepsTheOldControlMarker(t *testing
 	if rec := leaseCall(t, s, entry, nil, map[string]any{"action": "release", "lease_id": id}); rec.Code != 409 {
 		t.Fatal("uncertain native command was released")
 	}
+	// A console tab that still displays the old lease must stop before a
+	// browser command can observe or alter the unresolved control session.
+	mux := http.NewServeMux()
+	s.Register(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/access/"+entry.ID+"/browser",
+		strings.NewReader(`{"action":"inspect","lease_id":"`+id+`"}`)))
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "确认现场空闲") {
+		t.Fatalf("stale console bypassed recovery: %d %s", rec.Code, rec.Body.String())
+	}
 	if rec := leaseCall(t, s, entry, nil, map[string]any{"action": "recover", "lease_id": id, "confirmed_idle": true, "note": "已检查原窗口"}); rec.Code != 200 {
 		t.Fatalf("recovery: %d %s", rec.Code, rec.Body.String())
 	}
@@ -190,6 +200,54 @@ func TestBrowserBindingRequiresCurrentLeaseAndIgnoresLegacyProfile(t *testing.T)
 	}
 	if _, err := os.Stat(filepath.Join(work, ".saker", "access", entry.ID+".json")); !os.IsNotExist(err) {
 		t.Fatal("browser binding copied without a lease")
+	}
+}
+
+func TestBrowserActionsUseConsoleBindingProjection(t *testing.T) {
+	s, managed, agent, _ := leaseFixture(t)
+	endpoint := "http://127.0.0.1:9222"
+	external, err := access.Create(s.CaseRoot, access.Input{Kind: "browser", CDPURL: endpoint, Session: "worker-session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operator := range []bool{true, false} {
+		// Both routes use listAccess. The console needs enough information to
+		// render the correct action without listing endpoints or changing the
+		// participant-side resource contract.
+		req := httptest.NewRequest(http.MethodGet, "/api/access", nil)
+		if !operator {
+			req = req.WithContext(WithIdentity(req.Context(), agent))
+		}
+		rec := httptest.NewRecorder()
+		s.listAccess(rec, req)
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), endpoint) {
+			t.Fatalf("list response: %d %s", rec.Code, rec.Body.String())
+		}
+		var result struct {
+			Access []struct {
+				ID      string                 `json:"id"`
+				Control *consoleBrowserControl `json:"browser_control"`
+			} `json:"access"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Access) != 2 {
+			t.Fatalf("decode list: %v, %s", err, rec.Body.String())
+		}
+		for _, row := range result.Access {
+			switch {
+			case !operator:
+				if row.Control != nil {
+					t.Fatalf("participant received console metadata: %+v", row)
+				}
+			case row.ID == managed.ID:
+				if row.Control == nil || row.Control.Mode != "managed" || row.Control.SessionRecorded {
+					t.Fatalf("new window should be launchable: %+v", row.Control)
+				}
+			case row.ID == external.ID:
+				if row.Control == nil || row.Control.Mode != "cdp" || !row.Control.SessionRecorded {
+					t.Fatalf("existing session should be readable: %+v", row.Control)
+				}
+			}
+		}
 	}
 }
 

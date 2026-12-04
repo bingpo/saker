@@ -70,13 +70,13 @@ import {
 import type { Fact, Intent, Run } from '@/lib/types'
 import { DockResizeHandle, type DockSize } from './DockResize'
 
-/** A titled block: one hairline between sections, 13px ink-1 title row. */
+/** A titled block in the inspector. */
 function Section({ title, extra, children }: { title: ReactNode; extra?: ReactNode; children: ReactNode }) {
   return (
-    <section className="border-t border-hairline pt-3 first:border-t-0 first:pt-0">
-      <div className="mb-1.5 flex items-center gap-1.5">
-        <h3 className="saker-eyebrow min-w-0 normal-case tracking-normal text-ink-2">{title}</h3>
-        {extra && <div className="ml-auto flex items-center gap-1.5">{extra}</div>}
+    <section className="border-t border-hairline pt-3">
+      <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+        <h3 className="min-w-0 text-[12px] font-semibold text-ink">{title}</h3>
+        {extra && <div className="ml-auto flex flex-wrap items-center gap-1.5">{extra}</div>}
       </div>
       <div className="min-w-0 space-y-1.5">{children}</div>
     </section>
@@ -123,11 +123,11 @@ function Prop({
   title?: string
 }) {
   return (
-    <div className="flex items-baseline gap-2 py-0.5" title={title}>
-      <span className="w-14 shrink-0 text-[11px] leading-4 text-ink-3">{label}</span>
+    <div className="grid grid-cols-[4rem_minmax(0,1fr)] items-baseline gap-2 py-0.5" title={title}>
+      <span className="text-[11px] leading-4 text-ink-3">{label}</span>
       <span
         className={cn(
-          'min-w-0 flex-1 text-[13px] leading-5 text-ink-2',
+          'saker-break min-w-0 text-[12.5px] leading-5 text-ink-2',
           mono ? 'saker-nums font-mono' : '',
         )}
       >
@@ -218,8 +218,9 @@ function NodeWorkspace({
   /** Cross-page link: open one run in the run ledger. */
   onOpenRun,
   onOpenParticipantConversation,
-  treeActive = false,
-  onOnlyTree,
+  chainCount,
+  onOnlyPath,
+  onViewPath,
   onShowAll,
 }: {
   node: GraphNode
@@ -236,9 +237,9 @@ function NodeWorkspace({
   /** Cross-page link: open one run in the run ledger (`?view=runs&run=…`). */
   onOpenRun?: (runID: string) => void
   onOpenParticipantConversation?: (participantID: string) => void
-  /** 「只看这棵树」是否开着（画布上只剩这棵树）。 */
-  treeActive?: boolean
-  onOnlyTree?: () => void
+  chainCount?: number
+  onOnlyPath?: () => void
+  onViewPath?: () => void
   onShowAll?: () => void
 }) {
   const isFact = node.type === 'fact'
@@ -479,11 +480,13 @@ function NodeWorkspace({
     // clipped, so a long fact had unreachable rows and no wheel scrolling.
     <div
       className="saker-graph-dock saker-graph-dock-right saker-graph-panel saker-graph-under-toolbar absolute flex flex-col overflow-hidden rounded-xl border border-hairline bg-card/95 shadow-elevated backdrop-blur"
+      role="region"
+      aria-label="节点详情"
       style={{ width: dock.width }}
       onKeyDown={onPanelKeyDown}
     >
       <DockResizeHandle dock={dock} />
-      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline bg-surface-1/60 px-4 py-2.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline bg-surface-1/60 px-4 py-2">
         <Badge size="sm" variant={isFact ? kindVariant(fact?.kind) : 'primary'}>
           {nodeTypeLabel(node.type, fact?.kind)}
         </Badge>
@@ -500,19 +503,14 @@ function NodeWorkspace({
         )}
         <DoneDeclaredBadge intent={intent} />
         <div className="ml-auto flex items-center gap-1">
-          {treeActive && onShowAll && (
-            <Button size="xs" variant="ghost" title="恢复显示全部节点" onClick={onShowAll}>
-              <Maximize2 className="size-3.5" aria-hidden="true" /> 看全图
-            </Button>
-          )}
-          {!treeActive && onOnlyTree && (
+          {!chainCount && onOnlyPath && (
             <Button
               size="xs"
               variant="ghost"
-              title="显示当前节点、全部祖先及向下两跳"
-              onClick={onOnlyTree}
+              title="沿前提与产出，只显示经过此节点的一条主路径"
+              onClick={onOnlyPath}
             >
-              <GitBranch className="size-3.5" aria-hidden="true" /> 只看这棵树
+              <GitBranch className="size-3.5" aria-hidden="true" /> 只看主路径
             </Button>
           )}
           <Button size="icon-sm" variant="ghost" onClick={closePanel} aria-label="关闭" title="关闭（Esc）">
@@ -520,6 +518,19 @@ function NodeWorkspace({
           </Button>
         </div>
       </div>
+      {chainCount && (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-2">
+          <GitBranch className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="text-[12px] font-medium text-ink">主路径</span>
+          <span className="saker-nums text-[11px] text-ink-3">{chainCount} 个节点</span>
+          {onViewPath && <Button size="xs" variant="soft" onClick={onViewPath}>查看路径</Button>}
+          {onShowAll && (
+            <Button size="xs" variant="ghost" className="ml-auto" onClick={onShowAll}>
+              <Maximize2 className="size-3.5" aria-hidden="true" /> 看全图
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* Radix ScrollArea sizes its viewport as a CSS table so horizontal scroll
           can work; with a controller-only panel every long row then widened the
@@ -527,7 +538,7 @@ function NodeWorkspace({
           15k px wide) and the panel showed a clipped slice of it. The panel only
           scrolls vertically, so lay the ScrollArea content out as a block: it
           stays 100% of the 360px panel and text wraps. */}
-      <ScrollArea className="min-h-0 flex-1 [&_[data-radix-scroll-area-viewport]>div]:!block">
+      <ScrollArea className="min-h-0 flex-1 [&_[data-radix-scroll-area-viewport]]:overscroll-contain [&_[data-radix-scroll-area-viewport]>div]:!block">
         <div className="min-w-0 space-y-4 p-4 text-[12px] leading-5">
           <div className="min-w-0">
             <div className="saker-break text-[14px] font-semibold leading-5 text-ink">{node.label}</div>
@@ -1044,7 +1055,7 @@ function NodeWorkspace({
           {/* actions: one soft main action per state, the rest outline/ghost.
               Disabled buttons keep their label, so the state is readable. */}
           {!node.subagent && <div className="space-y-2 border-t border-hairline pt-3">
-            <div className="saker-eyebrow">操作</div>
+            <div className="text-[12px] font-semibold text-ink">操作</div>
             <div className="flex flex-wrap gap-2">
             {/* A done direction cannot be claimed for a fresh run; "续跑" below
                 continues its session instead. */}

@@ -18,6 +18,11 @@ import (
 // assertion version it saw, and cites evidence that is inside the report and
 // belongs to that fact.
 func Validate(dir string, db store.DB) []Check {
+	findings, err := readFindings(dir)
+	return validateFindings(dir, db, findings, err)
+}
+
+func validateFindings(dir string, db store.DB, findings []Finding, findingsErr error) []Check {
 	var checks []Check
 	add := func(rule string, ok bool, detail string) {
 		checks = append(checks, Check{Rule: rule, OK: ok, Detail: detail})
@@ -25,10 +30,8 @@ func Validate(dir string, db store.DB) []Check {
 
 	// 1. findings.json parses into the agreed shape. A parse failure does not
 	// stop the run: the remaining rules still report what else is missing.
-	findings, err := readFindings(dir)
-	if err != nil {
-		add("findings_json", false, err.Error())
-		findings = nil
+	if findingsErr != nil {
+		add("findings_json", false, findingsErr.Error())
 	} else {
 		add("findings_json", true, "")
 	}
@@ -43,17 +46,37 @@ func Validate(dir string, db store.DB) []Check {
 	// and not withdrawn. A row pointing at an id nobody recorded is a claim
 	// attached to nothing; a row for a withdrawn fact would report something the
 	// operator took back.
-	usable := make(map[string]bool)
-	for _, f := range reportable(db.Facts) {
+	expected := reportable(db.Facts)
+	usable := make(map[string]bool, len(expected))
+	for _, f := range expected {
 		usable[f.ID] = true
 	}
+	var citations []FindingCitation
+	for _, finding := range findings {
+		citations = append(citations, finding.Citations()...)
+	}
+	seen := make(map[string]bool, len(expected))
+	var coverage []string
 	var stray []string
-	for _, f := range findings {
+	for _, f := range citations {
 		if !usable[f.Fact] {
 			stray = append(stray, f.Fact)
+		} else if seen[f.Fact] {
+			coverage = append(coverage, "重复引用 "+f.Fact)
+		}
+		seen[f.Fact] = true
+	}
+	for _, f := range expected {
+		if !seen[f.ID] {
+			coverage = append(coverage, "缺少引用 "+f.ID)
 		}
 	}
-	add("fact_exists", len(stray) == 0, "图谱里没有、已撤回或不可报告："+strings.Join(stray, "；"))
+	if len(stray) > 0 {
+		add("fact_exists", false, "账本里没有、已撤回或不可报告："+strings.Join(stray, "；"))
+	} else {
+		add("fact_exists", true, "")
+	}
+	add("finding_coverage", len(coverage) == 0, strings.Join(coverage, "；"))
 
 	// 3. Every row binds the assertion version it described. Without it a
 	// citation is only a fact id, and a later correction would look covered by
@@ -61,7 +84,7 @@ func Validate(dir string, db store.DB) []Check {
 	// version-unknown row is a writing error in a new report (old reports are
 	// not re-validated on read, and the precheck treats their rows as unknown).
 	var badVersion []string
-	for _, f := range findings {
+	for _, f := range citations {
 		fact, ok := byID[f.Fact]
 		if !ok {
 			continue // fact_exists already reports a row that resolves to nothing
@@ -81,7 +104,7 @@ func Validate(dir string, db store.DB) []Check {
 	// goes through safeJoin; `../..` must not turn the check into a filesystem
 	// probe outside the report directory.
 	var dangling []string
-	for _, f := range findings {
+	for _, f := range citations {
 		for _, rel := range f.Evidence {
 			abs, ok := safeJoin(dir, rel)
 			if !ok {
@@ -99,17 +122,23 @@ func Validate(dir string, db store.DB) []Check {
 	}
 	add("evidence_inside", len(dangling) == 0, strings.Join(dangling, "；"))
 
+	body, err := os.ReadFile(filepath.Join(dir, IndexFile))
+	switch {
+	case err != nil:
+		add("report_body", false, "无法读取 "+IndexFile)
+	case strings.TrimSpace(string(body)) == "":
+		add("report_body", false, IndexFile+" 为空")
+	default:
+		add("report_body", true, "")
+	}
 	return checks
 }
 
-// ownedBy reports whether rel (a report-relative evidence path) is one of the
-// fact's evidence files. Ownership is checked by the evidence id prefix that
-// copyEvidence writes.
+// ownedBy matches the report-relative path produced by copyEvidence.
 func ownedBy(db store.DB, fact model.Fact, rel string) bool {
-	base := filepath.Base(rel)
 	for _, eid := range fact.EvidenceIDs {
 		for _, e := range db.Evidence {
-			if e.ID == eid && strings.HasPrefix(base, eid+"-") {
+			if e.ID == eid && rel == EvidenceDir+"/"+eid+"-"+evidenceCopyName(e) {
 				return true
 			}
 		}
@@ -146,7 +175,7 @@ func readFindings(dir string) ([]Finding, error) {
 		return nil, fmt.Errorf("缺少 %s", Findings)
 	}
 	var out []Finding
-	if err := json.Unmarshal(b, &out); err != nil {
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
 		return nil, fmt.Errorf("%s 不是合法的 JSON 数组", Findings)
 	}
 	return out, nil
@@ -169,9 +198,9 @@ func BuildPrompt(findings int, scope string) string {
 	b.WriteString("- " + Snapshot + "：本次要写的事实、目标、范围（唯一的结论来源）；每条事实带它当前断言的核验记录\n")
 	b.WriteString("- report.json：本报告的编号与生成时间\n")
 	b.WriteString("- " + EvidenceDir + "/：证据原文件，文件名形如 <证据id>-<原名>\n")
-	fmt.Fprintf(&b, "- 可写结论 %d 条\n", findings)
+	fmt.Fprintf(&b, "- 来源事实 %d 条\n", findings)
 	if scope != "" {
-		b.WriteString("授权范围：" + scope + "\n")
+		b.WriteString("\n" + scope + "\n")
 	}
 	return b.String()
 }

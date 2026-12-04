@@ -450,12 +450,9 @@ func TestShippedSkills(t *testing.T) {
 	}
 }
 
-// The report skill is the single source of the deliverable's body shape. After
-// the report narrowed to per-vulnerability description/reproduction/evidence/
-// review, the fixed outline and the report-side states are gone; pin the
-// remaining order and the fields a finding row must carry so a rename cannot
-// silently change what the writer produces.
-func TestReportSkillPinsNarrowedOutline(t *testing.T) {
+// The writer previously had to emit one row per fact, so the prompt must carry
+// the grouped shape as well as the rule that every source is cited once.
+func TestReportSkillCarriesMergedFindingContract(t *testing.T) {
 	dir := t.TempDir()
 	p, err := Install(Report, dir)
 	if err != nil {
@@ -465,27 +462,9 @@ func TestReportSkillPinsNarrowedOutline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sections := []string{
-		"## 一、产物",
-		"## 二、每条漏洞的固定内容",
-		"## 三、findings.json 字段",
-		"## 四、不写什么",
-		"## 五、写法",
-	}
-	last := -1
-	for _, s := range sections {
-		i := strings.Index(string(body), s)
-		if i < 0 {
-			t.Fatalf("report skill missing section %q", s)
-		}
-		if i < last {
-			t.Fatalf("report skill section %q is out of order", s)
-		}
-		last = i
-	}
 	for _, want := range []string{
-		"描述", "复现方式", "证据文件", "核验记录", "尚无核验记录",
-		"fact_claim_version", "verifier_run", "不建每条漏洞的独立页面",
+		"index.md", "findings.json", "受影响对象", "全部来源事实各引用一次",
+		"fact_claim_version", "`merged`", "证据文件", "核验记录", "尚无核验记录",
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("report skill missing %q", want)

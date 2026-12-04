@@ -71,18 +71,6 @@ import type { BoardItem, BoardResponse, Goal, OperatorFrontierItem, OperatorInbo
 // the "looks stuck" line, far earlier than the destructive one.
 const QUIET_SECONDS = 300
 
-/**
- * 概览 = 这个项目的作战台。
- *
- * Reading order, strongest → weakest (docs/UI · 视觉规范 v2):
- *   1. the page title and the single primary CTA (新建目标);
- *   2. the metrics that need action now (failed runs / directions to dispatch /
- *      blocked premises / running workers), then the quieter ledger totals;
- *   3. the foreground panels (goals, commander, dispatch, frontier, facts);
- *   4. reference material (knowledge, delivery/host diagnostics) collapsed.
- * The header carries only a quiet 11px meta line (project id, snapshot, live
- * phase, decision tokens) so the counters never compete with the actions.
- */
 export function Overview({
   current,
   projects,
@@ -93,6 +81,7 @@ export function Overview({
   onOpenNode,
   onLocateGuardrail,
   onOpenIntent,
+  onOpenHandoff,
   onOpenRun,
   onOpenAuthorization,
   onOpenGoal,
@@ -113,8 +102,9 @@ export function Overview({
   /** Cross-page link: open the run that owns this approval and point its event
    *  stream at the exact call. Optional — without it the row stays read-only. */
   onLocateGuardrail?: (target: { callID: string; sessionID: string }) => void
-  /** Cross-page link: open one direction's own detail (`?view=state&intent=`). */
+  /** Cross-page link: open the intent behind a handoff. */
   onOpenIntent?: (intentID: string) => void
+  onOpenHandoff?: (requestID: string) => void
   /** Cross-page link: open one run's event stream (`?view=runs&run=`). */
   onOpenRun?: (runID: string) => void
   /** Cross-page link: open one authorization request (`?view=access&id=`). */
@@ -210,16 +200,6 @@ export function Overview({
             快照 <span className="font-mono saker-nums">{board ? fmtTime(board.generated_at) : '—'}</span>
           </span>
           <MetaDot />
-          {/* The two map layouts, where the operator decides to open the map:
-              the tree is the working view, the force layout is kept for the one
-              thing a tree cannot show. No verdict depends on either. */}
-          <span
-            className="text-[11px] text-ink-3"
-            title="链路树是主视图：读一条依赖顺序用它。力导向保留只为看一眼整体形状、孤岛和离群点，节点一多就难读；砍掉它不丢任何结论，只丢这一眼。"
-          >
-            图谱 链路树为主
-          </span>
-          <MetaDot />
           <span className="text-[11px] text-ink-3" title="项目全部模型调用合计（含裁判），模型上报">
             Token 合计 <span className="font-mono saker-nums">{usageBreakdownView(usage.data).all.text}</span>
           </span>
@@ -234,7 +214,7 @@ export function Overview({
       }
       scroll={false}
     >
-      <div className={cn('mx-auto flex h-full min-h-0 w-full max-w-[1680px] flex-col gap-5 overflow-y-auto overscroll-contain py-4 sm:py-5', pageGutter)}>
+      <div className={cn('@container mx-auto flex h-full min-h-0 w-full max-w-[1680px] flex-col gap-4 overflow-y-auto overscroll-contain py-4 sm:py-5', pageGutter)}>
         {(startNote || stopped || dataError) && (
           <div className="flex shrink-0 flex-col gap-3">
             {startNote && (
@@ -277,17 +257,25 @@ export function Overview({
           </div>
         )}
 
+        {board && !fresh && <ProjectStatusSection board={board} onNavigate={onNavigate} />}
+
+        <PendingSection
+          inbox={inbox}
+          onNavigate={onNavigate}
+          onLocateGuardrail={onLocateGuardrail}
+          onOpenIntent={onOpenIntent}
+          onOpenHandoff={onOpenHandoff}
+          onOpenRun={onOpenRun}
+          onOpenAuthorization={onOpenAuthorization}
+          onOpenGoal={onOpenGoal}
+        />
+
         {!board ? (
-          // Shape the loading state like the page that replaces it: the metrics
-          // strip, then the foreground split, then the collapsed diagnostics.
-          <div className="space-y-5" aria-busy="true">
+          <div className="space-y-4" aria-busy="true">
             <SkeletonCard />
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-              <SkeletonCard className="xl:col-span-4" />
-              <SkeletonCard className="xl:col-span-4" />
-              <SkeletonCard className="xl:col-span-4" />
-              <SkeletonCard className="xl:col-span-7" />
-              <SkeletonCard className="xl:col-span-5" />
+            <div className="grid gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+              <SkeletonCard />
+              <SkeletonCard />
             </div>
           </div>
         ) : fresh ? (
@@ -307,27 +295,10 @@ export function Overview({
           </div>
         ) : (
           <>
-            {/* The first screen answers, in this order: what the engagement is
-                doing (项目状态), what waits on the operator (待你处理), how far
-                the goals are (目标进度), and why work is not moving (阻塞原因).
-                Ledger totals that no action depends on live behind the panels
-                and the 诊断 expander instead of competing here. */}
-            <ProjectStatusSection board={board} project={project} onNavigate={onNavigate} />
+            <KeyMetrics board={board} project={project} onNavigate={onNavigate} />
 
-            <PendingSection
-              inbox={inbox}
-              onNavigate={onNavigate}
-              onLocateGuardrail={onLocateGuardrail}
-              onOpenIntent={onOpenIntent}
-              onOpenRun={onOpenRun}
-              onOpenAuthorization={onOpenAuthorization}
-              onOpenGoal={onOpenGoal}
-            />
-
-            <div className="grid shrink-0 items-start gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-              {/* 目标进度 and 阻塞原因 pair up from 1024px so all four first-screen
-                  blocks fit one row; below that they stack in the same order. */}
-              <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+            <div className="grid shrink-0 items-start gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+              <div className="grid min-w-0 gap-4">
                 <GoalsPanel
                   goals={openGoals}
                   paused={paused}
@@ -589,16 +560,13 @@ function KeyMetrics({
  * It reads the board and never rules on 「已收口」: that verdict depends on
  * pending directions, unread messages and a running closeout, so it belongs to
  * the backend's action contract (available_actions), not to paused+goal counts
- * recomputed here. The counters below the line are the ones that name a next
- * action; ledger totals live on the pages that own them.
+ * recomputed here.
  */
 function ProjectStatusSection({
   board,
-  project,
   onNavigate,
 }: {
   board: BoardResponse
-  project?: ProjectInfo
   onNavigate?: (view: string) => void
 }) {
   const status = projectStatusSummary(board)!
@@ -659,7 +627,6 @@ function ProjectStatusSection({
           {status.nextStep}
         </p>
       )}
-      <KeyMetrics board={board} project={project} onNavigate={onNavigate} />
     </section>
   )
 }
@@ -694,6 +661,7 @@ function PendingSection({
   onNavigate,
   onLocateGuardrail,
   onOpenIntent,
+  onOpenHandoff,
   onOpenRun,
   onOpenAuthorization,
   onOpenGoal,
@@ -702,6 +670,7 @@ function PendingSection({
   onNavigate?: (view: string) => void
   onLocateGuardrail?: (target: { callID: string; sessionID: string }) => void
   onOpenIntent?: (intentID: string) => void
+  onOpenHandoff?: (requestID: string) => void
   onOpenRun?: (runID: string) => void
   onOpenAuthorization?: (requestID: string) => void
   onOpenGoal?: (goalID: string) => void
@@ -727,6 +696,7 @@ function PendingSection({
           onChanged={inbox.reload}
           onLocateGuardrail={onLocateGuardrail}
           onOpenIntent={onOpenIntent}
+          onOpenHandoff={onOpenHandoff}
           onOpenRun={onOpenRun}
           onOpenAuthorization={onOpenAuthorization}
           onOpenGoal={onOpenGoal}
@@ -736,9 +706,7 @@ function PendingSection({
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-hairline bg-surface-2/30 px-4 py-2.5">
           <Inbox className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" />
           <span className="text-[12px] font-medium text-ink-2">待你处理</span>
-          <span className="text-[12px] text-ink-3">
-            没有待办：授权请求、交接、失效的验收回执和运行告警都是空的。
-          </span>
+          <span className="text-[12px] text-ink-3">没有待办</span>
           <span className="ml-auto text-[11px] text-ink-3">{guardrailNote(data)}</span>
         </div>
       )}

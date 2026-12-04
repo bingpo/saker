@@ -224,28 +224,22 @@ test('Escape while typing a note does not close the node panel', async () => {
   assert.equal(event.prevented, false)
 })
 
-test('tree controls stay available without a main-chain list', async () => {
+test('main-path controls stay available without taking over the node details', async () => {
   let filtered = false
   let restored = false
   const props = {
     ...panelProps(() => {}),
-    onOnlyTree: () => { filtered = true },
+    onOnlyPath: () => { filtered = true },
     onShowAll: () => { restored = true },
-    // A selected chain previously put a numbered list before the node's
-    // actual details. The tree controls now belong to the panel header.
-    chain: {
-      hops: [{ id: 'p:fixture', index: 1, title: '项目简报', relation: null, otherUses: [] }],
-      near: new Set(),
-    },
   }
   await mountPanel(props)
   assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /主干|旁支|data-hop/)
   const button = (label: string) =>
     panel().findAllByType('button').find(node =>
       node.children.some(child => typeof child === 'string' && child.trim() === label))!
-  await act(async () => button('只看这棵树').props.onClick())
+  await act(async () => button('只看主路径').props.onClick())
   assert.equal(filtered, true)
-  await act(async () => { renderer!.update(React.createElement(GraphNodePanel, { ...props, treeActive: true })) })
+  await act(async () => { renderer!.update(React.createElement(GraphNodePanel, { ...props, chainCount: 3 })) })
   await act(async () => button('看全图').props.onClick())
   assert.equal(restored, true)
 })

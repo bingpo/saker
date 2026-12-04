@@ -11,7 +11,7 @@ import {
   Waypoints,
 } from 'lucide-react'
 import { Button, Callout } from '@cyber/ui'
-import { ConsoleRail } from '@/components/ConsoleRail'
+import { ConsoleRail, ConsoleRailPreferences } from '@/components/ConsoleRail'
 import { PageSkeleton } from '@/components/PageSkeleton'
 import { SideNav } from '@/components/SideNav'
 import { api, gotoProject } from '@/lib/api'
@@ -30,10 +30,11 @@ const GLOBAL_NAV = [
   { id: 'kb', label: '世界知识', icon: BookOpen },
   { id: 'vulns', label: '漏洞库', icon: ShieldAlert },
   { id: 'pocs', label: 'POC 库', icon: SquareTerminal },
-  { id: 'settings', label: '设置', icon: SettingsIcon },
 ] as const
 
-type GlobalView = (typeof GLOBAL_NAV)[number]['id']
+const SETTINGS = { id: 'settings', label: '设置', icon: SettingsIcon } as const
+const GLOBAL_VIEWS = [...GLOBAL_NAV, SETTINGS] as const
+type GlobalView = (typeof GLOBAL_VIEWS)[number]['id']
 
 // One loader per page, used twice: `lazy` renders it and the hover prefetch
 // starts it early. Keeping a single definition means the chunk the rail warms
@@ -64,15 +65,11 @@ const Vulns = lazy(PAGE_LOADERS.vulns)
 export function GlobalShell() {
   const location = useConsoleLocation()
   const initialParams = new URLSearchParams(location.search)
-  const initial = initialParams.get('view') as GlobalView | null
+  const requested = GLOBAL_VIEWS.find((item) => item.id === initialParams.get('view'))
   // 深链接 /g/?vuln=<id> 也要落到漏洞库：没有 view 时按详情参数推断，
   // 否则分享出去的漏洞详情链接会停在态势页。
-  const initialView = GLOBAL_NAV.some((n) => n.id === initial)
-    ? (initial as GlobalView)
-    : initialParams.get('vuln')
-      ? 'vulns'
-      : 'fleet'
-  const view: GlobalView = initialView
+  const view = requested?.id ?? (initialParams.get('vuln') ? 'vulns' : 'fleet')
+  const label = GLOBAL_VIEWS.find((item) => item.id === view)?.label
   // The index carries both the projects that loaded and the data-root
   // directories that did not: one request, and the page can say which project is
   // missing instead of quietly showing a shorter list.
@@ -88,9 +85,8 @@ export function GlobalShell() {
   // The tab names the instance page. No "全局" prefix: this shell *is* the
   // instance, and the project pages are the ones that need disambiguating.
   useEffect(() => {
-    const current = GLOBAL_NAV.find((item) => item.id === view)
-    document.title = pageTitle([current?.label])
-  }, [view])
+    document.title = pageTitle([label])
+  }, [label])
 
   function select(next: GlobalView) {
     navigate(`/g/?view=${next}`)
@@ -101,18 +97,31 @@ export function GlobalShell() {
       {/* An in-place route change does not re-announce the document title, so the
           current page gets one polite announcement after the view swaps. */}
       <span className="sr-only" role="status" aria-live="polite">
-        已打开{GLOBAL_NAV.find((item) => item.id === view)?.label}页面
+        已打开{label}页面
       </span>
-      <ConsoleRail title="全局控制台" active={view} footer={first ? (
-        <Button variant="outline" className="h-auto w-full justify-start gap-2 px-2.5 py-2 text-left" aria-label={`进入项目 · ${first.name}`} title={first.name} onClick={() => gotoProject(first.id)}>
-          <Waypoints aria-hidden="true" className="size-4 shrink-0 text-ink-3" />
-          <span className="grid min-w-0 flex-1">
-            <span className="text-[11px] text-ink-3">进入项目</span>
-            <span className="truncate text-caption">{first.name}</span>
-          </span>
-          <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-ink-3" />
-        </Button>
-      ) : <div className="px-1 py-1 text-[12px] text-ink-3">还没有项目</div>}>
+      <ConsoleRail title="全局控制台" active={view} footer={
+        <div className="space-y-2">
+          {first && (
+            <Button variant="outline" className="h-auto w-full justify-start gap-2 px-2.5 py-2 text-left" aria-label={`进入项目 · ${first.name}`} title={first.name} onClick={() => gotoProject(first.id)}>
+              <Waypoints aria-hidden="true" className="size-4 shrink-0 text-ink-3" />
+              <span className="grid min-w-0 flex-1">
+                <span className="text-[11px] text-ink-3">进入项目</span>
+                <span className="truncate text-caption">{first.name}</span>
+              </span>
+              <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-ink-3" />
+            </Button>
+          )}
+          <ConsoleRailPreferences>
+            <SideNav
+              active={view === SETTINGS.id}
+              icon={SETTINGS.icon}
+              label={SETTINGS.label}
+              onClick={() => select(SETTINGS.id)}
+              onIntent={() => prefetchRegistry.prefetch(SETTINGS.id)}
+            />
+          </ConsoleRailPreferences>
+        </div>
+      }>
         <nav aria-label="全局导航" className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 pb-4">
           {GLOBAL_NAV.map((item) => (
             <SideNav

@@ -749,6 +749,14 @@
 .saker-graph-panel {
   bottom: calc(var(--graph-bottom) + var(--graph-footer-space));
 }
+.saker-graph-path-bar {
+  left: var(--graph-left);
+}
+.saker-graph-export-notice {
+  inset-inline-start: 50%;
+  bottom: calc(var(--graph-bottom) + var(--graph-footer-space));
+  translate: -50% 0;
+}
 
 .saker-graph-filter,
 .saker-graph-stack {
@@ -985,6 +993,7 @@
 }
 @container graph (inline-size < 26rem) {
   .saker-graph-timeline-latest-label,
+  .saker-graph-timeline-icon,
   .saker-graph-timeline-endpoint {
     display: none;
   }
@@ -992,7 +1001,15 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .saker-graph-timeline-actions button {
-    inline-size: 30px;
+    inline-size: 26px;
     padding-inline: 0;
   }
+  .saker-graph-timeline-actions {
+    gap: 1px;
+  }
+}
+
+.saker-graph-stage.has-path .saker-graph-filter,
+.saker-graph-stage.has-path .saker-graph-stack {
+  display: none;
 }

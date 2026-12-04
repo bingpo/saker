@@ -4,7 +4,15 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0a0c10" />
+    <script>
+      // Apply the ThemeProvider preference before the stylesheet or app can paint.
+      try {
+        if (localStorage.getItem('aspect-theme') === 'light') {
+          document.documentElement.classList.remove('dark')
+          document.documentElement.style.colorScheme = 'light'
+        }
+      } catch {}
+    </script>
     <title>Saker</title>
     <link rel="icon" type="image/svg+xml" href="/saker-favicon.svg" />
   </head>

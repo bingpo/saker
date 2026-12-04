@@ -22,17 +22,33 @@ func (s *Server) listAccess(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "读取登录材料失败："+err.Error())
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	id, agent := identityOf(r)
 	for i := range rows {
 		s.browserLeaseView(&rows[i])
-		if id, agent := identityOf(r); agent && rows[i].Kind == "browser" {
+		if agent && rows[i].Kind == "browser" {
 			lease := rows[i].Lease
 			if lease == nil || lease.RunID != id.RunID || lease.Generation != id.Generation || lease.State != "held" {
 				rows[i].Session = ""
 			}
 		}
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]any{"access": rows})
+	if agent {
+		writeJSON(w, 200, map[string]any{"access": rows})
+		return
+	}
+	type consoleAccess struct {
+		access.Entry
+		BrowserControl *consoleBrowserControl `json:"browser_control,omitempty"`
+	}
+	consoleRows := make([]consoleAccess, len(rows))
+	for i, entry := range rows {
+		consoleRows[i].Entry = entry
+		if entry.Kind == "browser" {
+			consoleRows[i].BrowserControl = s.consoleBrowserControl(entry.ID)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"access": consoleRows})
 }
 
 func (s *Server) createAccess(w http.ResponseWriter, r *http.Request) {

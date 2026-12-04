@@ -69,6 +69,38 @@ function makeModel(nodes: GraphNode[], edges: GraphEdge[] = []): GraphModel {
   return { nodes, edges, byId: new Map(nodes.map((n) => [n.id, n])), maxDepth: 1 }
 }
 
+test('swimlane placement handles long chains without recursive subtree shifts', () => {
+  // A long branch with tall cards used to overflow the call stack while laying out.
+  const nodes = Array.from({ length: 12_000 }, (_, i) => makeNode(`n:${i}`, 0, 0, {
+    type: i === 0 ? 'project' : i % 2 === 0 ? 'fact' : 'step',
+    h: i % 2 === 0 ? 10 : 65,
+  }))
+  const edges = nodes.slice(1).map((node, i): GraphEdge => ({
+    id: node.id, source: nodes[i].id, target: node.id, kind: i % 2 === 0 ? 'premise' : 'intent',
+  }))
+  const sim = new ForceSim(makeModel(nodes, edges), { mode: 'layered' })
+  assert.equal(sim.depthBands.length, nodes.length)
+  assert.ok(nodes.every((node, i) => Number.isFinite(node.y) && (i === 0 || node.x > nodes[i - 1].x)))
+})
+
+test('metadata refresh preserves swimlane placement and a structural refresh can glide', () => {
+  const nodes = [makeNode('root', 0, 0, { type: 'project' }), makeNode('first', 0, 0, { type: 'step' })]
+  const edges: GraphEdge[] = [{ id: 'first', source: 'root', target: 'first', kind: 'premise' }]
+  const old = new ForceSim(makeModel(nodes, edges), { mode: 'layered' })
+  old.holdAt('first', 420, 300)
+  const corrected = nodes.map((node) => ({ ...node, status: 'done', x: 0, y: 0 }))
+  const refreshed = new ForceSim(makeModel(corrected, edges), { mode: 'layered', previousLayered: old, animate: true })
+  assert.deepEqual([corrected[1].x, corrected[1].y], [420, 300])
+  assert.equal(refreshed.running, false)
+
+  const wider = [...corrected.map((node) => ({ ...node })), makeNode('second', 0, 0, { type: 'step' })]
+  const extended = new ForceSim(makeModel(wider, edges), { mode: 'layered', previousLayered: refreshed, animate: true })
+  assert.deepEqual([wider[1].x, wider[1].y], [420, 300], 'the first frame starts from its visible position')
+  assert.equal(extended.running, true)
+  extended.tick()
+  assert.notEqual(wider[1].y, 300, 'subsequent frames move toward the newly placed lane')
+})
+
 /** The pairwise 1/d² repulsion the tree path approximates, for comparison. */
 function bruteRepulse(nodes: GraphNode[], alpha = 1): void {
   for (let i = 0; i < nodes.length; i++) {

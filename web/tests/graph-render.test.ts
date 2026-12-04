@@ -24,6 +24,7 @@ import {
   edgeSetIdentity,
   edgeStyle,
   fitText,
+  firstVisibleLane,
   chainDimAlpha,
   focusAlpha,
   focusColdAlpha,
@@ -37,6 +38,19 @@ import {
 import type { Box, EdgeCurve } from '../src/graph/render.ts'
 import type { GraphEdge, GraphNode } from '../src/graph/model.ts'
 import { readGraphPalette } from '../src/graph/palette.ts'
+
+test('swimlane culling starts at the lane intersecting the viewport gap', () => {
+  // Visibility follows the full stripe between columns, including the gutter.
+  const bands = [
+    { depth: 0, x1: -20, x2: 20 },
+    { depth: 1, x1: 80, x2: 110 },
+    { depth: 2, x1: 190, x2: 240 },
+  ]
+  assert.equal(firstVisibleLane(bands, 40), 0)
+  assert.equal(firstVisibleLane(bands, 51), 1)
+  assert.equal(firstVisibleLane(bands, 200), 2)
+  assert.equal(firstVisibleLane(bands, 301), bands.length)
+})
 
 function fact(id: string, x = 0, y = 0): GraphNode {
   return {

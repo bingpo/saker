@@ -27,7 +27,7 @@ async function api(url, request) {
   if(url.pathname.endsWith('/api/access')) {
     if(request.method==='POST') {
       writes.push(body); await pause(200);
-      const e={id:'ac_'+writes.length,name:body.name||'浏览器 '+writes.length,kind:body.kind,origin:body.origin||'',url:body.origin||'',created_at:now};
+      const e={id:'ac_'+writes.length,name:body.name||'浏览器 '+writes.length,kind:body.kind,origin:body.origin||'',url:body.origin||'',created_at:now,browser_control:{mode:body.cdp_url?'cdp':'managed',session_recorded:false}};
       entries.push(e);
       if(body.request_id) requests[0].request.access_ids.push(e.id);
       return e;
@@ -42,6 +42,8 @@ async function api(url, request) {
       delete e.lease; return {released:true};
     }
     if(failOpen) return {code:409,value:{error:'测试连接暂时不可用'}};
+    if(body.action==='open') e.browser_control.session_recorded=true;
+    if(body.action==='detach') e.browser_control.session_recorded=false;
     return {returned:true,output:'https://example.test/captcha?keep-page=true',verified:false};
   }
   if(url.pathname.endsWith('/operator/complete')) {
@@ -105,21 +107,49 @@ async function api(url, request) {
     const field = async(label,value) => evaluate(`(()=>{const l=[...document.querySelectorAll('label')].find(e=>e.querySelector('span')?.textContent===${JSON.stringify(label)});if(!l)throw Error('Missing field');const e=l.querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
     await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1050,deviceScaleFactor:1,mobile:false});
     await call('Page.navigate',{url:'http://saker.test/p/fixture/?view=access'}); await text('准备登录浏览器');
-    check('page omits identity fields and native results',await evaluate(`!document.body.innerText.includes('原生工具结果') && ![...document.querySelectorAll('label')].some(e=>['测试账号','角色','租户','浏览器所在模型宿主'].includes(e.querySelector('span')?.textContent))`));
+    check('page has no credential import or identity fields',await evaluate(`!document.querySelector('input[type=file]') && ![...document.querySelectorAll('button,label')].some(e=>/导入材料|保存状态|登录状态 JSON|已认证请求 JSON|测试账号|浏览器所在模型宿主/.test(e.textContent))`));
     await click('准备登录浏览器'); await text('为「登录后继续核对」准备登录现场');
-    check('request preparation only needs a target URL',await evaluate(`document.querySelectorAll('form input:required').length===1 && document.querySelector('form input:required').placeholder==='https://app.example/login'`));
+    check('request preparation defaults to CDP',await evaluate(`document.querySelector('form input:required').placeholder==='http://127.0.0.1:9222'`));
+    await click('打开新浏览器');
+    check('new browser only needs a login URL',await evaluate(`document.querySelectorAll('form input:required').length===1 && document.querySelector('form input:required').placeholder==='https://app.example/login'`));
     await click('连接已有浏览器'); await field('CDP 地址','http://127.0.0.1:9222');
     check('CDP mode has one required field',await evaluate(`document.querySelectorAll('form input:required').length===1 && !document.querySelector('form input[placeholder="https://app.example/login"]')`));
+    check('browser form only accepts a connection or a login URL',await evaluate(`!document.querySelector('form input[type=file], form textarea') && document.querySelectorAll('form [aria-pressed]').length===2`));
     await shot('access-cdp-desktop');
-    await click('连接并打开'); await text('https://example.test/captcha?keep-page=true');
+    await click('连接 CDP'); await text('https://example.test/captcha?keep-page=true');
     check('browser creation inherits exact request without client-selected host',writes.length===1 && writes[0].intent_id==='in_login' && writes[0].request_id==='op_login' && !('profile' in writes[0]) && !('account' in writes[0]),writes);
     check('connect automatically acquires before opening',order.join(',')==='acquire,open',order);
+    await wait(`[...document.querySelectorAll('article button')].some(b=>b.textContent.includes('浏览器 1'))`);
+    await click('浏览器 1操作员占用');
+    check('request points to the exact browser card',await evaluate(`document.activeElement.id==='access-resource-ac_1'`));
+    check('connected session explains return and disconnect without a URL action',await evaluate(`(()=>{const card=document.querySelector('#access-resource-ac_1');return !/读取当前页地址|查看页面/.test(card.innerText) && card.innerText.includes('归还后其他人可以接手') && card.innerText.includes('断开后，外部浏览器和标签页继续保留')})()`));
+    await click('归还现场'); await text('领取现场');
+    await click('领取现场'); await text('现场已由你领取');
+    check('existing browser can be reclaimed without reading or reopening it',order.join(',')==='acquire,open,release,acquire',order);
     await shot('access-handoff-desktop');
+
+    // If a second linked browser is occupied, keep the first operator lease
+    // while reporting which browser needs attention.
+    entries.push({id:'ac_blocked',name:'另一个现场',kind:'browser',created_at:now,lease:{id:'bl_active',owner:'pt_worker',state:'held',acquired_at:now}});
+    requests[0].request.access_ids.push('ac_blocked');
+    await click('刷新访问与交接');
+    await wait(`[...document.querySelectorAll('article button')].some(b=>b.textContent.includes('另一个现场'))`);
+    await click('已完成，继续'); await text('「另一个现场」：执行者占用');
+    check('blocked handoff preserves existing operator lease',order.join(',')==='acquire,open,release,acquire' && !!entries[0].lease,order);
+    entries.pop(); requests[0].request.access_ids.pop();
+    await click('刷新访问与交接');
+    await wait(`![...document.querySelectorAll('article button')].some(b=>b.textContent.includes('另一个现场'))`);
     await click('已完成，继续'); await text('人工回执已提交');
     check('completion automatically returns operator browser before resuming',order.slice(-2).join(',')==='release,complete',order);
+    await text('人工已处理 · 登录结果待核对');
     failOpen=true;
-    await click('连接浏览器'); await field('CDP 地址','http://127.0.0.1:9223'); await click('连接并打开'); await text('测试连接暂时不可用');
+    await click('连接浏览器'); await field('CDP 地址','http://127.0.0.1:9223'); await click('连接 CDP'); await text('测试连接暂时不可用');
     check('failed connection keeps registered browser for retry',writes.length===2 && await evaluate(`document.body.innerText.includes('浏览器 2') && !document.querySelector('form')`));
+    check('connection error is shown on the registered card',await evaluate(`document.querySelector('#access-resource-ac_2 [role=alert]')?.textContent==='测试连接暂时不可用'`));
+    check('failed CDP connection offers connect without a false disconnect action',await evaluate(`[...document.querySelectorAll('#access-resource-ac_2 button')].some(b=>b.textContent.trim()==='连接已有浏览器') && !document.querySelector('#access-resource-ac_2').innerText.includes('断开 CDP')`));
+    entries.push({id:'ac_legacy',name:'以前保存的登录状态',kind:'state',created_at:now});
+    await click('刷新访问与交接'); await text('以前保存的登录状态');
+    check('legacy access registration still appears without an import form',await evaluate(`!!document.querySelector('#access-resource-ac_legacy') && !document.querySelector('input[type=file]')`));
     await call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
     await click('连接浏览器'); await pause(200);
     check('narrow layout has no horizontal overflow',await evaluate('document.documentElement.scrollWidth<=innerWidth'));

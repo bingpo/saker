@@ -650,6 +650,22 @@ export const api = {
   // watermark comparison would report changes that never touched the graph).
   changes: (params: {cursor?:string;limit?:number;since?:number} = {}) =>
     get<ChangePage>(`${pbase()}/api/changes${queryString(params)}`),
+  exportGraph: async (signal: AbortSignal) => {
+    const response = await fetch(`${pbase()}/api/graph/export`, { signal, cache: 'no-store' })
+    if (response.status === 401 || (response.redirected && new URL(response.url).pathname === '/login')) {
+      redirectToLogin()
+      throw new ApiError(401, '需要登录')
+    }
+    if (!response.ok) throw await refusal(response, `导出失败（HTTP ${response.status}）`)
+    if (!response.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) {
+      throw new Error('服务端返回的文件格式不是 JSON')
+    }
+    const blob = await response.blob()
+    if (!blob.size) throw new Error('服务端返回了空文件')
+    const disposition = response.headers.get('Content-Disposition') ?? ''
+    const filename = /(?:^|;)\s*filename="?([a-z0-9._-]+\.json)"?(?:;|$)/i.exec(disposition)?.[1] ?? 'saker-graph.json'
+    return { blob, filename }
+  },
   // order/projection are explicit optimizations for the map's snapshot read
   // (structural ids + graph projection); omitting them keeps the legacy page.
   graph: (params: {root?:string;cursor?:string;limit?:number;depth?:number;order?:'structural'|'recent';projection?:'full'|'graph'} = {}, options?: RequestOptions) =>

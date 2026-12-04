@@ -177,6 +177,7 @@ test('report polling continues past the first refresh and finds a completed repo
   await act(async () => { await generate().props.onClick() })
   assert.equal(posts, 1)
   assert.ok(JSON.stringify(renderer!.toJSON()).includes('已排队'))
+  assert.ok(renderer!.root.findByProps({href: '?view=runs&run=new-run'}))
   for (let i = 0; i < 3; i++) await act(async () => { for (const tick of timers.values()) tick() })
   assert.ok(JSON.stringify(renderer!.toJSON()).includes('已排队'))
   running = true
@@ -188,6 +189,23 @@ test('report polling continues past the first refresh and finds a completed repo
   rows = [{id: 'new-report', run_id: 'new-run', status: 'ready', findings: 2, created_at: '2020-01-01T00:00:00Z'}]
   await act(async () => { for (const tick of timers.values()) tick() })
   assert.ok(JSON.stringify(renderer!.toJSON()).includes('new-report'))
+  assert.equal(generate().props.disabled, false)
+})
+
+test('a stopped report run shows the reason and a direct link even if its draft remains', async () => {
+  let runs: any[] = [], rows: any[] = []
+  api.reports = async () => rows
+  api.runs = async () => runs
+  api.reportPrecheck = async () => ({running: false, reportable: 1})
+  api.createReport = async () => ({queued: true, run_id: 'r_failed'})
+  await act(async () => { renderer = create(React.createElement(Reports)) })
+  const generate = () => renderer!.root.findAllByType('button').find(node => node.children.includes('生成报告'))!
+  await act(async () => { await generate().props.onClick() })
+  rows = [{id: 'rep_draft', run_id: 'r_failed', status: 'draft', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
+  runs = [{id: 'r_failed', purpose: 'report', status: 'failed', exit_reason: '写入正文失败'}]
+  await act(async () => { for (const tick of timers.values()) tick() })
+  assert.ok(JSON.stringify(renderer!.toJSON()).includes('写入正文失败'))
+  assert.ok(renderer!.root.findAllByProps({href: '?view=runs&run=r_failed'}).length >= 1)
   assert.equal(generate().props.disabled, false)
 })
 
@@ -325,7 +343,7 @@ test('the precheck names the facts no report cites and the reports it could not 
   api.createReport = async () => ({queued: true, run_id: 'new-run'})
   await act(async () => { renderer = create(React.createElement(Reports)) })
   const text = JSON.stringify(renderer!.toJSON())
-  assert.ok(text.includes('未进过报告的事实'))
+  assert.ok(text.includes('查看待收录清单'))
   const link = renderer!.root.findAllByType('a').find(node => String(node.props.href).includes('fact=f_never'))
   assert.ok(link, 'an unreported fact row must carry its record address')
   assert.equal(link!.props.href, '?view=graph&fact=f_never')
@@ -335,7 +353,7 @@ test('the precheck names the facts no report cites and the reports it could not 
 })
 
 test('a linked report opens from ?report=, so Back from a fact lands on that report', async () => {
-  api.reports = async () => [{id: 'rep_live', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
+  api.reports = async () => [{id: 'rep_live', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z', run_id: 'r_report'}]
   api.runs = async () => []
   api.reportPrecheck = async () => ({running: false, reportable: 1})
   api.reportFileText = async () => 'REPORT BODY'
@@ -351,12 +369,8 @@ test('a linked report opens from ?report=, so Back from a fact lands on that rep
     await act(async () => { for (const tick of timers.values()) tick() })
     const text = JSON.stringify(renderer!.toJSON())
     assert.ok(text.includes('REPORT BODY'), 'the linked report must open its preview')
-    // The unfinished notice travels with the deep link: the page header alone is
-    // not enough when the sheet opens straight from the URL.
-    assert.ok(
-      renderer!.root.findByProps({'data-testid': 'report-unfinished-preview'}),
-      'the preview header must repeat the unfinished notice',
-    )
+    assert.equal(renderer!.root.findAllByProps({href: '?view=runs&run=r_report'}).length, 2,
+      'the list and deep-linked preview must both link to the report run')
     const row = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_live'))!
     assert.equal(row.props['aria-expanded'], true, 'the list row must show which report is open')
   } finally {
@@ -364,7 +378,7 @@ test('a linked report opens from ?report=, so Back from a fact lands on that rep
   }
 })
 
-test('the report page marks the feature unfinished and renders only the narrowed finding shape', async () => {
+test('the report preview renders a merged finding once and links each source', async () => {
   api.reports = async () => [{id: 'rep_shape', status: 'ready', findings: 1, created_at: '2026-11-20T00:00:00Z'}]
   api.runs = async () => []
   api.reportPrecheck = async () => ({running: false, reportable: 1, cited: 1})
@@ -374,31 +388,30 @@ test('the report page marks the feature unfinished and renders only the narrowed
     fact_claim_version: 3,
     title: '示例结论',
     description: '描述正文：管理端口暴露。',
-    reproduction: 'curl http://10.0.0.5:9000/actuator/env',
+    reproduction: '测试记录显示管理端口公开。',
     evidence: ['evidence/e_1-actuator.txt'],
     review: {
       verdict: 'pass', notes: '在测试实例复现成功', claim_version: 3,
       at: '2026-11-20T02:00:00Z', by: 'operator', verifier_run: 'vr_1',
     },
+    merged: [{
+      fact: 'f_duplicate', fact_claim_version: 4, evidence: ['evidence/e_2-log.txt'],
+    }],
   }]
   await act(async () => { renderer = create(React.createElement(Reports)) })
-  // The page-level notice stands before any preview is opened, with the exact
-  // copy the operator is told: the narrowed four-item deliverable and what is
-  // still being settled.
-  assert.ok(renderer!.root.findByProps({'data-testid': 'report-unfinished'}))
-  const notice = '报告功能未完善：当前仅输出每条漏洞的描述、复现方式、证据文件与核验记录，章节体例、严重度与交付形态仍在收窄中'
-  assert.ok(JSON.stringify(renderer!.toJSON()).includes(notice))
 
   const open = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_shape'))!
   await act(async () => { open.props.onClick() })
   const text = JSON.stringify(renderer!.toJSON())
-  // A 4.1b finding row is exactly: description, reproduction, evidence files and
-  // the review record of that assertion (word + time + claim version + run).
+  // The duplicate source belongs to the same finding and keeps its own
+  // assertion version and evidence links.
+  assert.equal(renderer!.root.findAllByProps({'data-testid': 'report-finding'}).length, 1)
   assert.ok(text.includes('描述正文：管理端口暴露。'))
-  assert.ok(text.includes('curl http://10.0.0.5:9000/actuator/env'))
+  assert.ok(text.includes('测试记录显示管理端口公开。'))
   assert.ok(text.includes('e_1-actuator.txt'))
   assert.ok(text.includes('pass（通过）'))
   assert.ok(text.includes('断言 v3'))
+  assert.ok(text.includes('断言 v4'))
   assert.ok(text.includes('vr_1'))
   assert.ok(text.includes('在测试实例复现成功'))
   // No report-side grade, no confirmed/candidate state, no fixed-section tally.
@@ -407,6 +420,8 @@ test('the report page marks the feature unfinished and renders only the narrowed
   assert.ok(!text.includes('candidate'))
   const link = renderer!.root.findAllByType('a').find(node => String(node.props.href).includes('evidence%2Fe_1-actuator.txt'))
   assert.ok(link, 'the finding must link its evidence file through the report file endpoint')
+  assert.ok(renderer!.root.findByProps({href: '?view=graph&fact=f_duplicate'}))
+  assert.ok(renderer!.root.findAllByType('a').some(node => String(node.props.href).includes('evidence%2Fe_2-log.txt')))
 })
 
 test('a report id that is not in the list says so instead of opening the first report', async () => {

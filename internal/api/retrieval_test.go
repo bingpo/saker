@@ -3,11 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/kksty/saker/internal/aopexec"
 	"github.com/kksty/saker/internal/executor"
 	"github.com/kksty/saker/internal/model"
+	"github.com/kksty/saker/internal/project"
 	"github.com/kksty/saker/internal/retrieval"
 	"github.com/kksty/saker/internal/store"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +19,67 @@ import (
 	"testing"
 	"time"
 )
+
+func TestGraphExportCarriesFullLedgerRelationships(t *testing.T) {
+	// A graph download formerly carried rows without the relationships that
+	// join them. A focused root and limit are deliberately irrelevant here.
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "ledger.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	producer, err := st.CreateIntent(model.Intent{Title: "producer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact, err := st.AddFact(model.Fact{IntentID: producer.ID, Kind: "note", Title: "fixture fact", Doc: "full body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := st.CreateIntent(model.Intent{
+		Title: "consumer", FromFactIDs: []string{fact.ID}, ContextFactIDs: []string{fact.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(st, nil, dir, dir)
+	s.Project = &project.Project{Manifest: project.Manifest{ID: "fixture"}}
+	rec := httptest.NewRecorder()
+	s.graphExport(rec, httptest.NewRequest(http.MethodGet, "/api/graph/export?root=intent:"+consumer.ID+"&limit=1", nil))
+	var exported struct {
+		ProjectID       string            `json:"project_id"`
+		SnapshotVersion store.ReadVersion `json:"snapshot_version"`
+		Facts           []model.Fact      `json:"facts"`
+		Intents         []model.Intent    `json:"intents"`
+		Edges           []retrieval.Edge  `json:"edges"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &exported); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("export=%s err=%v", rec.Body.String(), err)
+	}
+	media, params, err := mime.ParseMediaType(rec.Header().Get("Content-Disposition"))
+	wantName := fmt.Sprintf("saker-fixture-graph-v%d.json", exported.SnapshotVersion.Seq)
+	if err != nil || media != "attachment" || params["filename"] != wantName || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("export headers=%v err=%v", rec.Header(), err)
+	}
+	if exported.ProjectID != "fixture" || exported.SnapshotVersion != st.Watermark() ||
+		len(exported.Intents) != 2 || len(exported.Facts) != 1 || exported.Facts[0].Doc != "full body" {
+		t.Fatalf("expected complete ledger, got %+v", exported)
+	}
+	edges := map[retrieval.Edge]bool{}
+	for _, edge := range exported.Edges {
+		edges[edge] = true
+	}
+	for _, want := range []retrieval.Edge{
+		{Source: "intent:" + producer.ID, Target: "fact:" + fact.ID, Kind: "produces"},
+		{Source: "fact:" + fact.ID, Target: "intent:" + consumer.ID, Kind: "premise"},
+		{Source: "fact:" + fact.ID, Target: "intent:" + consumer.ID, Kind: "reference"},
+	} {
+		if !edges[want] {
+			t.Errorf("missing exported relationship %+v", want)
+		}
+	}
+}
 
 func TestProjectReadsShareFilteringPagingAndHistory(t *testing.T) {
 	dir := t.TempDir()

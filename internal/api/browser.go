@@ -24,6 +24,40 @@ type browserControl struct {
 	Pending  bool   `json:"pending,omitempty"`
 }
 
+// The binding records how the session was prepared. Its presence does not
+// prove the window is still running or that a user has authenticated.
+type consoleBrowserControl struct {
+	Mode            string `json:"mode"`
+	SessionRecorded bool   `json:"session_recorded"`
+}
+
+func (s *Server) readBrowserBinding(id string) (access.BrowserBinding, error) {
+	var binding access.BrowserBinding
+	raw, err := access.Material(s.CaseRoot, id)
+	if err != nil {
+		return binding, err
+	}
+	if err := json.Unmarshal(raw, &binding); err != nil {
+		return binding, fmt.Errorf("浏览器材料无效")
+	}
+	return binding, nil
+}
+
+func (s *Server) consoleBrowserControl(id string) *consoleBrowserControl {
+	binding, err := s.readBrowserBinding(id)
+	if err != nil {
+		return nil
+	}
+	mode := "managed"
+	if binding.CDPURL != "" {
+		mode = "cdp"
+	}
+	return &consoleBrowserControl{
+		Mode:            mode,
+		SessionRecorded: binding.Connected || binding.ExistingSession,
+	}
+}
+
 // Browser actions are native harness commands in a dedicated project session.
 // They consume no model tokens and survive a worker's yield or replacement.
 func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
@@ -54,14 +88,14 @@ func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "请先领取浏览器现场；其他执行者占用时不能操作")
 		return
 	}
-	material, err := access.Material(s.CaseRoot, entry.ID)
-	if err != nil {
-		writeErr(w, 400, err.Error())
+	s.browserLeaseView(&entry)
+	if entry.Lease.State == "recovery" {
+		writeErr(w, 409, "原占用需要操作员确认现场空闲后恢复")
 		return
 	}
-	var binding access.BrowserBinding
-	if json.Unmarshal(material, &binding) != nil {
-		writeErr(w, 400, "浏览器材料无效")
+	binding, err := s.readBrowserBinding(entry.ID)
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	var line string

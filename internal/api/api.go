@@ -3531,12 +3531,14 @@ func (s *Server) reportFactCitations() (byFact map[string][]reportCitationRef, u
 			continue
 		}
 		for _, row := range rows {
-			if row.Fact == "" {
-				continue
+			for _, source := range row.Citations() {
+				if source.Fact == "" {
+					continue
+				}
+				byFact[source.Fact] = append(byFact[source.Fact], reportCitationRef{
+					Report: m.ID, ClaimVersion: source.FactClaimVersion,
+				})
 			}
-			byFact[row.Fact] = append(byFact[row.Fact], reportCitationRef{
-				Report: m.ID, ClaimVersion: row.FactClaimVersion,
-			})
 		}
 	}
 	sort.Strings(unreadable)

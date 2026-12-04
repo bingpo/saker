@@ -46,6 +46,8 @@ const axis = {
   atLabel: '12:00:00',
   onCursor() {},
   playing: false,
+  speed: 1,
+  onCycleSpeed() {},
   onTogglePlay() {},
 }
 
@@ -90,6 +92,17 @@ test('open: the strip carries the scrubber, and its own close calls back', async
   assert.ok(close, 'the strip keeps its own collapse control')
   await act(async () => close.props.onClick())
   assert.equal(closed, 1, 'closing is the page state, so the strip reports it instead of hiding itself')
+})
+
+test('the time strip exposes playback speed as an independent control', async () => {
+  let cycles = 0
+  await act(async () => {
+    renderer = create(React.createElement(GraphTimeline, { ...axis, speed: 2, onCycleSpeed: () => { cycles++ } }))
+  })
+  const speed = buttons().find((node: any) => node.props['aria-label'] === '当前播放速度 2 倍，切换速度')
+  assert.ok(speed)
+  await act(async () => speed.props.onClick())
+  assert.equal(cycles, 1)
 })
 
 test('the toolbar switch carries the open state and reports clicks', async () => {
