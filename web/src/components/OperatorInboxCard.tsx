@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Activity, ArrowRight, CircleAlert, Hand, KeyRound, ShieldCheck } from 'lucide-react'
 
 import { Button } from '@cyber/ui'
@@ -25,6 +25,8 @@ const KIND_RANK: Record<PendingRow['kind'], number> = { authorization: 0, handof
  */
 export function OperatorInboxCard({
   inbox,
+  focusedRequestID,
+  readStatus,
   onNavigate,
   onChanged,
   onLocateGuardrail,
@@ -35,6 +37,8 @@ export function OperatorInboxCard({
   onOpenGoal,
 }: {
   inbox: OperatorInbox
+  focusedRequestID?: string | null
+  readStatus?: ReactNode
   onNavigate: (view: string) => void
   onChanged: () => void
   /** Point a pending tool approval at the raw call in a run's event stream. */
@@ -52,6 +56,7 @@ export function OperatorInboxCard({
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const [showAll, setShowAll] = useState(false)
+  const requestRef = useRef<HTMLDivElement>(null)
 
   async function requestDetails(id: string) {
     setBusy(`details:${id}`)
@@ -121,6 +126,15 @@ export function OperatorInboxCard({
   const visibleHandoffs = showAll ? handoffs : handoffPreview
   const visible = showAll ? otherRows : otherPreview
   const overflow = rows.length - handoffPreview.length - otherPreview.length
+  const focusPending = inbox.authorization.some((request) => request.id === focusedRequestID)
+  const focusInPreview = otherPreview.some((row) => row.kind === 'authorization' && row.data.id === focusedRequestID)
+  useEffect(() => {
+    if (focusPending && !focusInPreview) setShowAll(true)
+  }, [focusedRequestID, focusPending, focusInPreview])
+  const visibleFocus = focusPending && (focusInPreview || showAll)
+  useEffect(() => {
+    if (visibleFocus) requestRef.current?.focus()
+  }, [focusedRequestID, visibleFocus])
   if (!actionable && !inbox.guardrail) return null
 
   const timeChip = (at: string) => {
@@ -138,8 +152,17 @@ export function OperatorInboxCard({
   function renderRow(row: (typeof otherRows)[number]) {
     if (row.kind === 'authorization') {
       const req = row.data
+      const focused = req.id === focusedRequestID
       return (
-        <div key={req.id} className="rounded-lg border border-warning/20 bg-card/70 px-3 py-2">
+        <div
+          key={req.id}
+          ref={focused ? requestRef : undefined}
+          tabIndex={focused ? -1 : undefined}
+          role={focused ? 'group' : undefined}
+          aria-label={focused ? `授权请求：${req.action || req.id}` : undefined}
+          data-testid={focused ? 'focused-inbox-request' : undefined}
+          className={cn('rounded-lg border border-warning/20 bg-card/70 px-3 py-2', focused && 'border-warning/70 ring-1 ring-warning/35')}
+        >
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -267,6 +290,7 @@ export function OperatorInboxCard({
           )}
           {!actionable && <span className="text-[11px] text-ink-3">当前没有需要你决定的请求</span>}
         </div>
+        {readStatus}
       </header>
 
       <div className={cn(

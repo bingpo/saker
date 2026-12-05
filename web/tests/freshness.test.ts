@@ -32,7 +32,7 @@ test('the boundary is inclusive: exactly two missed periods is still live', () =
 test('stale data says how old it is rather than going quiet', () => {
   const stale = freshnessOf({ updatedAt: NOW - 65_000, loading: false }, INTERVAL, NOW)
   assert.equal(stale.tone, 'stale')
-  assert.match(stale.label, /数据已 1 分钟 未更新/)
+  assert.match(stale.label, /已 1 分钟 未更新 · 上次成功 \d{2}:\d{2}:\d{2}/)
   assert.match(stale.detail, /最后一次成功在/)
 })
 

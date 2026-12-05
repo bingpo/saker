@@ -20,8 +20,8 @@ import { ApiError, api } from '@/lib/api'
 import { fmtInt, fmtTime, statusKind, statusLabel } from '@/lib/format'
 import { useLoad, usePoll, useConsoleLocation } from '@/lib/hooks'
 import { navigate } from '@/lib/navigation'
-import { evidenceProblems, factHref, precheckVerdict, unreportedView, withReportParam } from '@/lib/report-trace'
-import type { EvidenceProblemView } from '@/lib/report-trace'
+import { evidenceProblems, factHref, indexReportSources, precheckVerdict, reportEvidenceFileName, reportSourceTitle, unreportedView, withReportParam } from '@/lib/report-trace'
+import type { EvidenceProblemView, ReportSource } from '@/lib/report-trace'
 import { useSessionState } from '@/lib/session-state'
 import type { ReportFinding, ReportFindingCitation, ReportMeta, ReportPrecheck, ReviewRecord } from '@/lib/types'
 
@@ -293,7 +293,7 @@ export function Reports({
               <div aria-hidden="true" className={`${reportRowGrid} hidden border-b border-hairline bg-surface-2/50 py-2 text-[11px] font-medium text-ink-3 @min-[39rem]:grid`}>
                 <span>报告</span>
                 <span>状态</span>
-                <span>生成时间</span>
+                <span>完成时间</span>
                 <span className="text-right">文件</span>
               </div>
               <ul role="list" className="divide-y divide-hairline" aria-label="报告列表">
@@ -437,12 +437,14 @@ function ReportRow({ report, open, onOpen }: { report: ReportMeta; open: boolean
             type="button"
             onClick={onOpen}
             title="打开报告预览"
+            data-report-id={report.id}
             aria-expanded={open}
-            className="saker-break rounded text-left font-mono text-[13px] font-semibold leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            className="saker-break rounded text-left text-[13px] font-semibold leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
-            {report.id}
+            <time dateTime={report.created_at} className="saker-nums">报告 · {fmtTime(report.created_at)}</time>
           </button>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-3">
+            <span className="saker-break font-mono text-[11px]">{report.id}</span>
             {report.status !== 'draft' && <span className="saker-nums">{fmtInt(report.findings)} 个条目</span>}
             {report.run_id && (
               <a className="inline-flex items-center gap-0.5 underline-offset-2 hover:text-primary hover:underline" href={reportRunHref(report.run_id)}>
@@ -455,9 +457,13 @@ function ReportRow({ report, open, onOpen }: { report: ReportMeta; open: boolean
       <div className="justify-self-end @min-[39rem]:justify-self-start">
         <StatusIndicator compact status={statusKind(report.status)} label={statusLabel(report.status)} />
       </div>
-      <time className="saker-nums text-xs text-ink-3" dateTime={report.created_at} title={report.created_at}>
-        <span className="mr-1 @min-[39rem]:hidden">生成于</span>{fmtTime(report.created_at)}
-      </time>
+      <span className="saker-nums text-xs text-ink-3">
+        {report.finished_at ? (
+          <time dateTime={report.finished_at} title={report.finished_at}>
+            <span className="mr-1 @min-[39rem]:hidden">完成于</span>{fmtTime(report.finished_at)}
+          </time>
+        ) : '—'}
+      </span>
       <div className="justify-self-end">
         <ReportFileAction report={report} />
       </div>
@@ -485,20 +491,20 @@ function ReportFileAction({ report, featured = false }: { report: ReportMeta; fe
  * a real address (`?view=graph&fact=`), and the in-app handler makes it instant.
  * A middle click or a copied URL still works when no handler is wired.
  */
-function FactRef({ id, onOpenFact }: { id: string; onOpenFact?: (id: string) => void }) {
+function FactRef({ id, title, onOpenFact }: { id: string; title?: string; onOpenFact?: (id: string) => void }) {
   return (
     <a
       href={factHref(id)}
       onClick={(event) => {
-        if (!onOpenFact) return
+        if (!onOpenFact || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
         event.preventDefault()
         onOpenFact(id)
       }}
       title={`打开事实 ${id} 的断言版本、复核与原始证据`}
-      className="inline-flex shrink-0 items-center gap-0.5 rounded font-mono text-[11px] text-ink-3 underline-offset-2 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      className={`inline-flex min-w-0 max-w-full items-baseline gap-1 rounded underline-offset-2 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${title ? 'text-caption font-medium text-ink' : 'font-mono text-[11px] text-ink-3'}`}
     >
-      {id}
-      <ArrowUpRight className="h-3 w-3" />
+      <span className="saker-break min-w-0">{title || id}</span>
+      <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 self-center" />
     </a>
   )
 }
@@ -523,10 +529,11 @@ function ReportSheet({
   return (
     <Sheet open={!!report} onOpenChange={onOpenChange}>
       <SheetContent side="right" closeLabel="关闭报告预览" aria-describedby={undefined} className="flex w-full flex-col gap-0 p-0 sm:max-w-[46rem]">
-        <SheetHeader className="shrink-0 space-y-3 border-b border-hairline px-4 py-4 text-left sm:px-6 sm:py-5">
+        <SheetHeader className="saker-detail-header shrink-0 space-y-3 border-b border-hairline px-4 py-4 text-left sm:px-6 sm:py-5">
           <div className="min-w-0 pr-9">
-            <p className="mb-1 saker-eyebrow">报告预览</p>
-            <SheetTitle className="saker-break font-mono text-lg leading-6">{report?.id}</SheetTitle>
+            <SheetTitle className="saker-reading-title saker-break text-lg leading-6">
+              报告预览{report && <> · <time className="saker-nums" dateTime={report.created_at}>{fmtTime(report.created_at)}</time></>}
+            </SheetTitle>
           </div>
           {report && (
             <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
@@ -534,10 +541,6 @@ function ReportSheet({
                 <div className="flex flex-wrap items-center gap-2.5">
                   <StatusIndicator compact status={statusKind(report.status)} label={statusLabel(report.status)} />
                   {report.status !== 'draft' && <span className="saker-nums text-xs text-ink-2">{fmtInt(report.findings)} 个条目</span>}
-                </div>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
-                  <time className="saker-nums" dateTime={report.created_at}>生成于 {fmtTime(report.created_at)}</time>
-                  {report.finished_at && <time className="saker-nums" dateTime={report.finished_at}>完成于 {fmtTime(report.finished_at)}</time>}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -558,6 +561,14 @@ function ReportSheet({
             report={report}
             onOpenFact={onOpenFact}
           />
+        )}
+        {report && (
+          <dl aria-label="报告来源" className="saker-detail-footer saker-reading-meta flex shrink-0 flex-wrap gap-x-4 gap-y-1 border-t border-hairline px-4 py-2.5 text-xs text-ink-3 sm:px-6">
+            <div className="flex min-w-0 gap-1.5"><dt className="shrink-0">报告 ID</dt><dd className="saker-break font-mono">{report.id}</dd></div>
+            {report.finished_at && (
+              <div className="flex gap-1.5"><dt>完成于</dt><dd><time className="saker-nums" dateTime={report.finished_at}>{fmtTime(report.finished_at)}</time></dd></div>
+            )}
+          </dl>
         )}
       </SheetContent>
     </Sheet>
@@ -580,6 +591,11 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
     [report.id, report.status],
   )
   const hasFindings = (findings.data?.length ?? 0) > 0
+  const readSources = report.status === 'ready' && hasFindings
+  const sources = useLoad(
+    () => readSources ? api.reportSnapshot(report.id).then(indexReportSources) : Promise.resolve(undefined),
+    [report.id, readSources],
+  )
 
   return (
     <ScrollArea className="min-h-0 flex-1 bg-background/50">
@@ -631,12 +647,19 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
             {report.status === 'ready' && hasFindings && (
               <section className="space-y-3" aria-label="报告条目">
                 <h3 className="saker-section-title">报告条目</h3>
+                {sources.error && (
+                  <Callout tone="warning">
+                    <span className="saker-break">报告快照读取失败：{sources.error}。来源仍可按事实 ID 查看。</span>
+                    <Button size="xs" variant="outline" className="ml-2" onClick={sources.reload} disabled={sources.loading || sources.refreshing}>重试快照</Button>
+                  </Callout>
+                )}
                 <ul className="space-y-3">
                   {(findings.data ?? []).map((finding, index) => (
                     <ReportFindingItem
                       key={finding.fact || index}
                       finding={finding}
                       reportID={report.id}
+                      sources={sources.data}
                       onOpenFact={onOpenFact}
                     />
                   ))}
@@ -659,10 +682,12 @@ function ReportSheetBody({ report, onOpenFact }: { report: ReportMeta; onOpenFac
 function ReportFindingItem({
   finding,
   reportID,
+  sources,
   onOpenFact,
 }: {
   finding: ReportFinding
   reportID: string
+  sources?: ReadonlyMap<string, ReportSource>
   onOpenFact?: (id: string) => void
 }) {
   const citations = [finding, ...(finding.merged ?? [])]
@@ -674,7 +699,7 @@ function ReportFindingItem({
         </h4>
         {citations.length > 1 && <Badge size="sm" variant="secondary">{citations.length} 条来源事实</Badge>}
       </div>
-      <dl className="mt-3 space-y-3 text-[13px] leading-relaxed">
+      <dl className="saker-reading-copy mt-3 space-y-3 text-[13px] leading-relaxed">
         <div>
           <dt className="sr-only">描述</dt>
           <dd className="saker-break whitespace-pre-wrap text-ink">{finding.description || '（未写描述）'}</dd>
@@ -686,7 +711,13 @@ function ReportFindingItem({
       </dl>
       <ul className="mt-4 divide-y divide-hairline rounded-lg border border-hairline bg-surface-2/45" aria-label="来源事实">
         {citations.map((citation, index) => (
-          <ReportCitationItem key={citation.fact || index} citation={citation} reportID={reportID} onOpenFact={onOpenFact} />
+          <ReportCitationItem
+            key={citation.fact || index}
+            citation={citation}
+            reportID={reportID}
+            sourceTitle={reportSourceTitle(sources, citation)}
+            onOpenFact={onOpenFact}
+          />
         ))}
       </ul>
     </li>
@@ -696,21 +727,24 @@ function ReportFindingItem({
 function ReportCitationItem({
   citation,
   reportID,
+  sourceTitle,
   onOpenFact,
 }: {
   citation: ReportFindingCitation
   reportID: string
+  sourceTitle?: string
   onOpenFact?: (id: string) => void
 }) {
   const evidence = citation.evidence ?? []
   const review = citation.review
   return (
     <li className="min-w-0 px-3 py-3">
-      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-        {citation.fact && <FactRef id={citation.fact} onOpenFact={onOpenFact} />}
-        <span className="text-[11px] text-ink-3">
-          {citation.fact_claim_version ? `断言 v${citation.fact_claim_version}` : '断言版本未知'}
-        </span>
+      <div className="space-y-1">
+        {citation.fact && <FactRef id={citation.fact} title={sourceTitle} onOpenFact={onOpenFact} />}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
+          {sourceTitle && <span className="saker-break font-mono">{citation.fact}</span>}
+          <Badge variant="outline" size="sm">{citation.fact_claim_version ? `断言 v${citation.fact_claim_version}` : '断言版本未知'}</Badge>
+        </div>
       </div>
       <dl className="mt-2 space-y-2 text-xs leading-5">
         <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] items-baseline gap-x-2">
@@ -723,14 +757,14 @@ function ReportCitationItem({
                 {evidence.map((path) => (
                   <a
                     key={path}
-                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded border border-hairline bg-surface-1 px-1.5 py-0.5 font-mono text-[11px] text-ink-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded border border-hairline bg-surface-1 px-2 py-0.5 text-caption text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                     href={api.reportFileURL(reportID, path)}
                     target="_blank"
                     rel="noreferrer"
                     title={path}
                   >
                     <FileText aria-hidden="true" className="size-3 shrink-0" />
-                    <span className="saker-break min-w-0">{evidenceFileName(path)}</span>
+                    <span className="saker-break min-w-0">{reportEvidenceFileName(path)}</span>
                   </a>
                 ))}
               </span>
@@ -769,10 +803,4 @@ function ReportCitationItem({
  *  adds the operator-facing translation but never replaces the recorded value. */
 function reviewVerdictWord(review: ReviewRecord): string {
   return `${review.verdict}（${statusLabel(review.verdict)}）`
-}
-
-/** Evidence paths are report-relative (`evidence/<id>-<name>`); the link keeps
- *  the whole path in `title` while the label shows the file name. */
-function evidenceFileName(path: string): string {
-  return path.split('/').filter(Boolean).pop() ?? path
 }

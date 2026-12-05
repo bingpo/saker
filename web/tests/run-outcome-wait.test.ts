@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { intentWaitText } from '../src/lib/format.ts'
+import { intentWaitText, intentWaitWakeLabel } from '../src/lib/format.ts'
 
 const runsSrc = await readFile(fileURLToPath(new URL('../src/views/Runs.tsx', import.meta.url)), 'utf8')
 
@@ -39,4 +39,11 @@ test('operator and external-action waits do not read as child waits', () => {
   )
   assert.equal(intentWaitText({ actions: ['a', 'b'], mode: 'any' }), '等待 2 个外部动作（任一结果）')
   assert.equal(intentWaitText(undefined), '')
+})
+
+test('a timeout awaiting redispatch is distinguished from a ready result', () => {
+  // Both outcomes set wake_pending. Treating that bit as success hid timeouts.
+  assert.equal(intentWaitWakeLabel({ wake_pending: true, wake_reason: 'timeout' }), '等待超时 · 待唤醒')
+  assert.equal(intentWaitWakeLabel({ wake_pending: true, wake_reason: 'actions' }), '结果已就绪 · 待唤醒')
+  assert.equal(intentWaitWakeLabel({ wake_reason: 'timeout' }), '')
 })

@@ -269,6 +269,32 @@ async function refusal(res: Response, fallback: string): Promise<ApiError> {
 }
 
 const get = <T>(url: string, options?: RequestOptions) => request<T>(url, undefined, true, options)
+
+interface EvidencePage {
+  evidence: Evidence[]
+  total: number
+  total_bytes: number
+  next_cursor?: string
+}
+
+function readEvidencePage(body: unknown): EvidencePage {
+  const page = body as Partial<EvidencePage> | null
+  if (
+    !page || !Array.isArray(page.evidence) ||
+    typeof page.total !== 'number' || typeof page.total_bytes !== 'number' ||
+    (page.next_cursor !== undefined && typeof page.next_cursor !== 'string') ||
+    !page.evidence.every((row) =>
+      row && typeof row.id === 'string' && typeof row.name === 'string' &&
+      typeof row.uri === 'string' && typeof row.intent_id === 'string' &&
+      typeof row.run_id === 'string' && typeof row.size === 'number' &&
+      typeof row.created_at === 'string' && (row.mime === undefined || typeof row.mime === 'string') &&
+      (row.source_uri === undefined || typeof row.source_uri === 'string'),
+    )
+  ) {
+    throw new Error('证据列表响应格式异常')
+  }
+  return page as EvidencePage
+}
 const post = <T>(url: string, body?: unknown, options?: RequestOptions) =>
   request<T>(url, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }, true, options)
 const put = <T>(url: string, body?: unknown, options?: RequestOptions) =>
@@ -743,9 +769,7 @@ export const api = {
   deletePlaybook: (id: string, updated_at: string) => request<{deleted: boolean}>(`${pbase()}/api/playbooks/${encodeURIComponent(id)}`, {method:'DELETE', body:JSON.stringify({updated_at})}),
 
   evidencePage: (params: { limit: number; cursor?: string; intent?: string; run?: string; referenced?: boolean }) =>
-    get<{ evidence: Evidence[]; total: number; total_bytes: number; next_cursor?: string }>(
-      `${pbase()}/api/evidence${queryString(params)}`,
-    ),
+    get<unknown>(`${pbase()}/api/evidence${queryString(params)}`).then(readEvidencePage),
   // Opening this URL previews (Content-Disposition: inline); saving the original
   // is a separate, explicit request. The distinction matters for binary captures
   // that the browser would otherwise dump straight into the download tray.
@@ -867,6 +891,12 @@ export const api = {
   },
   reportFileURL: (id: string, path: string) =>
     `${pbase()}/api/reports/${encodeURIComponent(id)}/file${queryString({ path })}`,
+  reportSnapshot: async (id: string, options?: RequestOptions): Promise<unknown> => {
+    const url = `${pbase()}/api/reports/${encodeURIComponent(id)}/file${queryString({ path: 'snapshot.json' })}`
+    const res = await fetch(url, { signal: abortSignalFor(options) })
+    if (!res.ok) throw await refusal(res, '无法读取报告快照')
+    return res.json()
+  },
   // The narrowed rows a ready report actually carries — description,
   // reproduction, evidence paths and the assertion's review record — read from
   // the same deliverable file the operator can download. The console shows those

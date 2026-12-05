@@ -37,7 +37,7 @@ export function statusKind(status?: string): StatusKind {
 const statusLabels: Record<string, string> = {
   pending: '待办',
   running: '运行中',
-  waiting: '等待意图',
+  waiting: '等待结果',
   done: '完成',
   failed: '失败',
   parked: '停放',
@@ -57,15 +57,8 @@ export function statusLabel(status?: string): string {
   return statusLabels[status] ?? status
 }
 
-/**
- * One sentence for the persisted wait (`intent.wait`), in the operator's words.
- * Children carry their current state, so 「等下游意图」 tells which one is still
- * running without opening each direction; a child that is no longer in the
- * ledger is said as such instead of being dropped from the sentence.
- */
-export function intentWaitText(
-  wait?: IntentWait,
-): string {
+/** The recorded external condition an intent is waiting on. */
+export function intentWaitText(wait?: IntentWait): string {
   if (!wait) return ''
   if (wait.actions?.length) {
     return `等待 ${wait.actions.length} 个外部动作（${wait.mode === 'any' ? '任一结果' : '全部结果'}）`
@@ -74,7 +67,12 @@ export function intentWaitText(
     const state = wait.operator.resolution === 'unavailable' ? '（无法完成）' : ''
     return `等待人工：${wait.operator.request}${state}`
   }
-  return ""
+  return ''
+}
+
+export function intentWaitWakeLabel(wait?: IntentWait): string {
+  if (!wait?.wake_pending) return ''
+  return wait.wake_reason === 'timeout' ? '等待超时 · 待唤醒' : '结果已就绪 · 待唤醒'
 }
 
 /**

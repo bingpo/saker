@@ -396,11 +396,11 @@ export interface Intent {
   updated_at: string
 }
 
-/** The persisted condition a direction yielded on (model.Wait). */
-export interface IntentWait {  actions?: string[]
+/** The persisted condition an intent is waiting on (model.Wait). */
+export interface IntentWait {
+  actions?: string[]
   operator?: OperatorRequest['request']
-  children: string[]
-  /** all: every child settled; any: the first settled child. */
+  /** all: every action settled; any: the first settled action. */
   mode?: string
   deadline?: string
   registered_at?: string
@@ -497,6 +497,7 @@ export interface Evidence {
   mime?: string
   size: number
   uri: string
+  source_uri?: string
   created_at: string
 }
 

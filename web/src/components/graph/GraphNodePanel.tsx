@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import {
   Download,
+  ArrowUpRight,
   Eye,
   GitBranch,
   Maximize2,
@@ -28,7 +29,7 @@ import {
 import { cn } from '@cyber/theme'
 import { EvidencePreview } from '@/components/EvidencePreview'
 import { DoneDeclaredBadge } from '@/components/DoneDeclaredBadge'
-import { FactClaimDetail } from '@/components/FactClaimDetail'
+import { FactClaimDetail, FactClaimProvenance } from '@/components/FactClaimDetail'
 import { IntentContextEditor } from '@/components/IntentContextEditor'
 import { IntentPlanEditor } from '@/components/IntentPlanEditor'
 import { RetryIntentDialog } from '@/components/RetryIntentDialog'
@@ -60,6 +61,7 @@ import { closeAndFocusCanvas, isEscapeToClose } from './focus'
 import { useLoad, usePoll } from '@/lib/hooks'
 import { latestExecutorRun } from '@/lib/run-evidence'
 import { intentStatusDot, intentStatusTint, intentStopped, INTENT_STOPPED_LABEL } from '@/graph/status'
+import type { GraphRelationGroup } from '@/graph/relations'
 import {
   intentOrigin,
   nodeTypeLabel,
@@ -71,11 +73,11 @@ import type { Fact, Intent, Run } from '@/lib/types'
 import { DockResizeHandle, type DockSize } from './DockResize'
 
 /** A titled block in the inspector. */
-function Section({ title, extra, children }: { title: ReactNode; extra?: ReactNode; children: ReactNode }) {
+function Section({ title, extra, children, id }: { title: ReactNode; extra?: ReactNode; children: ReactNode; id?: string }) {
   return (
-    <section className="border-t border-hairline pt-3">
+    <section id={id} tabIndex={id ? -1 : undefined} className="scroll-m-3 border-t border-hairline pt-3 focus-visible:outline-2 focus-visible:outline-ring">
       <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
-        <h3 className="min-w-0 text-[12px] font-semibold text-ink">{title}</h3>
+        <h3 className="min-w-0 text-[12px] font-semibold text-ink lg:text-[14px]">{title}</h3>
         {extra && <div className="ml-auto flex flex-wrap items-center gap-1.5">{extra}</div>}
       </div>
       <div className="min-w-0 space-y-1.5">{children}</div>
@@ -209,6 +211,8 @@ export function GraphNodePanel(props: Parameters<typeof NodeWorkspace>[0]) {
 
 function NodeWorkspace({
   node,
+  relations,
+  onSelectRelation,
   facts,
   runs,
   dock,
@@ -224,6 +228,8 @@ function NodeWorkspace({
   onShowAll,
 }: {
   node: GraphNode
+  relations?: GraphRelationGroup[]
+  onSelectRelation?: (id: string) => void
   /** The graph's fact poll: resolves a goal's cited fact ids to titles. */
   facts: Fact[]
   /** The run poll: a direction's frozen input versions live on its latest run. */
@@ -486,7 +492,7 @@ function NodeWorkspace({
       onKeyDown={onPanelKeyDown}
     >
       <DockResizeHandle dock={dock} />
-      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline bg-surface-1/60 px-4 py-2">
+      <div className="saker-detail-header flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline bg-surface-1/60 px-4 py-2">
         <Badge size="sm" variant={isFact ? kindVariant(fact?.kind) : 'primary'}>
           {nodeTypeLabel(node.type, fact?.kind)}
         </Badge>
@@ -503,6 +509,16 @@ function NodeWorkspace({
         )}
         <DoneDeclaredBadge intent={intent} />
         <div className="ml-auto flex items-center gap-1">
+          {isFact && !!detailEvidence?.length && (
+            <Button
+              size="xs"
+              variant="outline"
+              className="hidden lg:inline-flex"
+              onClick={() => document.getElementById('graph-node-evidence')?.focus()}
+            >
+              查看原件 <span className="saker-nums text-ink-3">{detailEvidence.length}</span>
+            </Button>
+          )}
           {!chainCount && onOnlyPath && (
             <Button
               size="xs"
@@ -541,9 +557,70 @@ function NodeWorkspace({
       <ScrollArea className="min-h-0 flex-1 [&_[data-radix-scroll-area-viewport]]:overscroll-contain [&_[data-radix-scroll-area-viewport]>div]:!block">
         <div className="min-w-0 space-y-4 p-4 text-[12px] leading-5">
           <div className="min-w-0">
-            <div className="saker-break text-[14px] font-semibold leading-5 text-ink">{node.label}</div>
-            {node.sub && <div className="saker-break mt-1 text-[12px] leading-relaxed text-ink-2">{node.sub}</div>}
+            <h2 className="saker-reading-title saker-break text-[14px] font-semibold leading-5 text-ink">{node.label}</h2>
+            {node.sub && <div className="saker-reading-copy saker-break mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-ink-2">{node.sub}</div>}
           </div>
+          {/* 正文 / 复现: the summary above is not the record. The detail read
+              carries the full doc; the graph record is the fallback. It renders
+              expanded by default — the operator opened the fact for the body —
+              and only a genuinely long one offers 收起 (a preview-size cap);
+              while the detail is still loading nothing is shown, and a failed
+              read keeps the 事实详情 hint above instead of inventing text. */}
+          {docText && !detail.loading && (
+            <Section
+              title="详情 / 复现"
+              extra={
+                docLong ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    aria-expanded={!docCollapsed}
+                    onClick={() => setDocCollapsed((v) => !v)}
+                  >
+                    {docCollapsed ? '展开全文' : '收起'}
+                  </Button>
+                ) : undefined
+              }
+            >
+              <pre
+                className={cn(
+                  'saker-reading-copy saker-break overflow-auto whitespace-pre-wrap rounded-lg border border-hairline bg-surface-2 p-2 font-mono text-[11px] leading-relaxed lg:p-3 lg:font-sans',
+                  // Expanded is the default and stays readable: scroll inside the
+                  // body rather than clipping it to a sliver. 收起 is the short view.
+                  docCollapsed ? 'max-h-40' : 'max-h-[70vh]',
+                )}
+              >
+                {docText}
+              </pre>
+            </Section>
+          )}
+
+          {relations && relations.length > 0 && onSelectRelation && (
+            <div className="hidden lg:block">
+              <Section title="当前图谱关系">
+                <dl className="max-h-52 space-y-2.5 overflow-y-auto overscroll-contain py-0.5 pr-1" data-testid="graph-node-relations">
+                  {relations.map(group => (
+                    <div key={group.label} className="grid grid-cols-[6rem_minmax(0,1fr)] items-start gap-x-2">
+                      <dt className="saker-reading-meta pt-1 text-ink-3">{group.label}</dt>
+                      <dd className="space-y-0.5">
+                        {group.nodes.map(related => (
+                          <button
+                            key={related.id}
+                            type="button"
+                            className="flex w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-caption text-ink hover:bg-surface-2 hover:text-primary focus-visible:outline-2 focus-visible:outline-ring"
+                            onClick={() => onSelectRelation(related.id)}
+                          >
+                            <span className="saker-break min-w-0 flex-1">{related.label}</span>
+                            <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 text-ink-3" />
+                          </button>
+                        ))}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </Section>
+            </div>
+          )}
           {/* The plan text is fixed once dispatched; before that it can be
               corrected here without opening a separate dialog. */}
           {node.subagent && (
@@ -608,36 +685,6 @@ function NodeWorkspace({
             </Callout>
           )}
 
-          {fact && (
-            <Section title="事实">
-              <Prop label="置信" value={fact.declared_confidence || '—'} />
-              {/* The grade lives on the fact (like the title): show it here so
-                  clicking a vulnerability node answers "how severe" without
-                  leaving the graph. Absent means ungraded, not low. */}
-              <Prop
-                label="等级"
-                mono={false}
-                value={
-                  fact.severity ? (
-                    <Badge size="sm" variant={severityVariant(fact.severity)}>{severityLabel(fact.severity)}</Badge>
-                  ) : (
-                    <span className="text-ink-3">未标注</span>
-                  )
-                }
-              />
-              <Prop label="证明" value={fact.proof ?? 'dynamic'} />
-              <Prop label="创建" value={fmtTime(fact.created_at)} />
-            </Section>
-          )}
-
-          {/* Claim identity and review provenance: which assertion version each
-              review proved, and whether the assertion changed after the proof.
-              It replaces the old note-only review list (a note cannot say which
-              version it judged). */}
-          {isFact && detailFact && detailReviews && (
-            <FactClaimDetail fact={detailFact} reviews={detailReviews} />
-          )}
-
           {/* A read that failed or came back without the fact/evidence half is
               reported here: the panel keeps the node's own facts and says what it
               could not check, instead of rendering a made-up "证据（0）". */}
@@ -661,43 +708,16 @@ function NodeWorkspace({
             </Section>
           )}
 
-          {/* 正文 / 复现: the summary above is not the record. The detail read
-              carries the full doc; the graph record is the fallback. It renders
-              expanded by default — the operator opened the fact for the body —
-              and only a genuinely long one offers 收起 (a preview-size cap);
-              while the detail is still loading nothing is shown, and a failed
-              read keeps the 事实详情 hint above instead of inventing text. */}
-          {docText && !detail.loading && (
-            <Section
-              title="详情 / 复现"
-              extra={
-                docLong ? (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    aria-expanded={!docCollapsed}
-                    onClick={() => setDocCollapsed((v) => !v)}
-                  >
-                    {docCollapsed ? '展开全文' : '收起'}
-                  </Button>
-                ) : undefined
-              }
-            >
-              <pre
-                className={cn(
-                  'saker-mono saker-break overflow-auto whitespace-pre-wrap rounded-lg border border-hairline bg-surface-2 p-2 text-[11px] leading-relaxed',
-                  // Expanded is the default and stays readable: scroll inside the
-                  // body rather than clipping it to a sliver. 收起 is the short view.
-                  docCollapsed ? 'max-h-40' : 'max-h-[70vh]',
-                )}
-              >
-                {docText}
-              </pre>
-            </Section>
+          {/* Claim identity and review provenance: which assertion version each
+              review proved, and whether the assertion changed after the proof.
+              It replaces the old note-only review list (a note cannot say which
+              version it judged). */}
+          {isFact && detailFact && detailReviews && (
+            <FactClaimDetail fact={detailFact} reviews={detailReviews} />
           )}
 
           {isFact && detailEvidence && (
-            <Section title={`证据（${detailEvidence.length}）`}>
+            <Section id="graph-node-evidence" title={`证据（${detailEvidence.length}）`}>
               {detailEvidence.length === 0 && (
                 <EmptyLine>没有证据引用：需要证明这条断言时，证据会以文件/请求记录出现在这里。</EmptyLine>
               )}
@@ -713,7 +733,9 @@ function NodeWorkspace({
                     className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 text-left"
                   >
                     <Eye className="h-3.5 w-3.5 shrink-0 text-ink-3" />
-                    <span className="saker-break min-w-0 flex-1 font-mono text-[11px] text-ink-2">{ev.uri}</span>
+                    <span className="saker-break min-w-0 flex-1 text-caption font-medium text-ink" title={ev.uri}>
+                      {evidencePreviewFile(ev).name}
+                    </span>
                   </button>
                   <span className="saker-nums shrink-0 font-mono text-[11px] text-ink-3">
                     {fmtBytes(ev.size)}
@@ -729,6 +751,29 @@ function NodeWorkspace({
                   </a>
                 </div>
               ))}
+            </Section>
+          )}
+
+          {fact && (
+            <Section title="事实元数据">
+              <Prop label="置信" value={fact.declared_confidence || '—'} />
+              {/* The grade lives on the fact (like the title): show it here so
+                  clicking a vulnerability node answers "how severe" without
+                  leaving the graph. Absent means ungraded, not low. */}
+              <Prop
+                label="等级"
+                mono={false}
+                value={
+                  fact.severity ? (
+                    <Badge size="sm" variant={severityVariant(fact.severity)}>{severityLabel(fact.severity)}</Badge>
+                  ) : (
+                    <span className="text-ink-3">未标注</span>
+                  )
+                }
+              />
+              <Prop label="证明" value={fact.proof ?? '未记录'} />
+              <Prop label="创建" value={fmtTime(fact.created_at)} />
+              {detailFact && <FactClaimProvenance fact={detailFact} />}
             </Section>
           )}
 

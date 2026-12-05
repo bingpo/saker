@@ -4,6 +4,7 @@ import { SealGoalDialog } from '@/components/SealGoalDialog'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  ArrowDownRight,
   Bot,
   ChevronDown,
   ChevronUp,
@@ -38,6 +39,7 @@ import { cn } from '@cyber/theme'
 import { Page, Panel, pageGutter } from '@/components/Page'
 import { ChatComposer } from '@/components/ChatComposer'
 import { CreateGoalDialog } from '@/components/CreateGoalDialog'
+import { FreshnessPill } from '@/components/FreshnessPill'
 import { RetryIntentDialog } from '@/components/RetryIntentDialog'
 import { StopIntentButton } from '@/components/StopIntentButton'
 import { StopIntentDialog, type StopTarget } from '@/components/StopIntentDialog'
@@ -75,14 +77,18 @@ export function Overview({
   current,
   projects,
   board,
+  boardRead,
   inbox,
+  focusedRequestID,
   onRefresh,
   onNavigate,
   onOpenNode,
+  onOpenFact,
   onLocateGuardrail,
   onOpenIntent,
   onOpenHandoff,
   onOpenRun,
+  onOpenFailedRuns,
   onOpenAuthorization,
   onOpenGoal,
   refreshGoalsSeq,
@@ -90,15 +96,18 @@ export function Overview({
   current: string
   projects: ProjectInfo[]
   board?: BoardResponse
+  boardRead?: AsyncState<BoardResponse>
   /** The shell's inbox poll: the badge, this card and the access page share one
    *  read. The page used to poll the same endpoint itself, so every period sent
    *  two requests and the two numbers could disagree for a moment. */
   inbox: AsyncState<OperatorInbox>
+  focusedRequestID?: string | null
   onRefresh: () => void
   onNavigate?: (view: string) => void
   /** Cross-page link (docs/34 §4): select a graph node (`f:`/`s:`) on the graph
    *  page. Optional — without it the same rows stay plain text. */
   onOpenNode?: (graphNodeID: string) => void
+  onOpenFact?: (factID: string) => void
   /** Cross-page link: open the run that owns this approval and point its event
    *  stream at the exact call. Optional — without it the row stays read-only. */
   onLocateGuardrail?: (target: { callID: string; sessionID: string }) => void
@@ -107,6 +116,7 @@ export function Overview({
   onOpenHandoff?: (requestID: string) => void
   /** Cross-page link: open one run's event stream (`?view=runs&run=`). */
   onOpenRun?: (runID: string) => void
+  onOpenFailedRuns?: () => void
   /** Cross-page link: open one authorization request (`?view=access&id=`). */
   onOpenAuthorization?: (requestID: string) => void
   /** Cross-page link: open one goal's receipt (`?view=state&goal=`). */
@@ -151,6 +161,7 @@ export function Overview({
   const bound = (nodes.data?.nodes ?? []).filter((n) => n.bound)
   const defaultNode = nodes.data?.project_default ?? ''
   const runList = runs.data ?? []
+  const frontier = board?.operator_frontier ?? board?.frontier ?? []
   const openGoals = useMemo(
     () => (goals.data ?? []).toSorted((a, b) => Number(a.met) - Number(b.met)),
     [goals.data],
@@ -257,10 +268,27 @@ export function Overview({
           </div>
         )}
 
-        {board && !fresh && <ProjectStatusSection board={board} onNavigate={onNavigate} />}
+        {board && !fresh && (
+          <ProjectStatusSection
+            board={board}
+            boardRead={boardRead}
+            staleReceipts={openGoals.filter((goal) => !goal.closed && goal.receipt_stale).length}
+            onOpenFailedRuns={onOpenFailedRuns ?? (onNavigate ? () => onNavigate('runs') : undefined)}
+          />
+        )}
+        {boardRead?.error && (
+          <Callout tone="warning">
+            <div className="flex flex-wrap items-center gap-2" role="alert">
+              <span className="saker-break">概览指标读取失败：{boardRead.error}{board ? '。显示上次读到的指标。' : ''}</span>
+              {(!board || fresh) && <FreshnessPill state={boardRead} intervalMs={5000} />}
+              <Button size="xs" variant="outline" onClick={boardRead.reload} disabled={boardRead.loading || boardRead.refreshing}>重试指标</Button>
+            </div>
+          </Callout>
+        )}
 
         <PendingSection
           inbox={inbox}
+          focusedRequestID={focusedRequestID}
           onNavigate={onNavigate}
           onLocateGuardrail={onLocateGuardrail}
           onOpenIntent={onOpenIntent}
@@ -295,7 +323,7 @@ export function Overview({
           </div>
         ) : (
           <>
-            <KeyMetrics board={board} project={project} onNavigate={onNavigate} />
+            <KeyMetrics board={board} project={project} frontier={frontier} onNavigate={onNavigate} />
 
             <div className="grid shrink-0 items-start gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
               <div className="grid min-w-0 gap-4">
@@ -306,13 +334,15 @@ export function Overview({
                   onNew={() => setNewGoal(true)}
                   onPick={setMetGoal}
                   onOpenNode={onOpenNode}
+                  onOpenFact={onOpenFact}
                   className="max-h-[28rem]"
                 />
                 <FrontierPanel
-                  items={board.operator_frontier ?? board.frontier ?? []}
+                  items={frontier}
                   waiting={board.waiting_intents ?? []}
                   onOpen={() => onNavigate?.('graph')}
                   onOpenNode={onOpenNode}
+                  onOpenIntent={onOpenIntent}
                   onStop={setStopTarget}
                   className="max-h-[28rem]"
                 />
@@ -466,7 +496,7 @@ function MetaDot() {
 function LiveMeta({ board }: { board?: BoardResponse }) {
   const phase = phaseOf(board?.decider)
   const live = isPhaseActive(phase)
-  const label = live ? PHASE_LABEL[phase] ?? phase : phase === 'paused' ? '已暂停' : phase === 'blocked' ? '未就绪' : '空闲'
+  const label = !board ? '状态未读取' : live ? PHASE_LABEL[phase] ?? phase : phase === 'paused' ? '已暂停' : phase === 'blocked' ? '未就绪' : '空闲'
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-surface-1/70 px-2 py-0.5 text-[12px] leading-5 text-ink-2">
       <span
@@ -481,7 +511,6 @@ function LiveMeta({ board }: { board?: BoardResponse }) {
                 : 'bg-ink-3/50',
         )}
       />
-      {live ? '实时 · ' : ''}
       {label}
     </span>
   )
@@ -498,20 +527,34 @@ function MetricCount({ value }: { value: number }) {
   return <>{fmtInt(value)}</>
 }
 
+function hasFrontierIssue(item: OperatorFrontierItem): boolean {
+  return !item.ready || Boolean(item.blocked_on?.length || item.premise_issues?.length)
+}
+
 function KeyMetrics({
   board,
   project,
+  frontier,
   onNavigate,
 }: {
   board: BoardResponse
   project?: ProjectInfo
+  frontier: OperatorFrontierItem[]
   onNavigate?: (view: string) => void
 }) {
   const pending = Math.max(0, board.intents.pending - (board.intents.stopped ?? 0))
-  // The server keeps parked directions out of the frontier, including the
-  // operator view derived from it.
-  const blocked = (board.operator_frontier ?? board.frontier ?? []).filter((f) => !f.ready).length
+  const issues = frontier.filter(hasFrontierIssue).length
   const limit = project?.max_runs_effective
+  const issueMetric = (
+    <StatTile
+      size="lg"
+      label="异常意图"
+      icon={<Target aria-hidden="true" className="size-3.5" />}
+      value={<MetricCount value={issues} />}
+      tone={issues > 0 ? 'caution' : 'muted'}
+      hint={issues > 0 ? '查看停止原因与前提提醒' : '当前列表无异常'}
+    />
+  )
   return (
     <section className="saker-panel shrink-0 overflow-hidden rounded-xl" aria-label="关键指标">
       <div className="saker-metric-grid grid-cols-3">
@@ -521,27 +564,33 @@ function KeyMetrics({
           icon={<CircleDashed aria-hidden="true" className="size-3.5" />}
           value={<MetricCount value={pending} />}
           tone={pending > 0 ? 'warning' : 'muted'}
-          hint={pending > 0 ? '指挥官将派发' : '没有排队意图'}
+          hint={pending > 0 ? '等待派发' : '没有排队意图'}
         />
+        {issues > 0 ? (
+          <a
+            href="#overview-first-blocker"
+            className="group relative min-w-0 bg-linear-to-r from-caution/[0.08] to-transparent text-left hover:from-caution/15 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-caution/60"
+            onClick={(event) => {
+              event.preventDefault()
+              document.getElementById('overview-first-blocker')?.focus()
+            }}
+          >
+            {issueMetric}
+            <ArrowDownRight aria-hidden="true" className="absolute right-3 top-3 hidden size-4 text-caution/80 group-hover:text-caution lg:block" />
+          </a>
+        ) : issueMetric}
         <StatTile
           size="lg"
-          label="被挡意图"
-          icon={<Target aria-hidden="true" className="size-3.5" />}
-          value={<MetricCount value={blocked} />}
-          tone={blocked > 0 ? 'caution' : 'muted'}
-          hint={blocked > 0 ? '详见阻塞原因' : '当前列表无阻塞'}
-        />
-        <StatTile
-          size="lg"
-          label="在跑执行"
+          label="正在运行"
           icon={<Activity aria-hidden="true" className={cn('size-3.5', board.runs.running > 0 && 'text-info')} />}
           value={
             <>
-              <MetricCount value={board.runs.running} />/{limit ? <MetricCount value={limit} /> : '∞'}
+              <MetricCount value={board.runs.running} />
+              <span className="text-[0.65em] text-ink-3">/{limit ? <MetricCount value={limit} /> : '—'}</span>
             </>
           }
           tone={board.runs.running > 0 ? 'default' : 'muted'}
-          hint="当前 / 上限"
+          hint={limit ? '当前 / 并发上限' : '并发上限未读取'}
         />
       </div>
       {/* The commander's full panel moved to 决策; this line is enough to
@@ -564,10 +613,14 @@ function KeyMetrics({
  */
 function ProjectStatusSection({
   board,
-  onNavigate,
+  boardRead,
+  staleReceipts,
+  onOpenFailedRuns,
 }: {
   board: BoardResponse
-  onNavigate?: (view: string) => void
+  boardRead?: AsyncState<BoardResponse>
+  staleReceipts: number
+  onOpenFailedRuns?: () => void
 }) {
   const status = projectStatusSummary(board)!
   const allMet = status.goalsTotal > 0 && status.goalsMet >= status.goalsTotal
@@ -575,7 +628,14 @@ function ProjectStatusSection({
   // goal is open, nothing is in flight and a request waits. This only names it.
   const waitingOperator = !status.paused && status.notes.some((note) => note.code === 'waiting_operator')
   return (
-    <section aria-label="项目状态" data-testid="overview-status" className="flex shrink-0 flex-col gap-3">
+    <section
+      aria-label="项目状态"
+      data-testid="overview-status"
+      className={cn(
+        'flex shrink-0 flex-col gap-2 lg:rounded-xl lg:border lg:border-hairline lg:border-l-2 lg:bg-card/70 lg:px-4 lg:py-3',
+        status.paused || waitingOperator ? 'lg:border-l-warning/65' : 'lg:border-l-success/65',
+      )}
+    >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="saker-section-title flex items-center gap-1.5">
           <Activity className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" /> 项目状态
@@ -591,39 +651,42 @@ function ProjectStatusSection({
         {board.runs.failed > 0 && (
           <button
             type="button"
-            onClick={() => onNavigate?.('runs')}
+            onClick={onOpenFailedRuns}
+            disabled={!onOpenFailedRuns}
             className="inline-flex shrink-0 items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            title="去运行页查看失败的 run"
+            title="只看失败运行，打开最近一次失败"
             data-testid="overview-failed-runs"
           >
             <CircleAlert className="h-3 w-3" aria-hidden="true" />
             失败运行 <span className="font-mono saker-nums">{fmtInt(board.runs.failed)}</span>
           </button>
         )}
+        {boardRead && <FreshnessPill state={boardRead} intervalMs={5000} label="指标" />}
         <span className="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
-          目标进度
+          已验收目标
           <span className="font-mono saker-nums text-[12px] font-semibold text-ink-2">
             {status.goalsMet}/{status.goalsTotal}
           </span>
-          <Meter
+          {status.goalsTotal > 0 && <Meter
             value={status.goalsMet}
-            max={Math.max(1, status.goalsTotal)}
-            tone={allMet ? 'success' : 'primary'}
+            max={status.goalsTotal}
+            tone={staleReceipts > 0 ? 'warning' : allMet ? 'success' : 'info'}
             className="h-1 w-16"
             aria-label={`目标进度 ${status.goalsMet}/${status.goalsTotal}`}
-          />
+          />}
+          {staleReceipts > 0 && <span className="text-warning">{staleReceipts} 个依据已变更</span>}
         </span>
       </div>
       {status.notes.length > 0 ? (
         <ul className="space-y-1" data-testid="overview-status-notes">
           {status.notes.map((note) => (
-            <li key={note.code} className="text-[12px] leading-relaxed text-ink-2">
+            <li key={note.code} className="saker-reading-copy text-[12px] leading-relaxed text-ink-2">
               {note.text}
             </li>
           ))}
         </ul>
       ) : (
-        <p className="text-[12px] leading-relaxed text-ink-2" data-testid="overview-status-next">
+        <p className="saker-reading-copy text-[12px] leading-relaxed text-ink-2" data-testid="overview-status-next">
           {status.nextStep}
         </p>
       )}
@@ -658,6 +721,7 @@ function guardrailNote(inbox: OperatorInbox): string {
  */
 function PendingSection({
   inbox,
+  focusedRequestID,
   onNavigate,
   onLocateGuardrail,
   onOpenIntent,
@@ -667,6 +731,7 @@ function PendingSection({
   onOpenGoal,
 }: {
   inbox: AsyncState<OperatorInbox>
+  focusedRequestID?: string | null
   onNavigate?: (view: string) => void
   onLocateGuardrail?: (target: { callID: string; sessionID: string }) => void
   onOpenIntent?: (intentID: string) => void
@@ -679,19 +744,36 @@ function PendingSection({
   // The card's own row count and the badge's number come from the same read:
   // `summary.total` when the backend sent one, otherwise the legacy `total`.
   const actionable = (data?.summary?.total ?? data?.total ?? 0) > 0 || Boolean(data?.guardrail)
+  const missingRequest = Boolean(focusedRequestID && data && !data.authorization.some((request) => request.id === focusedRequestID))
+  const closedRequest = data?.recent?.find((request) => request.id === focusedRequestID && request.status !== 'pending')
+  const unavailableRequest = Boolean(focusedRequestID && inbox.error && !data)
+  const readStatus = <FreshnessPill state={inbox} intervalMs={6000} className="ml-auto" />
+  const pendingRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (missingRequest || unavailableRequest) pendingRef.current?.focus()
+  }, [focusedRequestID, missingRequest, unavailableRequest])
   return (
-    <section aria-label="待你处理" data-testid="overview-pending" className="flex shrink-0 flex-col gap-2">
+    <section ref={pendingRef} tabIndex={focusedRequestID ? -1 : undefined} aria-label="待你处理" data-testid="overview-pending" className="flex shrink-0 flex-col gap-2">
       {inbox.error && (
         <Callout tone="warning" icon={<CircleAlert className="h-4 w-4" />}>
-          <span className="text-[12px] leading-relaxed" data-testid="overview-pending-error">
-            待办读取失败：<span className="saker-break">{inbox.error}</span>
-            {data ? '；下面是上次读到的结果，可能已经过期。' : '；还没有成功读到过待办，这不等于没有待办。'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2" role="alert" data-testid="overview-pending-error">
+            <span className="saker-break text-caption">待办读取失败：{inbox.error}。{data ? '显示上次读到的结果。' : '待办数量未知。'}</span>
+            {!data && readStatus}
+            <Button size="xs" variant="outline" onClick={inbox.reload} disabled={inbox.loading || inbox.refreshing}>重试待办</Button>
+          </div>
+        </Callout>
+      )}
+      {missingRequest && (
+        <Callout tone="info">
+          {closedRequest ? (closedRequest.status === 'dismissed' ? '授权请求已驳回' : '授权请求已处理') : '当前收件箱中未找到待处理的授权请求'}{' '}
+          <span className="saker-break font-mono">{focusedRequestID}</span>。
         </Callout>
       )}
       {data && actionable && (
         <OperatorInboxCard
           inbox={data}
+          focusedRequestID={focusedRequestID}
+          readStatus={readStatus}
           onNavigate={(view) => onNavigate?.(view)}
           onChanged={inbox.reload}
           onLocateGuardrail={onLocateGuardrail}
@@ -702,15 +784,16 @@ function PendingSection({
           onOpenGoal={onOpenGoal}
         />
       )}
-      {data && !actionable && !inbox.error && (
+      {data && !actionable && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-hairline bg-surface-2/30 px-4 py-2.5">
           <Inbox className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" />
           <span className="text-[12px] font-medium text-ink-2">待你处理</span>
-          <span className="text-[12px] text-ink-3">没有待办</span>
-          <span className="ml-auto text-[11px] text-ink-3">{guardrailNote(data)}</span>
+          <span className="text-[12px] text-ink-3">{inbox.error ? '上次未见待办' : '没有待办'}</span>
+          <span className="text-[11px] text-ink-3">{guardrailNote(data)}</span>
+          {readStatus}
         </div>
       )}
-      {!data && inbox.loading && <SkeletonCard />}
+      {!data && inbox.loading && !inbox.error && <SkeletonCard />}
     </section>
   )
 }
@@ -1184,6 +1267,7 @@ function GoalsPanel({
   onNew,
   onPick,
   onOpenNode,
+  onOpenFact,
   className,
   style,
 }: {
@@ -1195,6 +1279,7 @@ function GoalsPanel({
   onPick: (g: Goal) => void
   /** Cross-page link: a sealed goal's cited facts become graph nodes. */
   onOpenNode?: (graphNodeID: string) => void
+  onOpenFact?: (factID: string) => void
   className?: string
   style?: React.CSSProperties
 }) {
@@ -1230,28 +1315,52 @@ function GoalsPanel({
               {g.closed && <p className="text-xs text-ink-3">关闭原因：{g.closed_reason}</p>}
               <div className="flex items-start gap-2.5">
                 <span className="mt-0.5 shrink-0">
-                  {g.met ? (
+                  {g.receipt_stale ? (
+                    <CircleAlert className="h-4 w-4 text-warning" />
+                  ) : g.met && !g.closed ? (
                     <CircleCheck className="h-4 w-4 text-success" />
                   ) : (
                     <CircleDashed className="h-4 w-4 text-ink-3" />
                   )}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="line-clamp-2 text-[12.5px] leading-relaxed text-ink">{g.statement}</div>
+                  <div className="saker-reading-copy line-clamp-2 text-[12.5px] font-medium leading-relaxed text-ink">{g.statement}</div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {g.receipt_stale ? (
+                      <span data-testid="overview-goal-receipt-stale">
+                        <Badge size="sm" variant="warning">{g.closed ? '已关闭 · 依据已变更' : '曾验收通过 · 依据已变更'}</Badge>
+                      </span>
+                    ) : (
+                      <StatusIndicator compact status={!g.closed && g.met ? 'success' : 'idle'} label={g.closed ? '已关闭' : g.met ? '已达成' : '未达成'} />
+                    )}
+                    <span className="saker-break font-mono text-[11px] text-ink-3">{g.id}</span>
+                  </div>
+                  {g.receipt_stale && !!g.receipt_changed?.length && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-3">
+                      <span>变更事实</span>
+                      {g.receipt_changed.map((factID) => onOpenFact || onOpenNode ? (
+                        <button
+                          key={factID}
+                          type="button"
+                          onClick={() => onOpenFact ? onOpenFact(factID) : onOpenNode?.(`f:${factID}`)}
+                          className="rounded border border-warning/30 bg-warning/5 px-1.5 py-0.5 font-mono text-[11px] leading-4 text-warning hover:border-warning/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                          aria-label={`查看变更事实 ${factID}`}
+                        >
+                          {factID}
+                        </button>
+                      ) : <span key={factID} className="font-mono">{factID}</span>)}
+                    </div>
+                  )}
                   {g.start && (
                     <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-ink-3" title={g.start}>起点：{g.start}</div>
                   )}
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <StatusIndicator compact status={!g.closed && g.met ? 'success' : 'idle'} label={g.closed ? '已关闭' : g.met ? '已达成' : '未达成'} />
-                    <span className="saker-break font-mono text-[11px] text-ink-3">{g.id}</span>
-                  </div>
                   {/* A sealed goal carries its own argument: why, on which facts,
                       and when. Old seals predate those fields, say so instead of
                       drawing a blank. */}
                   {g.met && (
                     <div className="mt-1.5 space-y-1">
                       {g.note ? (
-                        <div className="line-clamp-2 text-[12px] leading-relaxed text-ink-2" title={g.note}>
+                        <div className="saker-reading-copy line-clamp-2 text-[12px] leading-relaxed text-ink-2" title={g.note}>
                           为什么达成：{g.note}
                         </div>
                       ) : (
@@ -1296,40 +1405,6 @@ function GoalsPanel({
                           达成于 <span className="font-mono saker-nums">{fmtTime(g.completed_at)}</span>
                         </div>
                       )}
-                      {/* F9 follow-through: the seal is historical and is not
-                          rewritten when a cited fact changes; the server computes
-                          the staleness, the UI reports it and never un-sets met. */}
-                      {g.receipt_stale && (
-                        <div
-                          data-testid="overview-goal-receipt-stale"
-                          className="mt-1.5 rounded-lg border border-warning/25 bg-warning/[0.07] px-2.5 py-2 text-[12px] leading-relaxed text-ink-2"
-                          title="目标仍记为已达成；历史完成证明保留，需要重新判断依据是否还成立"
-                        >
-                          <div className="font-medium text-warning">收据过时：所依据事实已更新，需重新判断（历史完成证明保留）</div>
-                          {(g.receipt_changed ?? []).length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                              <span className="text-ink-3">变更事实</span>
-                              {g.receipt_changed!.map((fid) =>
-                                onOpenNode ? (
-                                  <button
-                                    key={fid}
-                                    type="button"
-                                    onClick={() => onOpenNode(`f:${fid}`)}
-                                    className="rounded border border-warning/30 bg-card/60 px-1.5 py-0.5 font-mono text-[11px] leading-4 text-ink-2 transition-colors hover:border-warning/60 hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                                    title={`在图谱中打开事实 ${fid}`}
-                                  >
-                                    {fid}
-                                  </button>
-                                ) : (
-                                  <span key={fid} className="font-mono text-[11px]">
-                                    {fid}
-                                  </span>
-                                ),
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
                     </div>
                   )}
                 </div>
@@ -1359,41 +1434,38 @@ function FrontierPanel({
   waiting = [],
   onOpen,
   onOpenNode,
+  onOpenIntent,
   onStop,
   className,
   style,
 }: {
   items: OperatorFrontierItem[]
-  /** Directions whose turn yielded (children/operator/external action): the
-   *  board reports them separately from pending work, and the console must show
-   *  them as "等待中" instead of letting them look like missing work. */
+  /** Intents that yielded their slot while awaiting an external result. */
   waiting?: BoardItem[]
   onOpen: () => void
   /** Cross-page link: a frontier row selects its step node (`s:<intent id>`). */
   onOpenNode?: (graphNodeID: string) => void
+  onOpenIntent?: (intentID: string) => void
   /** Unified stop/park with mandatory reason. */
   onStop?: (target: StopTarget) => void
   className?: string
   style?: React.CSSProperties
 }) {
   // The server keeps parked directions out of the working frontier view.
-  const activeItems = items
-  const blocked = activeItems.filter((f) => !f.ready).length
-  // Blocked first: the question this panel answers is "why is work not moving",
-  // so the rows that carry a reason come before the ones that are ready to run.
-  const ordered = activeItems.toSorted((a, b) => Number(a.ready) - Number(b.ready))
+  const stopped = items.filter((item) => !item.ready).length
+  const ordered = items.toSorted((a, b) => Number(hasFrontierIssue(b)) - Number(hasFrontierIssue(a)))
   return (
     <Panel
       title={
         <span className="flex items-center gap-1.5">
-          <Target className="h-3.5 w-3.5 text-ink-3" /> 阻塞原因
-          {blocked > 0 && (
-            <Badge size="sm" variant="warning" title="当前列表中已停止（被叫停或上一轮运行失败）的意图">
-              {blocked} 被挡
+          <Target className="h-3.5 w-3.5 text-ink-3" /> 意图进展
+          {stopped > 0 && (
+            <Badge size="sm" variant="warning" title="已停止或上一轮运行失败的意图">
+              {stopped} 已停止或失败
             </Badge>
           )}
           {waiting.length > 0 && (
-            <Badge size="sm" variant="secondary" title="等待意图 / 操作员 / 外部动作的意图">
+            <Badge size="sm" variant="secondary" title="等待人工操作或外部动作的意图">
               {waiting.length} 等待中
             </Badge>
           )}
@@ -1410,7 +1482,7 @@ function FrontierPanel({
     >
       {waiting.length > 0 && (
         <div className="border-b border-hairline px-3 py-2.5" data-testid="overview-waiting-intents">
-          <div className="saker-eyebrow">等待中（不是卡住：已让出槽位）</div>
+          <div className="saker-eyebrow">等待中 · 已让出并发槽位</div>
           <ul className="mt-1.5 space-y-1">
             {waiting.map((item) => {
               const label = (
@@ -1429,10 +1501,10 @@ function FrontierPanel({
                   className="flex items-start gap-1 rounded-lg transition-colors hover:bg-surface-2 focus-within:bg-surface-2"
                 >
                   <div className="min-w-0 flex-1">
-                    {onOpenNode ? (
+                    {onOpenIntent || onOpenNode ? (
                       <ListRow
-                        onClick={() => onOpenNode(`s:${item.id}`)}
-                        title="在图谱中选中这条意图"
+                        onClick={() => onOpenIntent ? onOpenIntent(item.id) : onOpenNode?.(`s:${item.id}`)}
+                        title={onOpenIntent ? '查看等待条件' : '在图谱中打开意图'}
                         leading={<StatusIndicator compact status="warning" label="等待" className="shrink-0" />}
                         className="items-center rounded-lg px-2 py-1.5 hover:bg-transparent"
                       >
@@ -1458,7 +1530,7 @@ function FrontierPanel({
           </ul>
         </div>
       )}
-      {activeItems.length === 0 ? (
+      {items.length === 0 ? (
         waiting.length === 0 ? (
           <EmptyState
             compact
@@ -1474,12 +1546,13 @@ function FrontierPanel({
         ) : null
       ) : (
         <ul className="divide-y divide-hairline/70">
-          {activeItems.length > 0 && blocked === 0 && (
+          {!ordered.some(hasFrontierIssue) && (
             <li className="px-3 py-2 text-[11px] text-ink-3" data-testid="overview-no-blockers">
-              当前列表没有不可起跑的意图。
+              当前列表没有停止或前提异常的意图。
             </li>
           )}
-          {ordered.map((f) => {
+          {ordered.map((f, index) => {
+            const firstBlocker = index === 0 && hasFrontierIssue(f)
             // Markers are display-only: a row from an older board simply has no
             // new fields, so nothing is invented for it.
             const markers = frontierMarkers(f)
@@ -1536,7 +1609,9 @@ function FrontierPanel({
             return (
               <li
                 key={f.id}
-                className="flex items-start gap-1 transition-colors hover:bg-surface-2 focus-within:bg-surface-2"
+                id={firstBlocker ? 'overview-first-blocker' : undefined}
+                tabIndex={firstBlocker ? -1 : undefined}
+                className="flex scroll-m-3 items-start gap-1 transition-colors hover:bg-surface-2 focus-within:bg-surface-2 focus:outline-2 focus:-outline-offset-2 focus:outline-caution/70"
               >
                 <div className="min-w-0 flex-1">
                   {onOpenNode ? (

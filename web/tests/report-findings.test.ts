@@ -75,3 +75,18 @@ test('a withheld report body is an error, not an empty list', async () => {
     },
   )
 })
+
+test('report citation titles read the versioned report snapshot through the delivery gate', async () => {
+  const snapshot = { facts: [{ id: 'f1', claim_version: 2, title: '报告快照中的标题' }] }
+  await withFetch(
+    (url) => {
+      assert.equal(url, '/p/fixture/api/reports/rp_1/file?path=snapshot.json')
+      return new Response(JSON.stringify(snapshot))
+    },
+    async () => assert.deepEqual(await api.reportSnapshot('rp_1'), snapshot),
+  )
+  await withFetch(
+    () => new Response(JSON.stringify({ error: '报告已过期' }), { status: 409 }),
+    async () => await assert.rejects(() => api.reportSnapshot('rp_1'), /报告已过期/),
+  )
+})

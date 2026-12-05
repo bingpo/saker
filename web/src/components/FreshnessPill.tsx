@@ -18,12 +18,14 @@ export function FreshnessPill({
   state,
   intervalMs,
   label,
+  className,
 }: {
   state: FreshnessState
   /** The poll period this line describes; stale is two missed periods. */
   intervalMs: number
   /** What is being polled ("项目数据"), prefixed to the state. */
   label?: string
+  className?: string
 }) {
   // A one-second clock only moves the "N seconds ago" text; a fresh label keeps
   // the same string, so React does not touch the DOM on every tick.
@@ -48,7 +50,11 @@ export function FreshnessPill({
     <span
       role="group"
       title={freshness.detail}
-      className="flex min-w-0 items-center gap-1.5 px-1 py-0.5 text-[11px] leading-relaxed text-ink-3"
+      className={cn(
+        'flex min-w-0 items-center gap-1.5 px-1 py-0.5 text-[11px] leading-relaxed',
+        freshness.tone === 'lost' || freshness.tone === 'stale' ? 'font-medium text-warning' : 'text-ink-3',
+        className,
+      )}
       data-testid="freshness-pill"
       data-tone={freshness.tone}
     >

@@ -31,11 +31,12 @@ const browserResult = {
   detach: '浏览器会话操作已结束',
 }
 
-export function Access({ inbox }: {
+export function Access({ inbox, onOpenInbox }: {
   /** The shell's inbox poll. It used to be a second read of the same endpoint at
    *  its own cadence (8s while a record was open, else 15s); one source now feeds
    *  the rail badge, the overview card and this page's focused/history records. */
   inbox: AsyncState<OperatorInbox>
+  onOpenInbox: (requestID?: string) => void
 }) {
   const list = usePoll(api.access, 4000)
   const waiting = usePoll(api.operatorRequests, 4000)
@@ -69,12 +70,6 @@ export function Access({ inbox }: {
     const params = new URLSearchParams(window.location.search)
     params.delete('id')
     navigate(`${window.location.pathname}${params.toString() ? `?${params}` : ''}`)
-  }
-  function goInbox() {
-    const params = new URLSearchParams(window.location.search)
-    params.set('view', 'overview')
-    params.delete('id')
-    navigate(`${window.location.pathname}?${params}`)
   }
   const [formConfig, setFormConfig] = useState<{ context?: OperatorRequest }>()
   const [busy, setBusy] = useState('')
@@ -210,7 +205,7 @@ export function Access({ inbox }: {
                 <p className="text-[12px] leading-relaxed text-ink-2" data-testid="access-authorization-missing">
                   没有找到授权请求 <span className="font-mono">{focusedID}</span>：可能已处理、已撤销，或属于别的项目。
                 </p>
-                <Button size="xs" variant="outline" onClick={goInbox}>
+                <Button size="xs" variant="outline" onClick={() => onOpenInbox()}>
                   回到概览收件箱
                 </Button>
               </div>
@@ -252,12 +247,11 @@ export function Access({ inbox }: {
                   <span>创建 <span className="font-mono saker-nums">{fmtTime(focusedRequest.created_at)}</span></span>
                   {focusedRequest.detail_requested && <span>已请求明细</span>}
                 </div>
-                <p className="text-[11.5px] leading-relaxed text-ink-3">
-                  授权本身由你在这里决定，不在这页直接放行：去概览收件箱可以「让指挥官列明细」或「标记已处理」，处理结果会回到同一条记录。
-                </p>
-                <Button size="xs" variant="outline" onClick={goInbox}>
-                  去概览收件箱处理
-                </Button>
+                {focusedRequest.status === 'pending' && (
+                  <Button size="sm" variant="outline" onClick={() => onOpenInbox(focusedRequest.id)}>
+                    去概览收件箱处理 <ArrowRight className="size-3.5" aria-hidden="true" />
+                  </Button>
+                )}
               </div>
             )}
           </Panel>

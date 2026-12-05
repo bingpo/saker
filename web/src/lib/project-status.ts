@@ -80,9 +80,9 @@ export function projectStatusSummary(
   } else if (failedRuns > 0) {
     nextStep = `有 ${failedRuns} 个失败运行：先去「运行」看那一轮的错误，再决定是否重试。`
   } else if (directionsBlocked > 0) {
-    nextStep = `有 ${directionsBlocked} 个意图被前提挡住：在图谱里核对前提是否还成立，再决定改道或停止。`
+    nextStep = `有 ${directionsBlocked} 个意图的前提需要核对。可在图谱查看对应事实。`
   } else if (waiting > 0) {
-    nextStep = `${waiting} 个意图在等下游意图、你或外部动作；它们已让出槽位，不算卡住。`
+    nextStep = `${waiting} 个意图在等人工操作或外部动作，已让出并发槽位。`
   } else if (directionsPending > 0) {
     nextStep = `${directionsPending} 个意图待派发：指挥官下一轮会处理。`
   } else if (running > 0) {

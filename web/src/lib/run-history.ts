@@ -15,12 +15,12 @@ export function runGroupKey(run: Run): string {
   return `run:${run.id}`
 }
 
-export function groupRunHistory(runs: readonly Run[]): RunGroup[] {
+export function groupRunHistory(runs: readonly Run[], orderBy: (run: Run) => string = run => run.started_at): RunGroup[] {
   const groups = new Map<string, RunGroup>()
   // `toSorted()` keeps the caller's array in place and returns a fresh one, so
   // grouping still never reorders the caller's history (ES2023; lib matches).
   const ordered = runs.toSorted((a, b) =>
-    b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id),
+    (Date.parse(orderBy(b)) || 0) - (Date.parse(orderBy(a)) || 0) || b.id.localeCompare(a.id),
   )
   for (const run of ordered) {
     const key = runGroupKey(run)

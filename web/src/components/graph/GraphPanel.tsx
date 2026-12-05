@@ -27,6 +27,7 @@ import type { GraphNode } from '@/graph/model'
 import type { LayoutMode } from '@/graph/sim'
 import { buildTimelineFromSnapshot, playbackCursorAt, revealedCount, timelineGate, revealedIn, timelineAnchor, timelineCursor, type TimelineAnchor } from '@/graph/timeline'
 import { chainView, projectMainPath, type Chain } from '@/graph/chain'
+import { graphRelations } from '@/graph/relations'
 import { fmtTime } from '@/lib/format'
 import { hasNewContent, liveReloadDelay, shouldLiveReload } from '@/lib/graph-live'
 import { graphSelectionRoot } from '@/lib/graph-pages'
@@ -540,6 +541,13 @@ export function GraphPanel({
     () => timelineGate(timeRanks, timelineOpen, timeCursor),
     [timeRanks, timelineOpen, timeCursor],
   )
+  const relationRoot = node?.meta?.intent ? `s:${node.meta.intent.id}` : node?.id
+  const relations = useMemo(() => relationRoot ? graphRelations(
+    model,
+    relationRoot,
+    timeGate ? id => revealedIn(timeGate.rank, timeGate.cursor, id) : undefined,
+  ) : [], [model, relationRoot, timeGate])
+  const relationLabels = useMemo(() => new Set(relations.flatMap(group => group.nodes.map(node => node.id))), [relations])
 
   // Locate one search hit: a boundary is a reference the snapshot does not
   // carry, so it expands the neighborhood instead of pinning a missing record;
@@ -814,6 +822,7 @@ export function GraphPanel({
       {/* The canvas is the first and only full-bleed child of the page body. At
           390px the other cards wrap around it instead of taking its place. */}
       <GraphCanvas
+        relationLabels={relationLabels}
         ref={canvas}
         palette={palette}
         model={model}
@@ -1048,6 +1057,11 @@ export function GraphPanel({
         <Suspense fallback={null}>
           <GraphNodePanel
             node={node}
+            relations={relations}
+            onSelectRelation={id => {
+              handleCanvasSelect(id)
+              if (!model.byId.get(id)?.boundary) canvas.current?.focusNode(id, { rightInset: dock.width })
+            }}
             facts={graph.data?.facts ?? []}
             runs={runs.data ?? []}
             dock={dock}

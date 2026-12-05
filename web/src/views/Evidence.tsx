@@ -48,12 +48,14 @@ export function EvidenceView() {
         </Button>
       }
     >
-      {!busy && list.error && (
+      {list.error && (
         <Callout tone="destructive" className="mb-3">
-          {list.error}
-          <Button size="xs" variant="outline" className="ml-2" onClick={list.reload}>
-            重试
-          </Button>
+          <div className="flex flex-wrap items-center gap-2" role="alert">
+            <span className="saker-break">{list.error}{page ? '，显示上次读到的结果。' : ''}</span>
+            <Button size="xs" variant="outline" disabled={busy} onClick={list.reload}>
+              {busy ? '重试中…' : '重试'}
+            </Button>
+          </div>
         </Callout>
       )}
 
@@ -61,7 +63,7 @@ export function EvidenceView() {
         title="证据文件"
         extra={page && (
           <span className="saker-nums font-mono text-[11px] text-ink-3">
-            {page.total} 个 · 合计 {fmtBytes(page.total_bytes)}
+            {page.total} 个 · 合计 {page.total_bytes === 0 ? '0 B' : fmtBytes(page.total_bytes)}
           </span>
         )}
         bodyClassName="p-0"
@@ -101,7 +103,7 @@ export function EvidenceView() {
           </div>
         )}
 
-        {page?.evidence.length === 0 && (
+        {!list.error && page?.evidence.length === 0 && (
           <EmptyState
             icon={Eye}
             title="没有符合条件的证据"
@@ -112,6 +114,8 @@ export function EvidenceView() {
           <ul role="list" className="divide-y divide-hairline" aria-label="证据文件">
             {page.evidence.map((e, index) => {
               const active = preview?.key === e.id
+              const file = evidencePreviewFile(e)
+              const source = e.source_uri || file.uri
               return (
                 <li
                   key={e.id}
@@ -125,35 +129,36 @@ export function EvidenceView() {
                 >
                   <button
                     type="button"
-                    onClick={() => setPreview(evidencePreviewFile(e))}
-                    title="点击预览"
+                    onClick={() => setPreview(file)}
+                    title={`预览 ${file.name}`}
                     className="flex min-w-0 flex-1 items-start gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-3" />
                     <span className="min-w-0 flex-1">
-                      <span className="saker-break block font-mono text-[13px] leading-5 text-ink">
-                        {e.name || e.uri.split('/').pop() || e.uri}
-                      </span>
-                      <span className="saker-break mt-0.5 block font-mono text-[11px] leading-4 text-ink-3">
-                        {e.uri}
+                      <span className="saker-break block text-[13px] font-medium leading-5 text-ink">
+                        {file.name}
                       </span>
                       <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] leading-4 text-ink-3">
-                        <span className="saker-break">{e.mime || '未知类型'}</span>
-                        <span className="saker-nums font-mono">{fmtBytes(e.size)}</span>
-                        <span className="font-mono">意图 {shortID(e.intent_id)}</span>
+                        <span className="saker-nums font-mono text-ink-2">{e.size === 0 ? '0 B' : fmtBytes(e.size)}</span>
+                        {e.mime && <span className="saker-break">{e.mime}</span>}
+                        {e.intent_id && <span className="font-mono" title={e.intent_id}>意图 {shortID(e.intent_id)}</span>}
+                        <span className="saker-break font-mono" title={file.uri}>{e.id}</span>
                       </span>
+                      {source !== file.name && (
+                        <span className="saker-break mt-0.5 block font-mono text-[11px] leading-4 text-ink-3" title={source}>{source}</span>
+                      )}
                     </span>
                   </button>
                   <div className="flex shrink-0 flex-col items-end gap-1">
-                    <span className="saker-nums whitespace-nowrap font-mono text-[11px] leading-4 text-ink-3">
+                    <time dateTime={e.created_at} className="saker-nums whitespace-nowrap font-mono text-[11px] leading-4 text-ink-2">
                       {fmtTime(e.created_at)}
-                    </span>
+                    </time>
                     <Button asChild size="icon-xs" variant="ghost">
                       <a
                         href={api.evidenceDownloadURL(e.id)}
-                        download={e.name || e.uri.split('/').pop() || undefined}
+                        download={file.name}
                         title="下载原文件"
-                        aria-label={`下载 ${e.uri}`}
+                        aria-label={`下载 ${file.name}`}
                       >
                         <Download className="h-3.5 w-3.5" />
                       </a>

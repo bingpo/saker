@@ -278,7 +278,7 @@ const shellInbox = (data: any = { total: 0 }) => ({
   reload() {}, setData() {},
 })
 
-test('ProjectState roster keeps live (newest updated) before queued (oldest created) and attempts keep chronological order', async () => {
+test('ProjectState orders the roster and links to the latest run without fetching its logs', async () => {
   const intents = [
     intentRow('live_new', 'running', '2026-11-10T01:00:00Z', '2026-11-10T03:00:00Z'),
     intentRow('queued_late', 'pending', '2026-11-10T02:00:00Z', '2026-11-10T02:00:00Z'),
@@ -297,8 +297,8 @@ test('ProjectState roster keeps live (newest updated) before queued (oldest crea
   api.intents = async () => intents
   api.runs = async () => runs
   api.intentReadiness = async () => null
-  api.runContext = async () => null
-  api.events = async () => []
+  let logReads = 0
+  api.runContext = api.events = async () => { logReads++; return [] }
   // One direction's detail reads its own facts from /api/intents/{id}; this is the
   // same shape the server returns (facts_total included).
   api.intent = async (id: string) => ({
@@ -312,7 +312,10 @@ test('ProjectState roster keeps live (newest updated) before queued (oldest crea
     ],
     facts_total: 1,
   })
-  await mount(React.createElement(ConfirmProvider, null, React.createElement(ProjectState, { boardState: shellBoard() })))
+  const openedRuns: string[] = []
+  await mount(React.createElement(ConfirmProvider, null, React.createElement(ProjectState, {
+    boardState: shellBoard(), onOpenRun: (id: string) => openedRuns.push(id),
+  })))
   const roster = renderer!.root.findByProps({ 'data-testid': 'exec-roster' })
   const rows = roster
     .findAll((node: any) => typeof node.type === 'string' && typeof node.props?.['data-testid'] === 'string' && node.props['data-testid'].startsWith('intent-tab-'))
@@ -323,21 +326,18 @@ test('ProjectState roster keeps live (newest updated) before queued (oldest crea
   const latestText = pageText()
   assert.match(latestText, /999 tok/, 'the later-started attempt must be treated as latest')
   assert.doesNotMatch(latestText, /111 tok/)
-  // 历次运行 and 关联证据 belong to the page, not to a disclosure: opening one
-  // panel must not be the only way to see that a direction was retried or what
-  // it declared.
-  assert.match(latestText, /历次运行/)
-  assert.match(latestText, /关联证据/)
+  // Older attempts and raw logs live on the run page. The state page retains
+  // the total and the precise link even when retries arrive out of order.
+  assert.match(latestText, /最近一次运行共 2 次/)
+  assert.match(latestText, /关联事实与证据/)
   assert.match(latestText, /FACT_LIVE/)
   // An active fact carries no verification badge at all; the only fact state
   // the roster can show is withdrawal.
   assert.doesNotMatch(latestText, /已复核|未复核|已核验|未核验/)
-  const more = renderer!.root.findByProps({ 'data-testid': 'detail-more' })
-  assert.equal(
-    more.findAll((node: any) => String(node.props?.['data-testid'] ?? '').startsWith('attempt-tab-')).length,
-    0,
-    'the attempt chain must not sit inside the folded panel',
-  )
+  const link = renderer!.root.findAllByProps({ 'data-testid': 'intent-latest-run-link' }).find((node) => node.type === 'button')!
+  await act(async () => { link.props.onClick() })
+  assert.deepEqual(openedRuns, ['r_late'])
+  assert.equal(logReads, 0, 'the intent view does not poll run details in the background')
   assert.deepEqual(ids(intents), intentBefore, 'the intent payload must not be reordered in place')
   assert.deepEqual(ids(runs), runBefore, 'the run payload must not be reordered in place')
 })
@@ -493,6 +493,9 @@ test('Overview distinguishes stopped actors, last-run failure, and prerequisite 
   assert.match(text, /已停止（操作员）Stopped direction无前提/)
   assert.match(text, /上一轮运行失败Failed direction上轮 error/)
   assert.doesNotMatch(text, /Legacy fallback/)
+  // A withdrawn premise warrants attention even while the intent can start.
+  assert.match(text, /异常意图3/)
+  assert.equal(renderer!.root.findAllByProps({ id: 'overview-first-blocker' }).length, 1)
 })
 
 test('Overview renders open goals and recent runs in the migrated order without touching the payloads', async () => {
@@ -547,6 +550,7 @@ test('失败运行 is a chip in the status row, not a 26px metric tile', async (
   api.decisions = async () => []
   api.state = async () => ({ state: '' })
   api.intents = async () => []
+  let openedFailures = 0
   await mount(React.createElement(ConfirmProvider, null, React.createElement(Overview, {
     current: 'alpha',
     projects: [],
@@ -558,10 +562,12 @@ test('失败运行 is a chip in the status row, not a 26px metric tile', async (
       goals: { total: 2, met: 1 },
     }),
     onRefresh() {},
+    onOpenFailedRuns() { openedFailures++ },
   })))
   const status = renderer!.root.findByProps({ 'data-testid': 'overview-status' })
   const chip = status.findByProps({ 'data-testid': 'overview-failed-runs' })
-  assert.equal(typeof chip.props.onClick, 'function', 'the count has to open the run list')
+  await act(async () => { chip.props.onClick() })
+  assert.equal(openedFailures, 1, 'the count opens the failure-specific route')
   assert.match(pageText(), /失败运行\s*9/)
   // The big tile is gone: the block it used to occupy pushed 阻塞原因 off the
   // first screen, so the number now sits on the status line as a label.

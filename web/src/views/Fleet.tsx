@@ -540,6 +540,14 @@ export function Fleet() {
   )
   const goalsOpen = filteredProjects.reduce((n, p) => n + Math.max(0, p.goals.total - p.goals.met), 0)
   const filtered = Boolean(projectFilter || nodeFilter || onlyRunning)
+  const failedRuns = useMemo(() => {
+    if (onlyRunning) return []
+    const start = now - windowMinutes * 60_000
+    return timelineProjects.flatMap(project => project.recent_runs.flatMap(run => {
+      const at = Date.parse(run.ended_at || run.started_at)
+      return run.status === 'failed' && at >= start && at <= now ? [{ project, run, at }] : []
+    })).sort((a, b) => b.at - a.at)
+  }, [onlyRunning, now, windowMinutes, timelineProjects])
 
   function clearFilters() {
     setProjectFilter('')
@@ -603,7 +611,7 @@ export function Fleet() {
 
         {fleet.loading && !data && (
           <div className="space-y-4" aria-busy="true" aria-label="态势加载中">
-            <div className="saker-metric-grid saker-metric-cards saker-fleet-metrics grid-cols-6 sm:grid-cols-5">
+            <div className="saker-metric-grid saker-metric-cards saker-fleet-metrics saker-inline-metrics grid-cols-6 sm:grid-cols-5">
               {Array.from({ length: 5 }).map((_, i) => (
                 <div key={i} className="space-y-2">
                   <Skeleton className="h-3 w-14 max-w-full" />
@@ -630,9 +638,7 @@ export function Fleet() {
 
         {data && (
           <>
-            {/* 先总后分: the five numbers that say whether anything is happening,
-                then the projects, then the raw run table. */}
-            <section aria-label="态势指标" className="saker-metric-grid saker-metric-cards saker-fleet-metrics grid-cols-6 sm:grid-cols-5">
+            <section aria-label="态势指标" className="saker-metric-grid saker-metric-cards saker-fleet-metrics saker-inline-metrics grid-cols-6 sm:grid-cols-5">
               <StatTile
                 size="lg"
                 label="项目"
@@ -773,54 +779,91 @@ export function Fleet() {
               </div>
             ) : (
               <>
-                <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-4">
-                  {timelineProjects.map((project) => (
-                    <ProjectCard key={project.id} project={project} now={now} />
-                  ))}
+                <div className={`grid min-w-0 items-start gap-4 ${onlyRunning ? '' : 'xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]'}`}>
+                  <Panel data-testid="fleet-timeline-panel"
+                    title={
+                      <span className="inline-flex items-center gap-1.5">
+                        <Activity className="h-3.5 w-3.5 text-ink-3" aria-hidden="true" /> 运行时间线
+                      </span>
+                    }
+                    extra={
+                      <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-[11px] text-ink-3">
+                        <span className="flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-info/80" /> 在跑
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-success/70" /> 完成
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-destructive/75" /> 失败
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <span className="h-2 w-2 rounded-sm bg-ink-3/35" /> 取消
+                        </span>
+                        <span className="hidden items-center gap-1 sm:flex">
+                          <span className="h-3 w-px bg-warning/60" /> 上一轮决策
+                        </span>
+                        <span className="hidden xl:inline">点击泳道打开运行页</span>
+                      </div>
+                    }
+                    bodyClassName="p-2.5 sm:p-3"
+                  >
+                    <FleetTimeline
+                      projects={onlyRunning ? timelineProjects.map(project => ({
+                        ...project, recent_runs: project.recent_runs.filter(run => run.status === 'running'),
+                      })) : timelineProjects}
+                      windowMinutes={windowMinutes}
+                      onOpen={(project, run) => openProject(project, run ? { view: 'runs', run } : {})}
+                    />
+                  </Panel>
+                  {!onlyRunning && (
+                    <Panel
+                      aria-label="时间窗内的失败运行"
+                      title="近期失败"
+                      extra={failedRuns.length > 0 && <span className="saker-nums text-caption text-destructive">{fmtInt(failedRuns.length)}</span>}
+                      className="hidden lg:block"
+                      bodyClassName="p-0"
+                    >
+                      {failedRuns.length === 0 ? (
+                        <p className="saker-reading-meta px-4 py-4 text-ink-3">当前时间窗内未见失败记录。</p>
+                      ) : (
+                        <ul className="max-h-72 divide-y divide-hairline overflow-y-auto overscroll-contain">
+                          {failedRuns.map(({ project, run, at }) => (
+                            <li key={`${project.id}/${run.id}`}>
+                              <button
+                                type="button"
+                                className="flex w-full items-start gap-2.5 px-4 py-3 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                                onClick={() => openProject(project.id, { view: 'runs', run: run.id })}
+                              >
+                                <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                                <span className="min-w-0 flex-1">
+                                  <span className="saker-break block text-caption font-medium text-ink">{run.title || run.id}</span>
+                                  <span className="saker-reading-meta mt-0.5 flex flex-wrap items-baseline gap-x-2 text-ink-3">
+                                    {project.name}
+                                    <time className="saker-nums" dateTime={new Date(at).toISOString()}>{fmtTime(new Date(at).toISOString())}</time>
+                                  </span>
+                                </span>
+                                <ArrowUpRight aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-ink-3" />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </Panel>
+                  )}
                 </div>
 
-                <Panel
-                  title={
-                    <span className="inline-flex items-center gap-1.5">
-                      <Activity className="h-3.5 w-3.5 text-ink-3" aria-hidden="true" /> 运行时间线
-                    </span>
-                  }
-                  extra={
-                    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-[11px] text-ink-3">
-                      <span className="flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-sm bg-info/80" /> 在跑
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-sm bg-success/70" /> 完成
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-sm bg-destructive/75" /> 失败
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-sm bg-ink-3/35" /> 取消
-                      </span>
-                      <span className="hidden items-center gap-1 sm:flex">
-                        <span className="h-3 w-px bg-warning/60" /> 上一轮决策
-                      </span>
-                      <span className="hidden xl:inline">点击泳道打开运行页</span>
-                    </div>
-                  }
-                  bodyClassName="p-2.5 sm:p-3"
-                >
-                  <FleetTimeline
-                    projects={timelineProjects}
-                    windowMinutes={windowMinutes}
-                    onOpen={(project, run) => openProject(project, run ? { view: 'runs', run } : {})}
-                  />
-                </Panel>
+                <section className="space-y-3" aria-labelledby="fleet-project-activity">
+                  <h2 id="fleet-project-activity" className="saker-section-title">项目活动</h2>
+                  <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-4">
+                    {timelineProjects.map((project) => (
+                      <ProjectCard key={project.id} project={project} now={now} />
+                    ))}
+                  </div>
+                </section>
 
                 <Panel
-                  title="运行"
-                  extra={
-                    <span className="text-[11px] text-ink-3">
-                      {fmtInt(running)} 在跑 · {fmtInt(pending)} 待派 · {fmtInt(goalsOpen)} 个未达目标
-                    </span>
-                  }
+                  title="运行明细"
                   bodyClassName="p-0"
                 >
                   <TasksTable

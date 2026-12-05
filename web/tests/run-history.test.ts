@@ -77,6 +77,16 @@ test('missing explicit links never silently display an unrelated run', () => {
   assert.equal(selectRunHistory([], null, null).run, null)
 })
 
+test('failure order uses recorded finish time across timestamp offsets', () => {
+  // A long run can fail after a later-started run, and offsets make raw string
+  // ordering unreliable for choosing the most recent failure.
+  const groups = groupRunHistory([
+    run('later-start', 20, { status: 'failed', ended_at: '2026-11-10T08:01:00+08:00' }),
+    run('last-failed', 0, { status: 'failed', ended_at: '2026-11-10T00:02:00Z', intent_id: 'intent-b' }),
+  ], row => row.ended_at || row.started_at)
+  assert.equal(selectRunHistory(groups, null, null).run?.id, 'last-failed')
+})
+
 const people: Participant[] = [
   { id: 'commander', kind: 'commander', title: '指挥官', contactable: true },
   { id: 'pt_in_a484fc1d', kind: 'intent', intent_id: 'in_a484fc1d', title: '侦察与资产测绘：portal.example', contactable: false },

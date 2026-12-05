@@ -218,12 +218,13 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
 // authorization request (Access), a stale goal receipt (状态) and one fact's
 // claim/review/evidence panel (图谱). All are the same param-on-existing-view
 // pattern as `run`/`intent` — no new route.
-const RECORD_KEYS = ['run', 'run_group', 'intent', 'vuln', 'call', 'session', 'id', 'handoff', 'goal', 'fact', 'report', 'participant'] as const
+const RECORD_KEYS = ['run', 'run_group', 'run_status', 'intent', 'vuln', 'call', 'session', 'id', 'handoff', 'goal', 'fact', 'report', 'participant', 'request'] as const
 type RecordKey = (typeof RECORD_KEYS)[number]
 
 const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   run: 'runs',
   run_group: 'runs',
+  run_status: 'runs',
   intent: 'state',
   vuln: 'vulns',
   // One exact call to point at, and the session that owns it when the run id is
@@ -242,6 +243,7 @@ const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   // entry, so Back reopens the same report instead of the bare list.
   report: 'reports',
   participant: 'messages',
+  request: 'overview',
 }
 
 /** `#new` opens the create-intent dialog; it is not a node selection. */
@@ -307,7 +309,7 @@ interface ViewRoute {
 /** A record param already names the tab that renders it: `?view=runs&run=…`
  *  must open 运行记录 even when another tab of that group was visited last. */
 function recordTab(view: ViewID, params: URLSearchParams): TabID | undefined {
-  if (view === 'runs' && (params.get('run') || params.get('run_group'))) return 'runs'
+  if (view === 'runs' && (params.get('run') || params.get('run_group') || params.get('run_status'))) return 'runs'
   if (view === 'state' && (params.get('intent') || params.get('goal'))) return 'state'
   return undefined
 }
@@ -571,7 +573,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
       // the panel later must not re-open an approval the operator already read.
       // `fact` is the same: a report/premise link names one record to read now,
       // and a remembered `?fact=` would reopen it after the operator moved on.
-      if (key === 'call' || key === 'session' || key === 'fact' || key === 'handoff') continue
+      if (key === 'call' || key === 'session' || key === 'fact' || key === 'handoff' || key === 'request' || key === 'run_status') continue
       // A link from the graph filters this visit. The communication rail still
       // opens the whole conversation when coming from another page.
       if (key === 'participant' && returning) continue
@@ -616,7 +618,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
 
   /** Cross-page link: one direction on the state page (`?intent=`). */
   function openIntent(intentID: string) {
-    openView('state', { tab: 'state', params: { intent: intentID } })
+    openView('state', { tab: 'state', params: { intent: intentID, goal: undefined } })
   }
 
   /** Cross-page link: one run in the run ledger (`?run=`). */
@@ -720,13 +722,17 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         current={current}
         projects={projects}
         board={board}
+        boardRead={boardState}
         inbox={inbox}
+        focusedRequestID={route.params.get('request')}
         onRefresh={refresh}
         onNavigate={selectView}
         onOpenNode={openGraphNode}
+        onOpenFact={openFact}
         onOpenIntent={openIntent}
         onOpenHandoff={(id) => openView('access', { params: { handoff: id, id: undefined } })}
         onOpenRun={openRun}
+        onOpenFailedRuns={() => openView('runs', { tab: 'runs', params: { run_status: 'failed', run: undefined, run_group: undefined } })}
         onOpenAuthorization={openAuthorization}
         onOpenGoal={openGoal}
         onLocateGuardrail={(target) =>
@@ -773,7 +779,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
     ) : view === 'docs' ? (
       <Documents />
     ) : view === 'access' ? (
-      <Access inbox={inbox} />
+      <Access inbox={inbox} onOpenInbox={(request) => openView('overview', { params: { request } })} />
     ) : view === 'commander' ? (
       <CommanderView tab={tab as CommanderTab} onTab={selectTab} board={board} />
     ) : view === 'playbooks' ? (
@@ -1008,7 +1014,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
             stats,
             controls,
             projectName,
-            error: actionError || loadError || (graphActive ? graph.error || runsError : undefined),
+            error: actionError || loadError || (view !== 'overview' ? boardState.error : undefined) || (graphActive ? graph.error || runsError : undefined),
           }}
         >
           {view === 'graph' ? (

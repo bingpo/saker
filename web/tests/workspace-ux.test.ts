@@ -49,6 +49,7 @@ before(async () => {
   ConfirmProvider = (await server.ssrLoadModule('@cyber/ui')).ConfirmProvider
   const client = await server.ssrLoadModule('/src/lib/api.ts')
   api = client.api
+  api.reportSnapshot = async () => ({ facts: [] })
   // The generation path asks for the full evidence check; these tests mock the
   // light precheck per case, so route the full call through the same stub.
   api.reportPrecheckEvidence = () => api.reportPrecheck()
@@ -224,7 +225,7 @@ test('report preview drops the old body when a report changes status or the oper
     return rows[0].status === 'ready' ? 'Body of report A' : delayedBody
   }
   const text = () => JSON.stringify(renderer!.toJSON())
-  const open = (id: string) => renderer!.root.findAllByType('button').find(node => node.children.includes(id))!.props.onClick()
+  const open = (id: string) => renderer!.root.findAllByType('button').find(node => node.props['data-report-id'] === id)!.props.onClick()
   await act(async () => { renderer = create(React.createElement(Reports)) })
   await act(async () => { open('report-a') })
   assert.ok(text().includes('Body of report A'))
@@ -371,7 +372,7 @@ test('a linked report opens from ?report=, so Back from a fact lands on that rep
     assert.ok(text.includes('REPORT BODY'), 'the linked report must open its preview')
     assert.equal(renderer!.root.findAllByProps({href: '?view=runs&run=r_report'}).length, 2,
       'the list and deep-linked preview must both link to the report run')
-    const row = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_live'))!
+    const row = renderer!.root.findAllByType('button').find(node => node.props['data-report-id'] === 'rep_live')!
     assert.equal(row.props['aria-expanded'], true, 'the list row must show which report is open')
   } finally {
     window.location.search = before
@@ -383,13 +384,17 @@ test('the report preview renders a merged finding once and links each source', a
   api.runs = async () => []
   api.reportPrecheck = async () => ({running: false, reportable: 1, cited: 1})
   api.reportFileText = async () => 'REPORT BODY'
+  api.reportSnapshot = async () => ({ facts: [
+    { id: 'f_shape', claim_version: 3, title: '生成时的来源标题' },
+    { id: 'f_duplicate', claim_version: 5, title: '不同断言的标题' },
+  ] })
   api.reportFindings = async () => [{
     fact: 'f_shape',
     fact_claim_version: 3,
     title: '示例结论',
     description: '描述正文：管理端口暴露。',
     reproduction: '测试记录显示管理端口公开。',
-    evidence: ['evidence/e_1-actuator.txt'],
+    evidence: ['evidence/e_abcdefg-actuator.txt'],
     review: {
       verdict: 'pass', notes: '在测试实例复现成功', claim_version: 3,
       at: '2026-11-20T02:00:00Z', by: 'operator', verifier_run: 'vr_1',
@@ -400,7 +405,7 @@ test('the report preview renders a merged finding once and links each source', a
   }]
   await act(async () => { renderer = create(React.createElement(Reports)) })
 
-  const open = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_shape'))!
+  const open = renderer!.root.findAllByType('button').find(node => node.props['data-report-id'] === 'rep_shape')!
   await act(async () => { open.props.onClick() })
   const text = JSON.stringify(renderer!.toJSON())
   // The duplicate source belongs to the same finding and keeps its own
@@ -408,7 +413,8 @@ test('the report preview renders a merged finding once and links each source', a
   assert.equal(renderer!.root.findAllByProps({'data-testid': 'report-finding'}).length, 1)
   assert.ok(text.includes('描述正文：管理端口暴露。'))
   assert.ok(text.includes('测试记录显示管理端口公开。'))
-  assert.ok(text.includes('e_1-actuator.txt'))
+  assert.ok(text.includes('生成时的来源标题'))
+  assert.ok(!text.includes('不同断言的标题'), 'a title from another assertion cannot describe this citation')
   assert.ok(text.includes('pass（通过）'))
   assert.ok(text.includes('断言 v3'))
   assert.ok(text.includes('断言 v4'))
@@ -418,8 +424,9 @@ test('the report preview renders a merged finding once and links each source', a
   assert.ok(!text.includes('分级'))
   assert.ok(!text.includes('confirmed'))
   assert.ok(!text.includes('candidate'))
-  const link = renderer!.root.findAllByType('a').find(node => String(node.props.href).includes('evidence%2Fe_1-actuator.txt'))
+  const link = renderer!.root.findAllByType('a').find(node => String(node.props.href).includes('evidence%2Fe_abcdefg-actuator.txt'))
   assert.ok(link, 'the finding must link its evidence file through the report file endpoint')
+  assert.equal(link.findAllByType('span').at(-1)?.children[0], 'actuator.txt')
   assert.ok(renderer!.root.findByProps({href: '?view=graph&fact=f_duplicate'}))
   assert.ok(renderer!.root.findAllByType('a').some(node => String(node.props.href).includes('evidence%2Fe_2-log.txt')))
 })
@@ -443,7 +450,7 @@ test('a report id that is not in the list says so instead of opening the first r
     // A stale link must not swap in the first row or fetch another report's body.
     assert.deepEqual(fetched, [])
     assert.ok(!text.includes('FIRST BODY'))
-    const row = renderer!.root.findAllByType('button').find(node => node.children.includes('rep_first'))!
+    const row = renderer!.root.findAllByType('button').find(node => node.props['data-report-id'] === 'rep_first')!
     assert.equal(row.props['aria-expanded'], false)
   } finally {
     window.location.search = before

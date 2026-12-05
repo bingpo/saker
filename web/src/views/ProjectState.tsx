@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
-  ArrowDownToLine,
   ChevronDown,
   CircleAlert,
   CircleDashed,
@@ -14,7 +13,7 @@ import {
   Terminal,
   Waypoints,
 } from 'lucide-react'
-import { Badge, Button, Callout, Chip, EmptyState, ListRow, Meter, SkeletonCard, Spinner, StatTile, StatusIndicator, Textarea } from '@cyber/ui'
+import { Badge, Button, Callout, EmptyState, ListRow, Meter, SkeletonCard, Spinner, StatusIndicator, Textarea } from '@cyber/ui'
 import { cn } from '@cyber/theme'
 import { Page, pageGutter } from '@/components/Page'
 import { WorkspaceSidebar } from '@/components/WorkspaceSidebar'
@@ -27,7 +26,6 @@ import { api, formatIntentActionError } from '@/lib/api'
 import { PHASE_LABEL, isPhaseActive, phaseDetail, phaseOf } from '@/lib/decider'
 import {
   cancelCauseText,
-  fmtBytes,
   fmtDuration,
   fmtInt,
   fmtTime,
@@ -35,6 +33,7 @@ import {
   intentStopDetail,
   intentStopLabel,
   intentWaitText,
+  intentWaitWakeLabel,
   isIntentStopped,
   isLastRunFailed,
   kindVariant,
@@ -50,12 +49,10 @@ import { useConsoleLocation, usePoll } from '@/lib/hooks'
 import type { AsyncState } from '@/lib/hooks'
 import { parkedPremisesReady, premiseBlockers, summarizeIntentFacts } from '@/lib/intent-detail'
 import { doneDeclaredByShort, doneDeclaredDetail } from '@/lib/settle'
-import { useLatestScroll } from '@/lib/latest-scroll'
 import { navigate } from '@/lib/navigation'
 import { findGoal } from '@/lib/record-links'
 import type {
   BoardResponse,
-  Event as RunEvent,
   FrontierItem,
   Goal,
   Intent,
@@ -64,41 +61,9 @@ import type {
 } from '@/lib/types'
 
 /**
- * 状态 = 战场状态：指挥官此刻在做什么，每个执行者跑到哪一步、为什么停。
- *
- * The page is one reading of two ledgers, not a merged one:
- *
- *  - 执行者名单按 **意图** 成组，一次意图一行。An intent can be attempted
- *    several times (failed → retry / steer / handoff); every new attempt used to
- *    appear as another chip because the old page listed raw runs. The roster
- *    therefore keys on intent id, and the attempts live inside the row's detail
- *    as a chain — a retried direction keeps exactly one tab.
- *  - Only `purpose == ""` runs are executor attempts. Commander / verifier /
- *    report runs are support runs: they have no intent (a commander run carries
- *    an empty intent_id), so they must never be listed as executors and their
- *    count must not be repeated as "executor runs". The situation strip counts
- *    both scopes with explicit labels.
- *  - An intent run whose intent is missing from the ledger is surfaced as an
- *    orphan row instead of being dropped: a page must not hide an inconsistent
- *    ledger, it must show it.
- *
- * All numbers come from the server (board / intents / runs); nothing is
- * recomputed client-side except grouping and the live elapsed clock.
- *
- * The direction is the unit of the page. Its detail answers four questions in
- * one scroll, in this order: 现状 (status badges + the selected attempt's state),
- * 等待原因 (wait / park / broken premises, with the premise ids as links), 历次运行
- * (the attempt chain — visible, not behind a disclosure) and 关联证据 (the facts
- * the direction declared, from `/api/intents/{id}`, with their stored status and
- * evidence count). Logs and native sessions stay on the 运行 page: this page links
- * out instead of rebuilding a log viewer.
- *
- * Visual hierarchy (视觉规范 v2): the page is a read-only command board. The
- * 战况 strip is the widest, quietest summary; the roster rows are compact
- * 12.5px content rows whose selection is a 2px left marker + soft primary wash
- * (never a full red row); the detail pane gets the larger title and real
- * section rhythm, so "the list" and "the selected direction" never weigh the
- * same. Failure/warning colours only ever appear as small tints and dots.
+ * Each row represents one intent and links to the latest run's record.
+ * Support runs are counted separately. Runs with a missing intent are shown
+ * as ledger inconsistencies so they remain visible to the operator.
  */
 export function ProjectState({
   boardState,
@@ -137,9 +102,7 @@ export function ProjectState({
     focusedGoalID ? 8000 : 0,
     [focusedGoalID],
   )
-  const [pickedRun, setPickedRun] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  useEffect(() => { setPickedRun('') }, [picked])
   // Stop/park and retry dialogs; actionNote surfaces reopen/continue feedback or
   // 409 refusals such as stopped_by_operator.
   const [stopTarget, setStopTarget] = useState<StopTarget | null>(null)
@@ -164,24 +127,14 @@ export function ProjectState({
   const parkedOrdered = useMemo(() => sortGroup('parked', grouped.parked), [grouped])
   const ordered = useMemo(() => [...workOrdered, ...parkedOrdered], [workOrdered, parkedOrdered])
   const selected = ordered.find((u) => u.intent.id === picked) ?? workOrdered[0] ?? parkedOrdered[0]
-  // An attempt is picked explicitly; otherwise the latest attempt of the
-  // selected intent follows the ledger (a retry appears without a click).
-  const attempt =
-    selected?.attempts.find((r) => r.id === pickedRun) ?? selected?.attempts[selected.attempts.length - 1]
+  const latestRun = selected?.latest
 
   /** Selection is deep-linkable: the run page links here with ?intent=<id>. */
   function pickIntent(id: string) {
-    setPickedRun('')
     const params = new URLSearchParams(window.location.search)
     params.set('view', 'state')
     params.set('intent', id)
     navigate(`${window.location.pathname}?${params.toString()}`)
-  }
-
-  /** The 尝试 chips switch the detail pane without touching the URL: a plain
-   *  state change, painted on the next frame (no transition, no fade). */
-  function pickRun(id: string) {
-    setPickedRun(id)
   }
 
   const loading = board.loading || intents.loading || runs.loading
@@ -214,7 +167,7 @@ export function ProjectState({
   return (
     <Page
       title="状态"
-      subtitle="一个意图一页：现状、等待原因、历次运行与关联证据。"
+      subtitle="查看意图现状、等待原因、关联事实与最近一次运行。"
       meta={<LiveBadge board={board.data} unavailable={!!error || loading} />}
       scroll={false}
       className="@container"
@@ -274,11 +227,11 @@ export function ProjectState({
               <div className="saker-panel min-h-0 flex-1 rounded-xl">
                 <EmptyState
                   icon={Gauge}
-                  title={error ? '暂时无法读取执行者状态' : '项目还没有执行者'}
+                  title={error ? '暂时无法读取意图状态' : '项目还没有意图'}
                   description={
                     error
                       ? '请重试读取，恢复连接后会自动更新。'
-                      : `这个项目还没有意图。支持运行不占执行者位置：全部运行 ${fmtInt(board.data?.runs.total ?? 0)} 条（指挥 ${fmtInt(support.commander)} · 复核 ${fmtInt(support.verifier)} · 报告 ${fmtInt(support.report)}）。派发第一条意图后，这里按意图显示尝试链与 case。`
+                      : '首次派发后，这里会显示意图的状态、关联事实与运行摘要。'
                   }
                   action={
                     error ? (
@@ -323,14 +276,11 @@ export function ProjectState({
                 </WorkspaceSidebar>
                 <UnitDetail
                   unit={selected}
-                  run={attempt}
-                  siblings={unitList}
+                  run={latestRun}
                   actionError={actionError}
-                  onPickRun={pickRun}
                   onOpenIntent={onOpenIntent}
                   onOpenRun={onOpenRun}
                   onOpenFact={onOpenFact}
-                  onNavigate={onNavigate}
                   onRunsChanged={retry}
                   onStop={setStopTarget}
                   onRetry={setRetryTarget}
@@ -439,7 +389,7 @@ function Roster({
     >
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-hairline px-4">
         <Terminal className="h-4 w-4 shrink-0 text-ink-3" />
-        <span className="saker-section-title">执行者 · 意图</span>
+        <span className="saker-section-title">意图列表</span>
         <span className="ml-auto font-mono text-[11px] saker-nums text-ink-3">
           {counts.total} 个意图 · {counts.running} 在跑
           {counts.parked > 0 ? ` · ${counts.parked} 已停放` : ''}
@@ -820,13 +770,10 @@ function SteerCallout({ intent, onChanged }: { intent: Intent; onChanged?: () =>
 function UnitDetail({
   unit,
   run,
-  siblings,
   actionError,
-  onPickRun,
   onOpenIntent,
   onOpenRun,
   onOpenFact,
-  onNavigate,
   onRunsChanged,
   onStop,
   onRetry,
@@ -837,15 +784,12 @@ function UnitDetail({
   unit?: Unit
   run?: Run
   /** Every direction in the list: a wait names child ids, their state lives here. */
-  siblings?: Unit[]
   actionError?: string
-  onPickRun: (id: string) => void
   onOpenIntent?: (id: string) => void
   onOpenRun?: (id: string) => void
   /** Open one fact on the graph (premises and the direction's own facts). */
   onOpenFact?: (id: string) => void
   /** Leave for the run ledger: logs and native sessions live there. */
-  onNavigate?: (view: string) => void
   onRunsChanged?: () => void
   onStop?: (target: StopTarget) => void
   onRetry?: (target: StopTarget) => void
@@ -858,17 +802,14 @@ function UnitDetail({
       <section className={cn('saker-panel flex min-h-0 flex-col rounded-xl', className)}>
         <EmptyState
           icon={Gauge}
-          title="没有执行者"
-          description="项目里还没有意图。派发一条意图后，这里显示它的意图说明、尝试链和 case；指挥官与支持运行在顶部战况条里。"
+          title="没有可查看的意图"
+          description="指挥官、复核和报告的运行记录可在运行页查看。"
         />
       </section>
     )
   }
 
   const { intent, attempts, pulse, frontier } = unit
-  // A wait names child ids only; the sentence reads better with the child's own
-  // state, so look it up in the same roster the page already has.
-  const childOf = (id: string) => siblings?.find((row) => row.intent.id === id)?.intent
 
   return (
     <section
@@ -877,7 +818,7 @@ function UnitDetail({
       className={cn('saker-panel flex min-h-0 flex-col rounded-xl', className)}
     >
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <header className="border-b border-hairline px-4 py-4 sm:px-5">
+        <header className="saker-detail-header border-b border-hairline px-4 py-4 sm:px-5">
           <div className="flex flex-wrap items-start gap-3">
             <div className="min-w-0 flex-1 basis-full @3xl:basis-0">
               <div className="saker-eyebrow flex flex-wrap items-center gap-2">
@@ -958,11 +899,6 @@ function UnitDetail({
                   <Waypoints className="h-3.5 w-3.5" /> 图谱
                 </Button>
               )}
-              {run && onOpenRun && (
-                <Button size="xs" variant="ghost" onClick={() => onOpenRun(run.id)} title="在运行账本里打开这一条 run">
-                  <Activity className="h-3.5 w-3.5" /> 运行
-                </Button>
-              )}
             </div>
           </div>
         </header>
@@ -991,12 +927,22 @@ function UnitDetail({
           {intent.wait && (
             <Callout tone="info" icon={<CircleDashed className="h-4 w-4" />}>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
-                {/* 等待条件与下游意图当前状态同一句：不必逐条点开才知道等的是谁、还差谁。 */}
-                <span data-testid="intent-wait">{intentWaitText(intent.wait)}</span>
-                {intent.wait.deadline && (
-                  <span className="ml-auto font-mono text-[11px] saker-nums">截止 {fmtTime(intent.wait.deadline)}</span>
+                <span className="saker-reading-copy saker-break" data-testid="intent-wait">{intentWaitText(intent.wait) || '等待条件未记录'}</span>
+                {intent.wait.wake_pending && (
+                  <Badge size="sm" variant={intent.wait.wake_reason === 'timeout' ? 'warning' : 'info'}>
+                    {intentWaitWakeLabel(intent.wait)}
+                  </Badge>
                 )}
-                {intent.wait.wake_pending && <span className="text-info">已满足，待唤醒</span>}
+                {(intent.wait.registered_at || intent.wait.deadline) && (
+                  <span className="flex flex-wrap gap-x-2 text-[11px] text-ink-3 lg:ml-auto">
+                    {intent.wait.registered_at && (
+                      <span>开始等待 <time dateTime={intent.wait.registered_at} className="font-mono saker-nums">{fmtTime(intent.wait.registered_at)}</time></span>
+                    )}
+                    {intent.wait.deadline && (
+                      <span>截止 <time dateTime={intent.wait.deadline} className="font-mono saker-nums">{fmtTime(intent.wait.deadline)}</time></span>
+                    )}
+                  </span>
+                )}
               </div>
             </Callout>
           )}
@@ -1009,37 +955,17 @@ function UnitDetail({
           <ParkedPremiseNotice intent={intent} onChanged={onRunsChanged} />
           <PremiseBlockers frontier={frontier} onOpenFact={onOpenFact} />
 
+          {run && (
+            <DetailSection label="最近一次运行" extra={`共 ${fmtInt(attempts.length)} 次`}>
+              <RunStatusLine run={run} pulse={pulse?.run === run.id ? pulse : undefined} onOpenRun={onOpenRun} />
+            </DetailSection>
+          )}
+          <IntentFacts key={intent.id} intent={intent} live={run?.status === 'running'} onOpenFact={onOpenFact} />
           {run ? (
-            <>
-              {/* 历次运行 is visible, not a disclosure: one attempt hides that the
-                  direction was retried. The selected attempt's own state comes
-                  right below it, so the chain and the run read as one block. */}
-              <AttemptChain
-                intent={intent}
-                attempts={attempts}
-                selectedRunID={run.id}
-                onPickRun={onPickRun}
-                onOpenRuns={onNavigate ? () => onNavigate('runs') : undefined}
-              />
-              <RunStatusLine
-                run={run}
-                pulse={pulse}
-                attemptIndex={attempts.findIndex((r) => r.id === run.id) + 1}
-                onOpenRun={onOpenRun}
-              />
-              {/* Evidence sits above the log tail: the four questions the page
-                  answers end at 关联证据, and the event stream is the deepest
-                  detail (its full log and session live on the 运行 page). */}
-              <IntentFacts intent={intent} live={run?.status === 'running'} onOpenFact={onOpenFact} />
-              <RunEvents run={run} />
-
               <details className="rounded-lg border border-hairline" data-testid="detail-more">
                 <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden [&[open]>svg]:rotate-180">
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform" />
-                  任务书、意图说明与运行参数
-                  <span className="ml-auto font-mono text-[11px] saker-nums text-ink-3">
-                    {attempts.length} 次 · {intent.doc ? 'doc' : '无 doc'}
-                  </span>
+                  意图说明、验收标准与约束
                 </summary>
                 <div className="space-y-4 border-t border-hairline px-3 py-3">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] saker-nums text-ink-3">
@@ -1048,42 +974,23 @@ function UnitDetail({
                     {intent.node && <span>节点 {intent.node}</span>}
                     {intent.profile && <span>画像 {intent.profile}</span>}
                     {intent.claimed_by && <span>认领 {shortID(intent.claimed_by)}</span>}
-                    {attempts.length > 0 && <span>尝试 {attempts.length} 次</span>}
                     {intent.steer_count ? <span>续话 {intent.steer_count}</span> : null}
                     {intent.say_count ? <span>插话 {intent.say_count}</span> : null}
                   </div>
 
                   <IntentBrief intent={intent} />
                   <IntentDoc doc={intent.doc} />
-                  <RunMeta run={run} pulse={pulse} onRunsChanged={onRunsChanged} />
-                  <RunCase run={run} />
                 </div>
               </details>
-            </>
           ) : (
             <>
               <IntentBrief intent={intent} />
-              <AttemptChain
-                intent={intent}
-                attempts={attempts}
-                selectedRunID=""
-                onPickRun={onPickRun}
-                onOpenRuns={onNavigate ? () => onNavigate('runs') : undefined}
-              />
               <IntentDoc doc={intent.doc} />
-              <IntentFacts intent={intent} live={false} onOpenFact={onOpenFact} />
               <EmptyState
                 compact
                 icon={Activity}
-                title="这条意图还没有派发过"
-                description="它还在排队，等指挥官或操作员发起第一次运行；派发后这里显示这一轮的运行状态与事件。"
-                action={
-                  onOpenIntent ? (
-                    <Button size="xs" variant="outline" onClick={() => onOpenIntent(intent.id)}>
-                      去图谱
-                    </Button>
-                  ) : undefined
-                }
+                title="这条意图尚无运行记录"
+                description="首次派发后，这里会显示最近一次运行的状态。"
               />
             </>
           )}
@@ -1202,10 +1109,8 @@ function FactLink({
 }
 
 /**
- * 关联证据: the facts this direction declared, read from the same ledger query the
- * facts page uses (`GET /api/intents/{id}`). Status and evidence count are shown
- * as stored; a premise the page did not receive is listed as missing, never as
- * proven. Evidence itself is opened from the fact, not copied here.
+ * The ledger read includes declared facts and premises with their evidence counts.
+ * The caller keys this panel by intent so switching cannot keep another intent's snapshot.
  */
 function IntentFacts({
   intent,
@@ -1234,7 +1139,7 @@ function IntentFacts({
   return (
     <section data-testid="intent-facts" className="min-w-0 border-t border-hairline pt-3">
       <div className="mb-2 flex flex-wrap items-baseline gap-2">
-        <h3 className="text-[12px] font-semibold text-ink">关联证据 · 这条意图声明的事实</h3>
+        <h3 className="text-[12px] font-semibold text-ink">关联事实与证据</h3>
         {summary && (
           <span className="ml-auto flex flex-wrap items-center gap-x-2 font-mono text-[11px] saker-nums text-ink-3">
             <span>共 {fmtInt(summary.total)} 条</span>
@@ -1245,15 +1150,19 @@ function IntentFacts({
         )}
       </div>
 
-      {detail.error ? (
-        <div className="rounded-lg border border-hairline px-3 py-2.5 text-[12px] text-ink-3">
-          读不到这条意图的事实清单：{detail.error}。这不代表它没有声明过事实，重试或稍后再看。
-        </div>
-      ) : !summary ? (
-        <CaseSkeleton rows={2} />
-      ) : summary.rows.length === 0 ? (
+      {detail.error && (
+        <Callout tone="warning" className="mb-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="saker-break">事实清单读取失败：{detail.error}{summary ? '。显示上次读到的结果。' : ''}</span>
+            <Button size="xs" variant="outline" onClick={detail.reload} disabled={detail.refreshing}>重试</Button>
+          </div>
+        </Callout>
+      )}
+      {!summary ? (
+        detail.loading && <CaseSkeleton rows={2} />
+      ) : summary.rows.length === 0 ? !detail.error && (
         <div className="rounded-lg border border-dashed border-hairline px-3 py-2.5 text-[12px] text-ink-3">
-          账本里还没有这条意图声明的事实。派发后写出的结论会出现在这里，并带各自的复核状态与证据数。
+          账本里还没有这条意图的关联事实。
         </div>
       ) : (
         <div className="max-h-64 overflow-y-auto rounded-lg border border-hairline">
@@ -1298,77 +1207,10 @@ function IntentFacts({
       )}
       {summary && summary.rows.length > 0 && (
         <div className="mt-1.5 text-[11px] text-ink-3">
-          内容来自账本，不是 case 目录的快照；证据本体在事实详情里打开。
+          打开事实可查看断言版本、核验记录和证据原件。
         </div>
       )}
     </section>
-  )
-}
-
-function AttemptChain({
-  intent,
-  attempts,
-  selectedRunID,
-  onPickRun,
-  onOpenRuns,
-}: {
-  intent: Intent
-  attempts: Run[]
-  selectedRunID: string
-  onPickRun: (id: string) => void
-  /** Cross-direction logs and native sessions stay on the run page. */
-  onOpenRuns?: () => void
-}) {
-  return (
-    <DetailSection
-      label="历次运行"
-      extra={
-        attempts.length > 0 ? (
-          <span className="font-mono saker-nums">
-            {attempts.length} 次 · 最近 {fmtTime(attempts[attempts.length - 1].started_at)}
-          </span>
-        ) : undefined
-      }
-    >
-      {attempts.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-hairline px-3 py-2.5 text-[12px] text-ink-3">
-          {intent.status === 'pending' ? '尚未派发（排队中）' : '账本里还没有这条意图的 run'}
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {attempts.map((r, i) => {
-            const active = r.id === selectedRunID
-            return (
-              <Chip
-                key={r.id}
-                data-testid={`attempt-tab-${r.id}`}
-                active={active}
-                onClick={() => onPickRun(r.id)}
-                title={`${r.id} · ${runStatusLabel(r)}${r.stop_reason ? ` · ${r.stop_reason}` : ''}${r.cancel_cause ? ` · ${cancelCauseText(r.cancel_cause)}` : ''}${r.exit_reason ? ` · ${r.exit_reason}` : ''}`}
-                className="gap-1.5 rounded-md px-2 py-1 text-[11px] font-normal leading-4"
-              >
-                <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', runDot(r))} />
-                <span className="font-mono saker-nums">#{i + 1}</span>
-                <span>{runStatusLabel(r)}</span>
-                <span className="font-mono saker-nums opacity-70">{fmtDuration(r.started_at, r.ended_at)}</span>
-              </Chip>
-            )
-          })}
-        </div>
-      )}
-      {onOpenRuns && (
-        <div className="mt-1.5">
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={onOpenRuns}
-            title="运行页按意图与角色列出全部运行、事件流和原生会话；这里只留这条意图的几次尝试。"
-          >
-            在运行页查全部意图与原生会话 →
-          </Button>
-        </div>
-      )}
-    </DetailSection>
   )
 }
 
@@ -1408,12 +1250,10 @@ function IntentDoc({ doc }: { doc?: string }) {
 function RunStatusLine({
   run,
   pulse,
-  attemptIndex,
   onOpenRun,
 }: {
   run: Run
   pulse?: RunPulse
-  attemptIndex: number
   onOpenRun?: (id: string) => void
 }) {
   const live = run.status === 'running'
@@ -1425,19 +1265,16 @@ function RunStatusLine({
   return (
     <div data-testid="attempt-meta" className="saker-inset rounded-lg">
       <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-2">
-        <span className="text-[11px] font-medium text-ink-3">第 {attemptIndex || 1} 次</span>
         <Badge size="sm" variant={runStatusVariant(run)} title={`run 状态：${run.status}`}>
           {runStatusLabel(run)}
         </Badge>
         {run.stop_reason && <span className="font-mono text-[11px] text-ink-3">stop: {run.stop_reason}</span>}
         <span className="saker-break min-w-0 truncate font-mono text-[11px] text-ink-3">{run.id}</span>
-        <button
-          type="button"
-          className="ml-auto rounded px-1 text-[11px] font-medium text-primary transition-colors hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-          onClick={() => onOpenRun?.(run.id)}
-        >
-          运行详情 →
-        </button>
+        {onOpenRun && (
+          <Button size="xs" variant="outline" className="ml-auto" data-testid="intent-latest-run-link" onClick={() => onOpenRun(run.id)}>
+            查看这次运行 →
+          </Button>
+        )}
       </div>
 
       <div className="space-y-2.5 px-3 py-2.5">
@@ -1491,375 +1328,11 @@ function RunStatusLine({
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] saker-nums text-ink-3">
           <span>开始 {fmtTime(run.started_at)}</span>
           <span>耗时 {fmtDuration(run.started_at, run.ended_at)}</span>
-          <span>tokens {fmtInt(run.tokens ?? 0)}</span>
-          <span>事件 {fmtInt(run.events)}</span>
+          <span>Token {run.tokens == null ? '—' : fmtInt(run.tokens)}</span>
+          {(!live || !pulse) && <span>事件 {run.events == null ? '—' : fmtInt(run.events)}</span>}
         </div>
       </div>
     </div>
-  )
-}
-
-/** Events of the selected attempt, five rows by default, rest on demand. */
-function RunEvents({ run }: { run: Run }) {
-  const live = run.status === 'running'
-  const events = usePoll(() => api.events(run.id, 160), live ? 2000 : 15000)
-  return (
-    <EventsPanel
-      events={events.data ?? []}
-      loading={events.loading}
-      error={events.error}
-      live={live}
-      runKey={run.id}
-      maxVisible={5}
-    />
-  )
-}
-
-function RunMeta({
-  run,
-  pulse,
-  onRunsChanged,
-}: {
-  run: Run
-  pulse?: RunPulse
-  onRunsChanged?: () => void
-}) {
-  const [dismissing, setDismissing] = useState(false)
-  const [dismissError, setDismissError] = useState('')
-
-  async function dismissWarnings() {
-    setDismissing(true)
-    setDismissError('')
-    try {
-      await api.dismissRunWarnings(run.id)
-      onRunsChanged?.()
-    } catch (e) {
-      setDismissError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setDismissing(false)
-    }
-  }
-
-  return (
-    <div className="space-y-2.5">
-      <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3">
-        <Meta label="开始">{fmtTime(run.started_at)}</Meta>
-        <Meta label="耗时">{fmtDuration(run.started_at, run.ended_at)}</Meta>
-        <Meta label="tokens">{fmtInt(run.tokens ?? 0)}</Meta>
-        <Meta label="事件">{fmtInt(run.events)}</Meta>
-        <Meta label="事实">{fmtInt(run.declared_facts)}</Meta>
-        {run.eval_pass != null && (
-          <Meta label="评估" title={run.eval_reason}>
-            {run.eval_pass ? '通过' : '未通过'}
-            {run.eval_reason ? ` · ${run.eval_reason}` : ''}
-          </Meta>
-        )}
-        {run.node && <Meta label="节点">{run.node}</Meta>}
-        {run.model && <Meta label="模型" title={run.model}>{run.model}</Meta>}
-        {run.profile_source && run.profile_source !== 'default' && (
-          <Meta label="画像">{run.resolved_profile || run.profile || run.profile_source}</Meta>
-        )}
-        {run.generation && run.generation > 1 ? <Meta label="代">{`第 ${run.generation} 代`}</Meta> : null}
-        {run.continued_from && <Meta label="续自" title={run.continued_from}>{shortID(run.continued_from)}</Meta>}
-        {run.handoff_from && (
-          <Meta label="交接自" title={`${run.handoff_from} v${run.handoff_version ?? '?'}`}>
-            {shortID(run.handoff_from)}
-          </Meta>
-        )}
-        {run.brief_path && <Meta label="brief" title={run.brief_path}>{run.brief_path}</Meta>}
-      </div>
-
-      {(run.warnings?.length ?? 0) > 0 &&
-        (run.warnings_dismissed ? (
-          <div className="text-[11px] text-ink-3">
-            交接告警已忽略（{run.warnings!.length} 条，原始记录仍保留在账本）
-          </div>
-        ) : (
-          <details>
-            <summary className="cursor-pointer rounded text-[11px] text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-              交接告警 {run.warnings!.length} 条（非致命）
-            </summary>
-            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-ink-2">
-              {run.warnings!.map((w, i) => (
-                <li key={i} className="saker-break">{w}</li>
-              ))}
-            </ul>
-            {run.status === 'done' && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                <Button size="xs" variant="ghost" onClick={dismissWarnings} disabled={dismissing}>
-                  {dismissing ? '忽略中…' : '忽略这些告警'}
-                </Button>
-                {dismissError && <span className="text-[11px] text-destructive">{dismissError}</span>}
-              </div>
-            )}
-          </details>
-        ))}
-      {(run.infos?.length ?? 0) > 0 && (
-        <details>
-          <summary className="cursor-pointer rounded text-[11px] text-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-            交接提示 {run.infos!.length} 条（非问题）
-          </summary>
-          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-ink-3">
-            {run.infos!.map((info, i) => (
-              <li key={i} className="saker-break">{info}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-    </div>
-  )
-}
-
-interface GraphSnapshot {
-  scope?: string
-  facts?: unknown[]
-  goals?: unknown[]
-  intents?: { open?: unknown[]; running?: unknown[]; parked?: unknown[]; done?: unknown[] }
-}
-
-function RunCase({ run }: { run: Run }) {
-  const live = run.status === 'running'
-  const ctx = usePoll(() => api.runContext(run.id), live ? 4000 : 0)
-  const data = ctx.data
-  const graph = data?.graph as GraphSnapshot | undefined
-
-  const counts = useMemo(() => {
-    const g = graph?.intents
-    return {
-      facts: graph?.facts?.length ?? 0,
-      open: g?.open?.length ?? 0,
-      running: g?.running?.length ?? 0,
-      goals: graph?.goals?.length ?? 0,
-    }
-  }, [graph])
-
-  return (
-    <div>
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <h3 className="text-[12px] font-semibold text-ink">本次 case 与派发输入</h3>
-        <span className="text-[11px] text-ink-3">文件按意图目录读取</span>
-      </div>
-
-      <div className="mt-3 space-y-4">
-        {ctx.error && (
-          <Callout tone="destructive">
-            {ctx.error.includes('意图不存在')
-              ? `这条 run 的意图不在账本里（intent_id=${run.intent_id || '空'}）：这是账本不一致，不是普通执行者。`
-              : ctx.error}
-          </Callout>
-        )}
-
-        <div className="grid gap-4 md:grid-cols-2">
-          <CaseBlock
-            title="派发简报"
-            extra={
-              data?.prompt ? (
-                <>
-                  <span className="font-mono saker-nums">{fmtInt(data.prompt.length)}</span> 字
-                </>
-              ) : run.brief_path ? (
-                '归档未提供正文'
-              ) : (
-                '未记录'
-              )
-            }
-          >
-            {!data ? (
-              <CaseSkeleton />
-            ) : data.prompt ? (
-              <pre className="saker-break max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2/50 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-ink-2">
-                {data.prompt}
-              </pre>
-            ) : (
-              <div className="space-y-1.5 text-[11px] leading-relaxed text-ink-3">
-                <div>case 目录里没有 prompt.txt。</div>
-                {run.brief_path ? (
-                  <div className="saker-break font-mono">简报已归档：{run.brief_path}（当前接口不返回这份归档正文）</div>
-                ) : (
-                  <div>这条 run 没有归档简报（续跑/唤醒沿用原会话，不重写简报）。</div>
-                )}
-              </div>
-            )}
-          </CaseBlock>
-
-          <CaseBlock
-            title="只读图 · graph.json"
-            extra={
-              graph ? (
-                <span className="block max-w-[220px] truncate font-mono" title={graph.scope || ''}>
-                  scope: {graph.scope || '—'}
-                </span>
-              ) : (
-                '未记录'
-              )
-            }
-          >
-            {!data ? (
-              <CaseSkeleton rows={2} />
-            ) : graph ? (
-              <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-                <StatTile label="事实" value={fmtInt(counts.facts)} />
-                <StatTile label="开放意图" value={fmtInt(counts.open)} />
-                <StatTile label="在跑" value={fmtInt(counts.running)} />
-                <StatTile label="目标" value={fmtInt(counts.goals)} />
-              </div>
-            ) : (
-              <div className="text-[11px] text-ink-3">没有 graph.json。</div>
-            )}
-          </CaseBlock>
-
-          {/* The declared facts are NOT repeated here: the ledger section above
-              (关联证据) is the same list with the stored status, evidence count and
-              a link to each fact. Two lists of the same facts would disagree
-              the moment one of them is filtered. */}
-
-          <CaseBlock
-            title="case 文件"
-            extra={
-              <>
-                <span className="font-mono saker-nums">{data?.files?.length ?? 0}</span> 个
-              </>
-            }
-          >
-            {(data?.files?.length ?? 0) === 0 ? (
-              <div className="text-[11px] text-ink-3">目录为空。</div>
-            ) : (
-              <div className="max-h-56 overflow-y-auto rounded-lg border border-hairline">
-                {data!.files!.map((f) => (
-                  <div
-                    key={f.name}
-                    className="flex items-center gap-2 border-b border-hairline/70 px-3 py-1.5 last:border-0"
-                  >
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-ink-3" />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">{f.name}</span>
-                    <span className="shrink-0 font-mono text-[11px] saker-nums text-ink-3">{fmtBytes(f.size)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CaseBlock>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function EventsPanel({
-  events,
-  loading,
-  error,
-  live,
-  runKey,
-  maxVisible,
-}: {
-  events: RunEvent[]
-  loading: boolean
-  error?: string
-  live: boolean
-  runKey: string
-  /** Show only the newest N rows until the operator asks for the rest. */
-  maxVisible?: number
-}) {
-  const [expanded, setExpanded] = useState(false)
-  const limit = expanded || !maxVisible ? 80 : maxVisible
-  const shown = events.slice(-limit)
-  const hidden = Math.max(0, events.length - shown.length)
-  // Open on the newest event even for a finished run; while the operator is at
-  // the bottom, appended events keep the view there. Scrolling up pauses that
-  // until the explicit jump below.
-  //
-  // Deliberately NO `content-visibility: auto` on these rows: the panel pins
-  // itself to the bottom by reading `scrollHeight`, and deferred rows would
-  // only report their `contain-intrinsic-size` placeholder — the list would
-  // stop short of the newest event and then jump once those rows rendered.
-  const latest = useLatestScroll<HTMLDivElement>(events.length, runKey)
-
-  return (
-    <section>
-      <div className="flex flex-wrap items-baseline gap-2">
-        <h3 className="text-[12px] font-semibold text-ink">事件流 · 这一条 run</h3>
-        <span className="ml-auto flex items-center gap-1.5 text-[11px] text-ink-3">
-          {live && <span className="h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-success" />}
-          <span className="font-mono saker-nums">{fmtInt(events.length)}</span> 事件
-          {!latest.pinned && (
-            <Button size="xs" variant="ghost" onClick={latest.jump} title="跳到这条 run 的最新事件">
-              <ArrowDownToLine className="h-3.5 w-3.5" />
-              {latest.unread > 0 ? `${latest.unread} 条新事件` : '回到最新'}
-            </Button>
-          )}
-        </span>
-      </div>
-      <div className="mt-2">
-        {/* The viewport stays mounted in every state: the latest-scroll hook
-            attaches its listener to this node once, and a conditional wrapper
-            that only appears after the first poll would leave that listener
-            behind (the jump button would never show). */}
-        <div
-          ref={latest.ref}
-          className="max-h-64 overflow-y-auto overscroll-contain rounded-lg border border-hairline [scrollbar-color:var(--ink-3)_transparent] [scrollbar-width:thin]"
-          aria-busy={loading}
-        >
-          {error ? (
-            <div className="p-2"><Callout tone="destructive">{error}</Callout></div>
-          ) : loading && events.length === 0 ? (
-            <div className="p-2"><CaseSkeleton rows={3} /></div>
-          ) : events.length === 0 ? (
-            <EmptyState
-              compact
-              icon={Activity}
-              title="还没有事件"
-              description="这一条 run 产出工具事件后会出现在这里；结束的 run 只保留历史事件。"
-            />
-          ) : (
-            shown.map((ev, i) => (
-              <div
-                key={`${ev.at}-${i}`}
-                className="flex items-start gap-2 border-b border-hairline/60 px-3 py-1.5 last:border-0"
-              >
-                <span className="w-[92px] shrink-0 whitespace-nowrap font-mono text-[11px] saker-nums text-ink-3">
-                  {fmtTime(ev.at)}
-                </span>
-                <Badge size="sm" variant={ev.kind === 'turn_ended' ? 'info' : ev.kind === 'error' ? 'danger' : 'muted'}>
-                  {ev.kind}
-                </Badge>
-                <span className="min-w-0 flex-1 truncate text-[11px] text-ink-2" title={ev.text ?? ''}>
-                  {oneLine(ev.text ?? '', 160)}
-                  {ev.kind === 'turn_ended' && ev.stop_reason ? ` · ${ev.stop_reason}` : ''}
-                </span>
-              </div>
-            ))
-          )}
-          {hidden > 0 && !error && (
-            <div className="border-t border-hairline px-3 py-1.5">
-              <Button size="xs" variant="ghost" onClick={() => setExpanded(true)}>
-                展开更早的 {hidden} 条
-              </Button>
-            </div>
-          )}
-        </div>
-      </div>
-    </section>
-  )
-}
-
-/** A flat sub-block of the case: a 12px title and a hairline, not another card. */
-function CaseBlock({
-  title,
-  extra,
-  children,
-}: {
-  title: string
-  extra?: React.ReactNode
-  children: React.ReactNode
-}) {
-  return (
-    <section className="min-w-0 border-t border-hairline pt-3">
-      <div className="flex flex-wrap items-baseline gap-2">
-        <h3 className="text-[12px] font-semibold text-ink">{title}</h3>
-        {extra && <span className="ml-auto text-[11px] text-ink-3">{extra}</span>}
-      </div>
-      <div className="mt-2">{children}</div>
-    </section>
   )
 }
 
@@ -1884,18 +1357,6 @@ function DetailSection({
   )
 }
 
-/** A labelled mono value: 11px label, 12px tabular number/ID. */
-function Meta({ label, title, children }: { label: string; title?: string; children: React.ReactNode }) {
-  return (
-    <div className="min-w-0">
-      <div className="text-[11px] leading-4 text-ink-3">{label}</div>
-      <div className="truncate font-mono text-[12px] leading-5 saker-nums text-ink-2" title={title}>
-        {children}
-      </div>
-    </div>
-  )
-}
-
 /** A quiet loading row shaped like the text it replaces. */
 function CaseSkeleton({ rows = 3 }: { rows?: number }) {
   return (
@@ -1913,7 +1374,7 @@ function CaseSkeleton({ rows = 3 }: { rows?: number }) {
 
 interface Unit {
   intent: Intent
-  /** Attempts of this intent, oldest first (the attempt chain order). */
+  /** Attempts of this intent, oldest first. */
   attempts: Run[]
   live?: Run
   latest?: Run
@@ -2108,19 +1569,6 @@ function stateDot(intent: Intent): string {
   }
 }
 
-function runDot(run: Run): string {
-  switch (run.status) {
-    case 'running':
-      return 'motion-safe:animate-pulse bg-success'
-    case 'failed':
-      return 'bg-destructive'
-    case 'canceled':
-      return 'bg-warning'
-    default:
-      return 'bg-ink-3/40'
-  }
-}
-
 function intentStatusVariant(intent: Intent): 'success' | 'danger' | 'warning' | 'info' | 'muted' {
   if (isLastRunFailed(intent)) return 'danger'
   if (isIntentStopped(intent)) return 'warning'
@@ -2209,9 +1657,6 @@ function GoalReceiptPanel({
         <Flag className="h-3.5 w-3.5 text-ink-3" aria-hidden="true" />
         <h2 className="saker-section-title">目标验收回执</h2>
         <span className="font-mono text-[11px] text-ink-3">{goalID}</span>
-        {goal?.receipt_stale && (
-          <Badge size="sm" variant="warning">依据已变化</Badge>
-        )}
         <Button size="xs" variant="ghost" className="ml-auto" onClick={onClose}>
           关闭
         </Button>
@@ -2232,10 +1677,11 @@ function GoalReceiptPanel({
             <div className="flex flex-wrap items-center gap-2">
               <StatusIndicator
                 compact
-                status={goal.closed ? 'idle' : goal.met ? 'success' : 'warning'}
-                label={goal.closed ? '已关闭' : goal.met ? '已达成' : '未达成'}
+                status={goal.receipt_stale ? 'warning' : goal.closed ? 'idle' : goal.met ? 'success' : 'warning'}
+                label={goal.receipt_stale
+                  ? goal.closed ? '已关闭 · 依据已变更' : '曾验收通过 · 依据已变更'
+                  : goal.closed ? '已关闭' : goal.met ? '已达成' : '未达成'}
               />
-              {goal.receipt_stale && <span className="text-[11px] text-warning">历史完成证明保留，需重新判断依据是否还成立</span>}
             </div>
             <p className="saker-break text-[13px] leading-relaxed text-ink">{goal.statement}</p>
             {goal.start && (

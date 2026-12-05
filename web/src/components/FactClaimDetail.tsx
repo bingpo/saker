@@ -66,7 +66,7 @@ export function FactClaimDetail({
       {needsAttention ? (
         <Callout tone="warning">{summary.detail}</Callout>
       ) : summary.detail ? (
-        <div className="text-[12px] leading-relaxed text-ink-2">{summary.detail}</div>
+        <div className="saker-reading-copy text-[12px] leading-relaxed text-ink-2">{summary.detail}</div>
       ) : null}
 
       {fact.withdrawn && (
@@ -76,32 +76,6 @@ export function FactClaimDetail({
           {fact.retracted_at ? ` · ${fmtTime(fact.retracted_at)}` : ''}
         </Callout>
       )}
-
-      <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px]">
-        <ClaimMeta
-          label="声明"
-          value={fact.declaration_id || '未记录'}
-          mono
-          title={fact.declaration_id || '这条事实没有声明身份（旧写入或派生事实）'}
-        />
-        <ClaimMeta
-          label="观察于"
-          value={fact.observed_at ? fmtTime(fact.observed_at) : '未记录'}
-          title="observed_at：观察发生的时刻，不是入账时刻"
-        />
-        <ClaimMeta
-          label="执行现场"
-          value={fact.execution_context_ref || '未记录'}
-          mono
-          title={fact.execution_context_ref || '没有记录执行现场引用'}
-        />
-        <ClaimMeta
-          label="断言指纹"
-          value={fact.claim_hash ? `${fact.claim_hash.slice(0, 12)}…` : '未记录'}
-          mono
-          title={fact.claim_hash || '没有记录断言指纹'}
-        />
-      </div>
 
       <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-2.5">
         <span className="saker-eyebrow">核验记录（{sortedReviews.length}）</span>
@@ -146,7 +120,7 @@ export function FactClaimDetail({
                   </span>
                 </div>
                 {review.notes && (
-                  <div className="saker-break mt-1 text-[12px] leading-relaxed text-ink-2">
+                  <div className="saker-reading-copy saker-break mt-1 text-[12px] leading-relaxed text-ink-2">
                     {review.notes}
                   </div>
                 )}
@@ -160,6 +134,36 @@ export function FactClaimDetail({
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+export function FactClaimProvenance({ fact }: { fact: Fact }) {
+  return (
+    <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px]">
+      <ClaimMeta
+        label="声明"
+        value={fact.declaration_id || '未记录'}
+        mono
+        title={fact.declaration_id || '这条事实没有声明身份（旧写入或派生事实）'}
+      />
+      <ClaimMeta
+        label="观察于"
+        value={fact.observed_at ? fmtTime(fact.observed_at) : '未记录'}
+        title="observed_at：观察发生的时刻，不是入账时刻"
+      />
+      <ClaimMeta
+        label="执行现场"
+        value={fact.execution_context_ref || '未记录'}
+        mono
+        title={fact.execution_context_ref || '没有记录执行现场引用'}
+      />
+      <ClaimMeta
+        label="断言指纹"
+        value={fact.claim_hash ? `${fact.claim_hash.slice(0, 12)}…` : '未记录'}
+        mono
+        title={fact.claim_hash || '没有记录断言指纹'}
+      />
     </div>
   )
 }

@@ -106,7 +106,7 @@ function ProjectApp({ pid }: { pid: string }) {
       projects={projects.data ?? []}
       board={board.data}
       boardState={board}
-      loadError={projects.error || board.error}
+      loadError={projects.error}
       onRefresh={() => {
         projects.reload()
         board.reload()

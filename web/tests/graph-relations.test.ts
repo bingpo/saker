@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildGraph, edgeKindLabel } from '../src/graph/model.ts'
+import { graphRelations } from '../src/graph/relations.ts'
 import type { Fact, Goal, Intent } from '../src/lib/types.ts'
 
 function fact(id: string, over: Partial<Fact> = {}): Fact {
@@ -56,6 +57,22 @@ test('a hard prerequisite and a reference are drawn as different relations', () 
   // Both edges point at the direction, so both can open its panel.
   assert.equal(hard[0].intent?.id, 'in_task')
   assert.equal(ref?.intent?.id, 'in_task')
+})
+
+test('inspector relation groups keep prerequisites, results and references separate', () => {
+  const graph = buildGraph(
+    [fact('f_hard'), fact('f_ref'), fact('f_result', { intent_id: 'in_task' })],
+    [intent({ from_fact_ids: ['f_hard'] }), intent({ id: 'in_no_result', from_fact_ids: ['f_result'] })],
+    [], undefined, [], '', [],
+    [{ source: 'fact:f_ref', target: 'intent:in_task', kind: 'reference' }],
+  )
+  const labels = (id: string, visible?: (id: string) => boolean) => Object.fromEntries(
+    graphRelations(graph, id, visible).map(group => [group.label, group.nodes.map(node => node.id)]),
+  )
+  assert.deepEqual(labels('s:in_task'), { 上游前提: ['f:f_hard'], 下游结果: ['f:f_result'], 引用: ['f:f_ref'] })
+  assert.deepEqual(labels('f:f_result'), { 来源意图: ['s:in_task'], 后续意图: ['s:in_no_result'] })
+  assert.deepEqual(labels('s:in_no_result'), { 上游前提: ['f:f_result'] }, 'an empty output slot is not a result')
+  assert.deepEqual(labels('s:in_task', id => id !== 'f:f_result'), { 上游前提: ['f:f_hard'], 引用: ['f:f_ref'] })
 })
 
 

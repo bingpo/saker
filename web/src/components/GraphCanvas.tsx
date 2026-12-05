@@ -85,6 +85,7 @@ interface Props {
   matches: Set<string> | null
   /** The hit the search list is on: painted with a stronger, doubled ring. */
   activeMatch?: string | null
+  relationLabels?: ReadonlySet<string>
   /** Show every intent label, not just the focused/running ones. */
   showLabels: boolean
   /** Force map or left-to-right penetration layers. */
@@ -172,7 +173,7 @@ const NO_DRAG: DragState = { mode: null, sx: 0, sy: 0, cx: 0, cy: 0, moved: fals
  * so the frame loop always paints the current selection.
  */
 export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas(
-  { model, palette, selected, matches, activeMatch = null, showLabels, layout, pathMode = false, cameraKey, ready = true, timeGate, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
+  { model, palette, selected, matches, activeMatch = null, relationLabels, showLabels, layout, pathMode = false, cameraKey, ready = true, timeGate, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
   ref,
 ) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
@@ -259,8 +260,8 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   const appliedPath = useRef(pathMode)
   const fullCamera = useRef<Camera | null>(null)
   const manualPositions = pathMode ? pathManualRef : manualRef
-  const stateRef = useRef({ palette, selected, matches, activeMatch, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim })
-  stateRef.current = { palette, selected, matches, activeMatch, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim }
+  const stateRef = useRef({ palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim })
+  stateRef.current = { palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim }
   // The 发起边 drawing switch filters sim.edges (so paint AND hit-testing agree),
   // but the unfiltered model is the source of truth when it is toggled back on.
   const modelRef = useRef(model)
@@ -597,7 +598,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     // on a settled canvas.
     if (focusFadeUntilRef.current > performance.now()) start()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [palette, selected, matches, activeMatch, showLabels, showHelpers, hoverPreview, rightInset, leftInset, coldDim])
+  }, [palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, hoverPreview, rightInset, leftInset, coldDim])
 
   // Several scrub events can arrive before a screen refresh. Paint the latest
   // cutoff once; an already-running canvas loop will pick it up on its own.
@@ -838,6 +839,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
       hovered: hoverRef.current,
       matches: state.matches,
       activeMatch: state.activeMatch,
+      relationLabels: state.relationLabels,
       focus,
       near: display?.near ?? null,
       chainEdges: display?.edges ?? null,

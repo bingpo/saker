@@ -58,7 +58,7 @@ export function freshnessOf(state: FreshnessState, intervalMs: number, now = Dat
   if (age > intervalMs * STALE_PERIODS) {
     return {
       tone: 'stale',
-      label: `数据已 ${aged(age)} 未更新`,
+      label: `已 ${aged(age)} 未更新 · 上次成功 ${clock(state.updatedAt)}`,
       detail: `页面可能处于后台，或刷新已暂停；最后一次成功在 ${clock(state.updatedAt)}。`,
     }
   }

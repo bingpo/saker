@@ -118,8 +118,10 @@ const PAGES = {
   overview: { route: '/p/fixture/?view=overview', expected: '项目状态', name: 'overview.png', height: 900 },
   state: { route: '/p/fixture/?view=state', expected: '核对账户访问边界', name: 'state.png', height: 900 },
   runs: { route: '/p/fixture/?view=runs', expected: '事件流', name: 'runs.png', height: 900 },
+  'run-failures': { route: '/p/fixture/?view=overview', expected: '失败运行', name: 'run-failures.png', height: 900 },
   messages: { route: '/p/fixture/?view=messages', expected: '事实质量修正已完成', name: 'messages.png', height: 900 },
   graph: { route: '/p/fixture/?view=graph#f:f_a', expected: '事实', name: 'graph-node.png', height: 900 },
+  'graph-relations': { route: '/p/fixture/?view=graph#s:in_gateway', expected: '核对网关路由与鉴权', name: 'graph-relations.png', height: 900 },
   'graph-map': { route: '/p/fixture/?view=graph', expected: '快照已载', name: 'graph-map.png', height: 900 },
   // The brief itself: with --hub its closure is the whole synthetic map, which is
   // the default-main-path case.
@@ -137,6 +139,9 @@ const PAGES = {
   // ids, not hide them in a tooltip.
   'state-blocked': { route: '/p/fixture/?view=state&intent=in_review', expected: '复核访问控制结论', name: 'state-blocked.png', height: 1000 },
   docs: { route: '/p/fixture/?view=docs', expected: '起点', name: 'docs.png', height: 1000 },
+  'evidence-error': { route: '/p/fixture/?view=evidence', expected: '证据列表响应格式异常', name: 'evidence-error.png', height: 900 },
+  evidence: { route: '/p/fixture/?view=evidence', expected: 'audit-summary.txt', name: 'evidence.png', height: 900 },
+  'evidence-preview': { route: '/p/fixture/?view=evidence', expected: 'audit-summary.txt', name: 'evidence-preview.png', height: 900 },
   // The two review-failure shapes: a verdict that said no names its fact, an
   // interrupted review says retry. Neither may borrow the other's wording.
   'state-review-rejected': { route: '/p/fixture/?view=state&intent=in_review_rejected', expected: '复核判定不通过', name: 'state-review-rejected.png', height: 1000 },
@@ -146,12 +151,13 @@ const PAGES = {
   reports: { route: '/p/fixture/?view=reports', expected: '报告列表', name: 'reports.png', height: 1000 },
   // One open report as a record: the trace's way back lands on this URL.
   'report-open': { route: '/p/fixture/?view=reports&report=rep_fixture_1', expected: '报告列表', name: 'report-open.png', height: 1000 },
-  fact: { route: '/p/fixture/?view=graph&fact=f_a', expected: '断言与复核', name: 'fact-trace.png', height: 900 },
+  fact: { route: '/p/fixture/?view=graph&fact=f_a', expected: '断言与核验记录', name: 'fact-trace.png', height: 900 },
   // Same fact, answered without its evidence list (--partial-fact): the panel
   // must say 没读全 instead of crashing on an undefined list.
   'fact-partial': { route: '/p/fixture/?view=graph&fact=f_a', expected: '没读全', name: 'fact-partial.png', height: 900 },
 };
 const selectedPages = pagesArg ? pagesArg.split(',').map((s) => s.trim()).filter(Boolean) : ['settings', 'workers', 'projects'];
+const failureScenario = selectedPages.includes('run-failures');
 for (const id of selectedPages) if (!PAGES[id]) throw Error('unknown --pages entry: ' + id);
 const profileDir = fs.mkdtempSync(path.join(defaultOut, 'gallery-chrome-'));
 const chrome = spawn(process.env.SAKER_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', [
@@ -227,6 +233,19 @@ const fixtureRuns = [
     tokens: 260, started_at: at, ended_at: at, session_id: 'session_verify', purpose: 'verifier',
     warnings: ['示例告警：交接缺少验收条目'] },
 ];
+const fixtureFailedRuns = [
+  { ...fixtureRuns[0], id: 'r_failed_new', status: 'failed', started_at: '2026-11-17T01:00:00Z', ended_at: '2026-11-17T01:03:00Z', exit_reason: '示例运行未收到最终回执' },
+  { ...fixtureRuns[1], id: 'r_failed_old', status: 'failed', started_at: '2026-11-17T08:00:00+08:00', ended_at: '2026-11-17T08:02:00+08:00', exit_reason: '较早的失败原因' },
+];
+const fleetFailure = {
+  ...fixtureRuns[0], id: 'r_fleet_failure', title: '离线示例：报告生成中断', purpose: 'report', status: 'failed',
+  started_at: new Date(Date.now() - 22 * 60_000).toISOString(), ended_at: new Date(Date.now() - 19 * 60_000).toISOString(),
+};
+const fixtureEvidenceText = '离线示例：证据正文可读。\n';
+const fixtureEvidence = {
+  id: 'e_abcdefg', name: 'audit-summary.txt', mime: 'text/plain', size: Buffer.byteLength(fixtureEvidenceText), intent_id: 'in_access', run_id: 'r_access',
+  uri: 'evidence/preserved-123.txt', source_uri: 'captures/audit-summary.txt', created_at: at,
+};
 
 // Facts a direction declared, as GET /api/intents/{id} returns them. Three
 // statuses on purpose (verified / unverified / withdrawn) so the detail's
@@ -272,7 +291,7 @@ const fixtureReportFindings = [
     fact: 'f_a', fact_claim_version: 2, title: '管理端导出权限校验缺失',
     description: '普通成员能够读取管理端导出记录，影响该工作区导出数据的访问控制。',
     reproduction: '两次离线核验均记录了普通成员账户可读取导出记录。',
-    evidence: ['evidence/e_fixture_1-export-log.txt'],
+    evidence: ['evidence/e_abcdefg-export-log.txt'],
     review: { verdict: 'pass', claim_version: 2, at, by: 'operator', notes: '已核对测试账户的角色与记录。' },
     merged: [{ fact: 'f_d', fact_claim_version: 1, evidence: ['evidence/e_fixture_2-role-audit.txt'] }],
   },
@@ -308,7 +327,7 @@ const fixtureInboxPending = {
   authorization: [{ id: 'req_fixture_1', status: 'pending', asset: 'portal.example.test（离线示例）',
     impact: '只影响示例环境的报告页',
     action: '【报告已交付（20:50）】报告已挂到项目报告页，等待复核',
-    created_at: at, updated_at: at }],
+    created_at: '2026-11-15T08:00:00Z', updated_at: at }],
   handoff: [
     { intent_id: 'in_evidence', title: '整理本轮原始证据', status: 'waiting', at: '2026-11-15T08:00:00Z',
       request: { id: 'ow_fixture_1', request: '需要你确认证据目录的保留期' } },
@@ -392,6 +411,8 @@ const fixtureFactOf = (id, title, severity, createdAt = at) => ({
   proof: 'dynamic', claim_version: 1, created_at: createdAt, evidence_ids: [], refs: [], tags: [],
 });
 const fixtureFact = fixtureFactOf('f_a', '示例：网关 OPTIONS 绕过鉴权', 'medium');
+const graphFactBody = '离线示例：此处显示保存的事实正文。\n\n第二段用于核对换行。';
+const graphIntentDescription = '离线示例：此处显示保存的意图说明。';
 // The graph page carries a time axis: synthetic rows are spread over one working
 // hour so the scrubber has somewhere to travel and the reveal is visible in a
 // still capture. Every row is offline sample data.
@@ -412,6 +433,7 @@ const fixtureGraph = {
   snapshot_version: { epoch: 'e_fixture', seq: 1 }, total: 14, has_more: false, next_cursor: '',
   facts: fixtureFacts, goals: [], intents: [
     { id: 'in_gateway', title: '核对网关路由与鉴权', status: 'done', attempts: 1,
+      description: graphIntentDescription,
       created_at: '2026-11-16T09:05:00+08:00', updated_at: '2026-11-16T09:20:00+08:00', node: 'local', notes: [] },
     { id: 'in_export', title: '验证管理端导出权限', status: 'done', attempts: 1,
       created_at: '2026-11-16T09:22:00+08:00', updated_at: '2026-11-16T09:40:00+08:00', node: 'local', notes: [] },
@@ -493,6 +515,16 @@ const fixtureRuntimeTools = {
 
 function api(url) {
   const route = url.pathname.split('/api/')[1];
+  if (route === 'evidence/e_abcdefg') return { __raw: fixtureEvidenceText };
+  if (route === 'runs/r_failed_new/events') {
+    return { events: [
+      { at: fixtureFailedRuns[0].started_at, kind: 'turn_started', text: '示例运行开始。' },
+      { at: fixtureFailedRuns[0].ended_at, kind: 'error', text: '示例日志异常：回执等待已结束。' },
+    ] };
+  }
+  if (route === 'runs/r_access/context') {
+    return { run_id: 'r_access', intent_id: 'in_access', prompt: '离线归档简报', files: [{ name: 'fixture.txt', size: 12 }] };
+  }
   if (route && /^runs\/[^/]+\/events$/.test(route)) {
     return { events: [
       { at: recent, kind: 'tool_result', text: '读取示例账户的授权响应，记录边界字段。' },
@@ -513,7 +545,7 @@ function api(url) {
     // Missing-evidence shape: the panel must name what it could not read.
     if (partialFactArg) return { fact: { ...base, claim_version: 1 }, version: 1 };
     return {
-      fact: { ...base, claim_version: 1, evidence_ids: ['e_fixture_1'] },
+      fact: { ...base, doc: id === 'f_a' ? graphFactBody : base.doc, claim_version: 1, evidence_ids: ['e_fixture_1'] },
       version: 1,
       evidence: [{
         id: 'e_fixture_1', run_id: 'r_access', intent_id: 'in_gateway',
@@ -569,6 +601,11 @@ function api(url) {
   if (route && /^reports\/[^/]+\/file$/.test(route)) {
     const path = url.searchParams.get('path') || '';
     if (path === 'findings.json') return fixtureReportFindings;
+    if (path === 'snapshot.json') return { facts: [
+      { id: 'f_a', claim_version: 2, title: '报告快照中的导出记录观察' },
+      { id: 'f_d', claim_version: 1, title: '报告快照中的账户角色观察' },
+      { id: 'f_b', claim_version: 2, title: '不能替代旧断言的标题' },
+    ] };
     if (path === 'index.md') return { __raw: '# 应用安全评估示例（离线合成）\n\n本报告用于控制台截图，不含真实项目、凭据或运行材料。\n' };
     return { __raw: '' };
   }
@@ -589,9 +626,9 @@ function api(url) {
         decider: { enabled: true, rounds: 3, activity: { phase: 'model', since: recent, detail: '正在核对项目状态' } },
         intents: { total: 4, pending: 1, claimed: 0, running: 1, done: 1, failed: 0, parked: 0 },
         facts: { total: 6, with_evidence: 4, verified: 4 }, evidence: 4,
-        goals: { total: 2, met: 1 }, runs: { total: 1, running: 1, done: 0, failed: 0, canceled: 0 },
+        goals: { total: 2, met: 1 }, runs: { total: 2, running: 1, done: 0, failed: 1, canceled: 0 },
         running: [{ ...fixtureIntents[0], created_at: recent, run_id: run.id }],
-        open: [{ ...fixtureIntents[3], created_at: recent }], recent_runs: [run], tokens: run.tokens,
+        open: [{ ...fixtureIntents[3], created_at: recent }], recent_runs: [run, fleetFailure], tokens: run.tokens,
       };
       const archive = { ...active, id: 'fixture-archive', name: '交接归档示例', decider: { enabled: true, paused: true, rounds: 2 },
         intents: { ...active.intents, pending: 0, running: 0 }, goals: { total: 1, met: 1 },
@@ -600,7 +637,14 @@ function api(url) {
         nodes: [{ id: 'local', running: 1, health: { online: true, checked_at: recent, latency_ms: 3 } }] };
     }
     case 'intents': return { intents: fixtureIntents, total: fixtureIntents.length, has_more: false };
-    case 'runs': return { runs: fixtureRuns };
+    case 'runs': return {
+      runs: [
+        ...fixtureRuns,
+        ...(failureScenario ? fixtureFailedRuns : []),
+        ...(selectedPages.includes('fleet') ? [fleetFailure] : []),
+      ],
+    };
+    case 'evidence': return { evidence: [], total: 0, total_bytes: 0 };
     case 'goals': return { goals: twoGoalsArg ? [
       { id: 'g_current', statement: '拿到至少一个可复现的控制点，并留下可复核的证据', met: false, created_at: at,
         start: '已有授权清单与只读账号', revision: 3 },
@@ -707,6 +751,7 @@ function api(url) {
         { id: 's_2', title: '补齐证据目录', ready: false, blocked_on: ['f_2'], last_declared: 0 },
       ],
       handoff_warnings: [] };
+      if (failureScenario) board.runs = { ...board.runs, total: fixtureRuns.length + fixtureFailedRuns.length, failed: fixtureFailedRuns.length };
       if (realCountsArg) {
         board.runs = { ...board.runs, total: 341, failed: 9, running: 0 };
         board.intents = { ...board.intents, total: 57, pending: 7, held: 1, parked: 6, running: 0, waiting: 0 };
@@ -764,6 +809,11 @@ function api(url) {
       ws.send(JSON.stringify({ id, method, params }));
     });
     const exportRequests = [];
+    let incompleteEvidence = false;
+    let contextReads = 0;
+    let holdIntentFacts = false;
+    let showEvidence = false;
+    const failedReads = new Set();
     ws.addEventListener('message', async event => {
       const msg = JSON.parse(event.data);
       if (msg.id) { const p = pending.get(msg.id); if (p) { pending.delete(msg.id); msg.error ? p.reject(Error(JSON.stringify(msg.error))) : p.resolve(msg.result); } return; }
@@ -772,7 +822,7 @@ function api(url) {
       const { requestId, request } = msg.params;
       const url = new URL(request.url);
       try {
-        let body, type = 'application/json';
+        let body, type = 'application/json', responseCode = 200;
         if (url.pathname.startsWith('/static/')) {
           const file = path.resolve(web, url.pathname.slice('/static/'.length));
           assert.ok(file.startsWith(web + path.sep));
@@ -820,7 +870,19 @@ function api(url) {
             return;
           }
           assert.equal(request.method, 'GET', 'gallery may only read fixture APIs');
-          const payload = api(url);
+          if (url.pathname.endsWith('/api/runs/r_access/context')) contextReads++;
+          if (holdIntentFacts && url.pathname.endsWith('/api/intents/in_evidence')) await pause(600);
+          // A 200 without the evidence array used to crash the whole console.
+          const partial = incompleteEvidence && url.pathname.endsWith('/api/evidence');
+          if (partial) incompleteEvidence = false;
+          let payload = partial ? { total: 0, total_bytes: 0 } : api(url);
+          if (showEvidence && url.pathname.endsWith('/api/evidence')) {
+            payload = { evidence: [fixtureEvidence], total: 1, total_bytes: fixtureEvidence.size };
+          }
+          if (failedReads.has(url.pathname)) {
+            responseCode = 503;
+            payload = { error: '离线示例读取中断' };
+          }
           if (payload && typeof payload.__raw === 'string') {
             body = Buffer.from(payload.__raw);
             type = 'text/plain; charset=utf-8';
@@ -828,7 +890,7 @@ function api(url) {
             body = Buffer.from(JSON.stringify(payload));
           }
         } else { body = fs.readFileSync(path.join(web, 'index.html')); type = 'text/html'; }
-        await call('Fetch.fulfillRequest', { requestId, responseCode: 200,
+        await call('Fetch.fulfillRequest', { requestId, responseCode,
           responseHeaders: [{ name: 'Content-Type', value: type }], body: body.toString('base64') });
       } catch (error) {
         errors.push(error.message);
@@ -868,9 +930,18 @@ function api(url) {
       await evaluate(`${get}.button.click()`);
       assert.deepEqual(await current(), initial, label + ' closes');
     }
+    async function waitFor(expression, message, attempts = 100) {
+      for (let i = 0; i < attempts; i++) {
+        if (await evaluate(expression)) return;
+        await pause(50);
+      }
+      assert.fail(message);
+    }
     const captured = [];
     for (const id of selectedPages) {
       const page = PAGES[id];
+      incompleteEvidence = id === 'evidence-error';
+      showEvidence = id === 'evidence' || id === 'evidence-preview';
       let fullCanvas = '';
       const width = viewportArg ? viewportWidth : 1440;
       const height = viewportArg ? viewportHeight : page.height;
@@ -883,6 +954,88 @@ function api(url) {
       }
       assert.ok(ready, page.route + ' did not render');
       await pause(250);
+      if (id === 'evidence-preview') {
+        await evaluate(`document.querySelector('button[title="预览 audit-summary.txt"]').click()`);
+        await waitFor(`document.querySelector('[role="dialog"] pre')?.textContent.includes('离线示例：证据正文可读')`, 'evidence can still be read in the shared preview');
+        assert.ok(await evaluate(`(() => {
+          const dialog = document.querySelector('[role="dialog"]');
+          const body = dialog.querySelector('pre');
+          const source = dialog.querySelector('[aria-label="证据来源"]');
+          return !!dialog.querySelector('a[download="audit-summary.txt"]')
+            && !!(body.compareDocumentPosition(source) & Node.DOCUMENT_POSITION_FOLLOWING)
+            && source.textContent.includes('evidence/preserved-123.txt');
+        })()`), 'the file remains downloadable and metadata follows the preview body');
+      }
+      if (id === 'graph-relations' && width >= 1024 && !hubArg) {
+        await waitFor(`document.querySelector('[data-testid="graph-node-relations"]')?.innerText.includes('下游结果')
+          && document.querySelector('[data-testid="graph-node-relations"]').innerText.includes('上游前提')`, 'the selected intent shows both sides of its relation');
+        await waitFor(`document.body.innerText.includes(${JSON.stringify(graphIntentDescription)})`, 'the intent description remains visible alongside its relations');
+      }
+      if (id === 'fleet' && width >= 1024) {
+        await waitFor(`document.querySelector('[aria-label="时间窗内的失败运行"]')?.innerText.includes('离线示例：报告生成中断')`, 'recent failures appear alongside the timeline');
+        assert.ok(await evaluate(`document.querySelector('[data-testid="fleet-timeline-panel"]').getBoundingClientRect().top
+          < document.querySelector('#fleet-project-activity').getBoundingClientRect().top`), 'the timeline precedes the project cards');
+      }
+      if (id === 'run-failures') {
+        const boardPill = '[data-testid="overview-status"] [data-testid="freshness-pill"]';
+        const inboxPill = '[data-testid="overview-pending"] [data-testid="freshness-pill"]';
+        const eventPill = 'main [data-testid="freshness-pill"]';
+        const pill = selector => `document.querySelector(${JSON.stringify(selector)})`;
+        const live = selector => `${pill(selector)}?.dataset.tone === 'live'`;
+        const lost = selector => `${pill(selector)}?.dataset.tone === 'lost' && ${pill(selector)}.innerText.includes('上次成功')`;
+        const click = label => evaluate(`[...document.querySelectorAll('main button')].find(el => el.textContent.trim() === ${JSON.stringify(label)}).click()`);
+        await waitFor(`${live(boardPill)} && ${live(inboxPill)}`, 'the overview reads both sources');
+        failedReads.add('/p/fixture/api/board');
+        failedReads.add('/p/fixture/api/operator-inbox');
+        await waitFor(`${lost(boardPill)} && ${lost(inboxPill)}`, 'each failed poll shows its own last successful time', 180);
+        assert.ok(await evaluate(`document.querySelector('[data-testid="overview-failed-runs"]').textContent.includes('2')
+          && document.querySelector('[data-testid="overview-pending"]').innerText.includes('显示上次读到的结果')`),
+          'the overview retains its cached counts and inbox');
+        failedReads.clear();
+        await click('重试指标');
+        await click('重试待办');
+        await waitFor(`${live(boardPill)} && ${live(inboxPill)}`, 'the overview retries both sources successfully');
+
+        // The newest failure shares a group with a newer live run. A saved
+        // search on the normal run list must also leave this shortcut usable.
+        await evaluate(`(() => {
+          const key = 'saker.viewMemory.v1';
+          const memory = JSON.parse(sessionStorage.getItem(key) || '{}');
+          memory['draft:/p/fixture/'] = { ...memory['draft:/p/fixture/'], 'runs.search': '旧筛选无匹配结果' };
+          sessionStorage.setItem(key, JSON.stringify(memory));
+          document.querySelector('[data-testid="overview-failed-runs"]').click();
+        })()`);
+        await waitFor(`new URLSearchParams(location.search).get('run_status') === 'failed'
+          && document.querySelector('[data-testid="run-failure-summary"]')?.innerText.includes('示例运行未收到最终回执')
+          && document.querySelector('main button[aria-pressed="true"]')?.textContent.includes('仅失败')`,
+          'the shortcut selects the latest failed attempt instead of its newer live retry');
+        await waitFor(`document.querySelector('[data-testid="run-failure-summary"]')?.innerText.includes('示例日志异常') && ${live(eventPill)}`, 'the related event loads with the journal timestamp');
+        await evaluate(`document.querySelector('[data-testid="run-failure-summary"] button').click()`);
+        await waitFor(`!!document.querySelector('[data-event-index="1"]') && document.body.innerText.includes('已定位异常事件 #2')`, 'opening an exception reveals the journal row');
+
+        failedReads.add('/p/fixture/api/runs/r_failed_new/events');
+        await waitFor(lost(eventPill), 'the journal shows when it last loaded successfully');
+        assert.ok(await evaluate(`document.body.innerText.includes('日志更新失败，显示上次读到的记录') && !!document.querySelector('[data-event-index="1"]')`),
+          'the selected journal stays visible after a failed update');
+        failedReads.clear();
+        await click('重试日志');
+        await waitFor(live(eventPill), 'journal recovery updates the badge');
+      }
+      if (id === 'report-open') {
+        await waitFor(`document.querySelector('a[href="?view=graph&fact=f_a"]')?.innerText.includes('报告快照中的导出记录观察')`,
+          'the citation displays the title of the matching assertion');
+        assert.ok(await evaluate(`!document.body.innerText.includes('不能替代旧断言的标题')
+          && [...document.querySelectorAll('a')].some(a => a.innerText.trim() === 'export-log.txt' && a.href.includes('e_abcdefg-export-log.txt'))`),
+          'the report keeps a version-mismatched title out and shows the original filename');
+      }
+      if (id === 'evidence') {
+        assert.ok(await evaluate(`(() => {
+          const row = document.querySelector('[aria-label="证据文件"] li');
+          return row.querySelector('button').querySelector('span span').textContent === 'audit-summary.txt'
+            && row.textContent.includes('captures/audit-summary.txt')
+            && row.querySelector('a[download="audit-summary.txt"]')?.href.includes('/api/evidence/e_abcdefg?download=1');
+        })()`), 'the filename is the preview label and source location does not replace the ledger download address');
+      }
       // Optional interaction before the shot (open a report preview / a details
       // block). Asserted, so a renamed control fails the run instead of quietly
       // capturing the collapsed page.
@@ -1203,10 +1356,55 @@ function api(url) {
       const name = page.name.replace(/\.png$/, suffix + '.png');
       const shot = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
       const png = Buffer.from(shot.data, 'base64');
-      assert.ok(png.length > 15000);
+      // The narrow evidence sheet is mostly blank around a one-line fixture.
+      // Its filename, decoded content and source are asserted before capture.
+      assert.ok(png.length > (id === 'evidence-preview' ? 8000 : 15000), `unexpectedly small screenshot of ${id}`);
       fs.writeFileSync(path.join(out, name), png);
       captured.push({ page: id, file: path.relative(root, path.join(out, name)), width, height, theme: themeArg || 'default', bytes: png.length });
-      if ((id === 'projects' || id === 'overview') && !themeArg && !clickArg) {
+      if (id === 'fleet' && width >= 1024 && !clickArg) {
+        await evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === '只看在跑').click()`);
+        await waitFor(`!document.querySelector('[aria-label="时间窗内的失败运行"]')
+          && !document.querySelector('[data-testid="fleet-timeline-panel"] button[aria-label*="报告生成中断"]')`, 'the live filter also applies to the timeline');
+        await evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === '只看在跑').click()`);
+        await evaluate(`document.querySelector('[aria-label="时间窗内的失败运行"] button').click()`);
+        await waitFor(`location.pathname === '/p/fixture/' && new URLSearchParams(location.search).get('run') === 'r_fleet_failure'`, 'the failure rail opens the exact runtime record');
+      }
+      if (id === 'graph-relations' && width >= 1024 && !hubArg && !clickArg) {
+        await evaluate(`[...document.querySelectorAll('[data-testid="graph-node-relations"] button')].find(button => button.textContent.includes('OPTIONS')).click()`);
+        await waitFor(`decodeURIComponent(location.hash) === '#f:f_a'
+          && document.querySelector('[data-testid="graph-node-relations"]')?.innerText.includes('后续意图')`,
+          'the relation opens the exact upstream fact and exposes its consuming intent');
+        // A relation click opens the full saved body as well as the fact summary.
+        // The added relation list must sit below the body in the inspector.
+        await waitFor(`(() => {
+          const body = [...document.querySelectorAll('pre')].find(pre => pre.textContent === ${JSON.stringify(graphFactBody)});
+          const relations = document.querySelector('[data-testid="graph-node-relations"]');
+          return body?.getBoundingClientRect().height > 0
+            && !!relations && !!(body.compareDocumentPosition(relations) & Node.DOCUMENT_POSITION_FOLLOWING);
+        })()`, 'the clicked fact shows the full saved body before its relations');
+      }
+      if (id === 'graph' && width >= 1024 && !hubArg && !clickArg && !exportGraphArg && !chainArg && !partialFactArg && !searchArg && !timelineArg) {
+        await waitFor(`Boolean(document.querySelector('#graph-node-evidence'))`, 'the selected fact contains its evidence');
+        await evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.includes('查看原件')).click()`);
+        assert.ok(await evaluate(`document.activeElement.id === 'graph-node-evidence'
+          && document.activeElement.textContent.includes('response-sample.txt')`), 'the fact header focuses its available original evidence');
+      }
+      if (id === 'overview' && !clickArg && !twoGoalsArg && !realCountsArg && !appendGoalArg) {
+        // The metric used to be static and scroll left the reasons below the fold.
+        assert.ok(await evaluate(`(() => {
+          document.querySelector('a[href="#overview-first-blocker"]').click();
+          return document.activeElement.id === 'overview-first-blocker' && document.activeElement.innerText.includes('复核访问控制结论');
+        })()`), 'the issue metric focuses the first affected intent');
+        assert.ok(await evaluate(`document.querySelector('[data-testid="overview-goal-receipt-stale"]').innerText.includes('曾验收通过 · 依据已变更')`),
+          'the goal shows its historical outcome and changed premise together');
+        assert.ok(await evaluate(`(() => {
+          document.querySelector('button[aria-label="查看变更事实 f_2"]').click();
+          return new URLSearchParams(location.search).get('fact') === 'f_2';
+        })()`), 'the changed fact link uses its record address');
+        await call('Page.navigate', { url: 'http://saker.test' + page.route });
+        await waitFor(`Boolean(document.querySelector('[data-testid="overview-pending"]'))`, 'overview reloads after fact navigation');
+      }
+      if ((id === 'projects' || (id === 'overview' && !pendingArg)) && !themeArg && !clickArg) {
         // The project footer used to expose every action at once. Verify the
         // compact menu with real pointer input, including inside the mobile drawer.
         const projectRail = id === 'overview';
@@ -1305,6 +1503,63 @@ function api(url) {
         }
         assert.deepEqual(errors, []);
       }
+      if (id === 'access-auth' && !clickArg) {
+        // This request is older than the visible preview. The return link has
+        // to expand the hidden rows and focus the exact authorization request.
+        assert.ok(await evaluate(`(() => {
+          const button = [...document.querySelectorAll('button')].find(el => el.textContent.includes('去概览收件箱处理'));
+          if (!button) return false;
+          button.click();
+          return new URLSearchParams(location.search).get('request') === 'req_fixture_1';
+        })()`), 'the overview link carries the request ID');
+        await waitFor(`document.activeElement?.dataset.testid === 'focused-inbox-request'
+          && document.activeElement.innerText.includes('报告已交付')
+          && document.activeElement.innerText.includes('标记已处理')
+          && !!document.querySelector('[data-testid="operator-inbox"] button[aria-expanded="true"]')`,
+          'the matching hidden request is expanded and focused');
+        await call('Page.navigate', { url: 'http://saker.test/p/fixture/?view=overview&request=req_fixture_old_1' });
+        await waitFor(`document.activeElement?.dataset.testid === 'overview-pending'
+          && document.activeElement.innerText.includes('授权请求已驳回 req_fixture_old_1')
+          && !document.querySelector('[data-testid="focused-inbox-request"]')`,
+          'a closed request is identified without selecting another pending request');
+      }
+      if (id === 'state' && !clickArg) {
+        const readsBefore = contextReads;
+        // A slow response on selection used to leave the previous intent's
+        // facts under the new title. Delay just the second intent's ledger read.
+        await waitFor(`!!document.querySelector('[data-testid="intent-fact-f_acc_1"]')`, 'first intent facts are present');
+        holdIntentFacts = true;
+        await evaluate(`document.querySelector('[data-testid="intent-tab-in_evidence"]').click()`);
+        await waitFor(`document.querySelector('[data-testid="exec-detail"]').dataset.intentId === 'in_evidence'`, 'selection switched intent');
+        assert.ok(await evaluate(`!document.querySelector('[data-testid="intent-fact-f_acc_1"]')`), 'prior facts are retired while the next intent loads');
+        holdIntentFacts = false;
+        await evaluate(`document.querySelector('[data-testid="intent-tab-in_access"]').click()`);
+        await waitFor(`document.querySelector('[data-testid="exec-detail"]').dataset.intentId === 'in_access'`, 'first intent is selected again');
+        assert.ok(await evaluate(`(() => {
+          const link = document.querySelector('[data-testid="intent-latest-run-link"]');
+          if (!link || document.querySelector('[data-testid="exec-detail"]').innerText.includes('事件流')) return false;
+          link.click();
+          return new URLSearchParams(location.search).get('run') === 'r_access';
+        })()`), 'the intent links to its latest run without a second event viewer');
+        await waitFor(`Boolean([...document.querySelectorAll('summary')].find(el => el.textContent.includes('运行配置与证据')))`, 'run record opens');
+        assert.equal(contextReads, readsBefore, 'opening the run does not load the shared directory');
+        await evaluate(`(() => {
+          [...document.querySelectorAll('summary')].find(el => el.textContent.includes('运行配置与证据')).parentElement.open = true;
+          [...document.querySelectorAll('summary')].find(el => el.textContent.includes('派发输入与意图目录')).parentElement.open = true;
+        })()`);
+        await waitFor(`document.body.innerText.includes('离线归档简报') && document.body.innerText.includes('fixture.txt')`, 'run configuration can still open the directory');
+      }
+      if (id === 'evidence-error' && !clickArg) {
+        assert.ok(await evaluate(`(() => {
+          const alert = document.querySelector('main [role="alert"]');
+          const retry = alert?.querySelector('button');
+          if (!retry || document.body.innerText.includes('没有符合条件的证据')) return false;
+          retry.click();
+          return true;
+        })()`), 'malformed evidence shows a retry on the current page');
+        await waitFor(`document.body.innerText.includes('没有符合条件的证据')
+          && !document.body.innerText.includes('证据列表响应格式异常')`, 'valid empty evidence is shown after retry');
+      }
       if (exportGraphArg && id === 'graph') {
         // The original download link gave no feedback on HTTP errors and did
         // not distinguish a full export from the filtered canvas in the UI.
@@ -1342,6 +1597,7 @@ function api(url) {
       if (id === 'overview' && pendingArg && !realCountsArg && !clickArg) {
         // Three newer rows used to fill the preview and hide both handoffs.
         // Open the second request to catch navigation to the list or the wrong item.
+        await waitFor(`Boolean(document.querySelector('[data-testid="operator-inbox"] button[aria-expanded="false"]'))`, 'the pending preview loaded');
         assert.ok(await evaluate(`(() => {
           const inbox = document.querySelector('[data-testid="overview-pending"]');
           const toggle = inbox.querySelector('button[aria-expanded="false"]');

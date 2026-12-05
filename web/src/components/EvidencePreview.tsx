@@ -35,9 +35,8 @@ import { fmtBytes, fmtTime, shortID } from '@/lib/format'
  * viewer, and inline HTML evidence shows as source — a preview must not execute
  * the target's script in the console origin.
  *
- * Layout: a fixed header (name / uri / type · size · time, size and time in
- * mono) over a body that owns the scroll, so the file identity never scrolls
- * away from the content it labels.
+ * The fixed header identifies the file. The scrollable body sits between the
+ * header and the source metadata.
  */
 export function EvidencePreview({
   file,
@@ -144,10 +143,10 @@ function PreviewBody({ file }: { file: PreviewFile }) {
 
   return (
     <>
-      <SheetHeader className="shrink-0 space-y-2 border-b border-hairline px-5 py-4 pr-12 text-left">
+      <SheetHeader className="saker-detail-header shrink-0 space-y-2 border-b border-hairline px-5 py-4 pr-12 text-left">
         <div className="saker-eyebrow">证据预览</div>
         <div className="flex items-start gap-3">
-          <SheetTitle className="saker-break min-w-0 flex-1 font-mono text-[15px] leading-6 text-ink">
+          <SheetTitle className="saker-reading-title saker-break min-w-0 flex-1 text-[15px] leading-6 text-ink">
             {file.name}
           </SheetTitle>
           <Button asChild size="xs" variant="outline" className="shrink-0">
@@ -156,43 +155,6 @@ function PreviewBody({ file }: { file: PreviewFile }) {
             </a>
           </Button>
         </div>
-        <div className="saker-break font-mono text-[11px] leading-4 text-ink-3">{file.uri}</div>
-        <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] leading-4 text-ink-3">
-          <div className="flex items-center gap-1">
-            <dt className="sr-only">类型</dt>
-            <dd className="saker-break">{mime || '未知类型'}</dd>
-          </div>
-          {size !== undefined && (
-            <div className="flex items-center gap-1">
-              <dt className="sr-only">大小</dt>
-              <dd className="saker-nums">{fmtBytes(size)}</dd>
-            </div>
-          )}
-          {file.createdAt && (
-            <div className="flex items-center gap-1">
-              <dt className="sr-only">时间</dt>
-              <dd className="saker-nums">{fmtTime(file.createdAt)}</dd>
-            </div>
-          )}
-          {file.intentID && (
-            <div className="flex items-center gap-1">
-              <dt>意图</dt>
-              <dd className="truncate">{shortID(file.intentID)}</dd>
-            </div>
-          )}
-          {file.runID && (
-            <div className="flex items-center gap-1">
-              <dt>run</dt>
-              <dd className="truncate">{shortID(file.runID)}</dd>
-            </div>
-          )}
-          {integrity && (
-            <div className="flex items-center gap-1">
-              <dt>原件保全</dt>
-              <dd>{integrity}</dd>
-            </div>
-          )}
-        </dl>
       </SheetHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-4">
@@ -236,7 +198,7 @@ function PreviewBody({ file }: { file: PreviewFile }) {
           <iframe
             title={file.name || file.uri}
             src={file.contentURL}
-            className="saker-inset h-full min-h-[60vh] w-full rounded-lg"
+            className="saker-inset min-h-0 w-full flex-1 rounded-lg"
           />
         )}
 
@@ -249,12 +211,51 @@ function PreviewBody({ file }: { file: PreviewFile }) {
               </Callout>
             )}
             <ScrollArea className="saker-inset min-h-0 flex-1 rounded-lg">
-              <pre className="saker-mono saker-break whitespace-pre-wrap p-3 text-[12px] leading-relaxed text-ink-2">
+              <pre className="saker-mono saker-break whitespace-pre-wrap p-3 text-[12px] leading-relaxed text-ink-2 lg:text-[13px]">
                 {preview.text || '（空文件）'}
               </pre>
             </ScrollArea>
           </>
         )}
+      </div>
+      <div role="group" aria-label="证据来源" className="saker-detail-footer shrink-0 space-y-1.5 border-t border-hairline px-5 py-2.5">
+        <div className="saker-break font-mono text-[11px] leading-4 text-ink-3">{file.uri}</div>
+        <dl className="saker-reading-meta flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] leading-4 text-ink-3">
+          <div className="flex items-center gap-1">
+            <dt className="sr-only">类型</dt>
+            <dd className="saker-break">{mime || '未知类型'}</dd>
+          </div>
+          {size !== undefined && (
+            <div className="flex items-center gap-1">
+              <dt className="sr-only">大小</dt>
+              <dd className="saker-nums">{size === 0 ? '0 B' : fmtBytes(size)}</dd>
+            </div>
+          )}
+          {file.createdAt && (
+            <div className="flex items-center gap-1">
+              <dt className="sr-only">时间</dt>
+              <dd className="saker-nums">{fmtTime(file.createdAt)}</dd>
+            </div>
+          )}
+          {file.intentID && (
+            <div className="flex items-center gap-1">
+              <dt>意图</dt>
+              <dd className="truncate">{shortID(file.intentID)}</dd>
+            </div>
+          )}
+          {file.runID && (
+            <div className="flex items-center gap-1">
+              <dt>运行</dt>
+              <dd className="truncate">{shortID(file.runID)}</dd>
+            </div>
+          )}
+          {integrity && (
+            <div className="flex items-center gap-1">
+              <dt>原件保全</dt>
+              <dd>{integrity}</dd>
+            </div>
+          )}
+        </dl>
       </div>
     </>
   )

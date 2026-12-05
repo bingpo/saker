@@ -36,7 +36,7 @@ test('the pages that used to poll receive the shell state as props', async () =>
   const shell = await read('views/GraphView.tsx')
   // Forwarding, not copying: the same AsyncState object reaches every page.
   assert.match(shell, /<Overview[\s\S]{0,400}?inbox=\{inbox\}/)
-  assert.match(shell, /<Access inbox=\{inbox\} \/>/)
+  assert.match(shell, /<Access inbox=\{inbox\}/)
   assert.match(shell, /<StateCenter[\s\S]{0,400}?boardState=\{boardState\}/)
   // 通信 is a merged group now: the shell forwards the board to the container,
   // which forwards the same state to the conversation tab.

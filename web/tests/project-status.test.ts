@@ -71,7 +71,7 @@ test('blocked directions are counted from the frontier, not from the intent tota
   )!
   assert.equal(s.directionsBlocked, 1)
   assert.equal(s.directionsPending, 2)
-  assert.match(s.nextStep, /1 个意图被前提挡住/)
+  assert.match(s.nextStep, /1 个意图的前提需要核对/)
 })
 
 test('stopped directions are not counted as waiting to be dispatched', () => {
@@ -125,7 +125,7 @@ test('a stopped pending intent without a blocked premise is not reported as bloc
     }),
   )!
   assert.equal(s.directionsBlocked, 1)
-  assert.match(s.nextStep, /1 个意图被前提挡住/)
+  assert.match(s.nextStep, /1 个意图的前提需要核对/)
 })
 
 test('a quiet engagement says so instead of claiming progress', () => {

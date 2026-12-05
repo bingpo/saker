@@ -93,9 +93,9 @@ export function VulnLibraryQuarantineNotice({ quarantine }: { quarantine?: VulnL
 
 function ProjectMetric({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
-    <div className="min-w-0 px-2 py-2.5 text-center" title={title}>
+    <div className="min-w-0 px-2 py-2.5 text-center lg:flex lg:items-baseline lg:gap-1.5 lg:px-0 lg:py-0 lg:text-left" title={title}>
       <dt className="text-[12px] leading-4 text-ink-2">{label}</dt>
-      <dd className="saker-nums mt-1 truncate font-mono text-[15px] font-semibold leading-5 text-ink">{value}</dd>
+      <dd className="saker-nums mt-1 truncate font-mono text-[15px] font-semibold leading-5 text-ink lg:mt-0 lg:font-sans lg:text-[13px]">{value}</dd>
     </div>
   )
 }
@@ -245,9 +245,9 @@ export function Projects({
           {loading ? '读取项目中' : refreshing ? '刷新项目中' : query ? `找到 ${fmtInt(visibleProjects.length)} 个项目` : `共 ${fmtInt(projects.length)} 个项目`}
         </span>
         {projects.length > 0 && (
-          <section aria-label="项目统计" className="saker-metric-grid saker-metric-cards grid-cols-3">
+          <section aria-label="项目统计" className="saker-metric-grid saker-metric-cards saker-inline-metrics grid-cols-3">
             <StatTile size="lg" label="项目总数" value={fmtInt(projects.length)} icon={<FolderKanban aria-hidden="true" className="size-3.5" />} />
-            <StatTile size="lg" label="活跃项目" value={fmtInt(activeProjects)} icon={<Activity aria-hidden="true" className="size-3.5" />} />
+            <StatTile size="lg" label="有运行的项目" value={fmtInt(activeProjects)} icon={<Activity aria-hidden="true" className="size-3.5" />} />
             <StatTile size="lg" label="正在运行" value={fmtInt(running)} tone={running > 0 ? 'success' : 'default'} icon={<Play aria-hidden="true" className="size-3.5" />} />
           </section>
         )}
@@ -306,24 +306,26 @@ export function Projects({
                       index >= 8 && '[contain-intrinsic-size:auto_13rem] [content-visibility:auto]',
                     )}
                   >
-                    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2 sm:gap-x-3">
+                    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-2 sm:gap-x-3">
                       <span className="saker-project-emblem grid size-9 place-items-center rounded-lg text-primary sm:size-10" aria-hidden="true">
                         <FolderKanban className="size-[18px]" />
                       </span>
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <h3 className="saker-break line-clamp-2 text-[16px] font-semibold leading-6 text-ink" title={p.name}>{p.name}</h3>
-                        {open && <Badge variant="primary" size="sm" className="shrink-0">当前</Badge>}
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="saker-reading-title saker-break line-clamp-2 text-[16px] font-semibold leading-6 text-ink" title={p.name}>{p.name}</h3>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {open && <Badge variant="primary" size="sm">当前</Badge>}
+                          <StatusIndicator status={p.running > 0 ? 'running' : 'idle'} label={p.running > 0 ? `${fmtInt(p.running)} 在跑` : '无运行'} compact />
+                        </div>
                       </div>
-                      <StatusIndicator
-                        status={p.running > 0 ? 'running' : 'idle'}
-                        label={p.running > 0 ? `${fmtInt(p.running)} 在跑` : '无运行'}
-                        compact
-                        className="justify-self-end rounded-full px-2 py-0.5"
-                      />
-                      <p className="saker-break col-span-full line-clamp-2 text-caption text-ink-2" title={p.scope}>{p.scope || '未指定授权边界'}</p>
+                      {!open && (
+                        <Button size="sm" variant="outline" className="gap-1.5" aria-label={`打开项目「${p.name}」`} onClick={() => gotoProject(p.id)}>
+                          打开 <ArrowUpRight aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      )}
+                      <p className="saker-reading-copy saker-break col-span-full line-clamp-2 text-caption text-ink-2" title={p.scope}>{p.scope || '未指定授权边界'}</p>
                     </div>
 
-                    <dl className="saker-inset mt-auto grid grid-cols-4 divide-x divide-hairline overflow-hidden rounded-lg">
+                    <dl className="saker-inset mt-auto grid grid-cols-4 divide-x divide-hairline overflow-hidden rounded-lg lg:flex lg:flex-wrap lg:gap-x-4 lg:gap-y-1 lg:divide-x-0 lg:rounded-none lg:border-0 lg:border-t lg:border-hairline lg:pt-3 lg:[background:none]">
                       <ProjectMetric label="意图" value={fmtInt(p.intents)} />
                       <ProjectMetric label="事实" value={fmtInt(p.facts)} />
                       <ProjectMetric label="证据" value={fmtInt(p.evidence)} />
@@ -369,11 +371,6 @@ export function Projects({
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
-                        {!open && (
-                          <Button size="sm" variant="secondary" className="ml-1 gap-1.5" aria-label={`打开项目「${p.name}」`} onClick={() => gotoProject(p.id)}>
-                            打开 <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
                       </div>
                     </div>
                   </li>

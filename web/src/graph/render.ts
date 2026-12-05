@@ -83,6 +83,7 @@ export interface PaintOptions {
   matches: Set<string> | null
   /** The search row the list is on: a doubled ring, distinct from a plain match. */
   activeMatch?: string | null
+  relationLabels?: ReadonlySet<string>
   focus: Set<string> | null
   /**
    * 一跳旁支：主干之外留在图上、但次一档亮的节点（渗透链路，graph/chain.ts）。
@@ -1052,6 +1053,13 @@ export function paint(o: PaintOptions) {
 
   const vp = viewportOf(cam, width, height)
   const level = lod(cam.k, { layered: o.layered, showLabels: o.showLabels })
+  const readingSelection = width >= 800 && Boolean(o.selected && o.focus) && !o.showLabels
+  const directLabels = readingSelection && o.relationLabels && o.relationLabels.size <= FOCUS_LABEL_MAX
+    ? o.relationLabels
+    : undefined
+  const labelOnSelection = (id: string) =>
+    !readingSelection || id === o.selected || id === o.hovered || id === o.keyboardFocus ||
+    o.focus?.has(id) || o.matches?.has(id) || directLabels?.has(id)
 
   ctx.save()
   ctx.translate(cam.x, cam.y)
@@ -1155,7 +1163,7 @@ export function paint(o: PaintOptions) {
    */
   const drawFactLabel = (n: GraphNode, alpha: number, tier: 'always' | 'focus' | 'budget'): void => {
     const r = radiusOf(n)
-    ctx.font = `${11}px "JetBrains Mono","Cascadia Code",monospace`
+    ctx.font = '500 12px "Inter","PingFang SC","Microsoft YaHei",sans-serif'
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
     if (o.pathMode) {
@@ -1437,7 +1445,7 @@ export function paint(o: PaintOptions) {
     if (n.type !== 'step') continue
     // In the chain-tree view the step is a pill: its title is inside the node,
     // so there is no floating label to collide with the fan of produced facts.
-    if (o.layered) continue
+    if (o.layered || !labelOnSelection(n.id)) continue
     const isSel = n.id === o.selected
     const isHover = n.id === o.hovered
     const isMatch = o.matches?.has(n.id) === true
@@ -1685,30 +1693,32 @@ export function paint(o: PaintOptions) {
         ctx.globalAlpha = alpha
       }
 
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      // The label is pre-wrapped by measureNodes; a node measured before the
-      // wrap pass existed (tests, a stale model) still renders one ellipsised
-      // line instead of nothing.
-      const lines =
-        n.labelLines && n.labelLines.length > 0
-          ? n.labelLines
-          : [fitText(ctx, n.label, w - 16)]
-      const hasModel = n.type === 'step' && Boolean(n.model)
-      const titleLineH = 16
-      const modelLineH = 15
-      const blockH = lines.length * titleLineH + (hasModel ? modelLineH : 0)
-      let ty = n.y - blockH / 2 + titleLineH / 2
-      ctx.font = `600 12px "Inter","PingFang SC","Microsoft YaHei",sans-serif`
-      ctx.fillStyle = color
-      for (const line of lines) {
-        ctx.fillText(line, n.x, ty)
-        ty += titleLineH
-      }
-      if (hasModel) {
-        ctx.font = `500 11px "JetBrains Mono","Cascadia Code",monospace`
-        ctx.fillStyle = colors.ink2
-        ctx.fillText(fitText(ctx, n.model!, w - 16), n.x, ty)
+      if (n.type === 'project' || labelOnSelection(n.id)) {
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        // The label is pre-wrapped by measureNodes; a node measured before the
+        // wrap pass existed (tests, a stale model) still renders one ellipsised
+        // line instead of nothing.
+        const lines =
+          n.labelLines && n.labelLines.length > 0
+            ? n.labelLines
+            : [fitText(ctx, n.label, w - 16)]
+        const hasModel = n.type === 'step' && Boolean(n.model)
+        const titleLineH = 16
+        const modelLineH = 15
+        const blockH = lines.length * titleLineH + (hasModel ? modelLineH : 0)
+        let ty = n.y - blockH / 2 + titleLineH / 2
+        ctx.font = `600 12px "Inter","PingFang SC","Microsoft YaHei",sans-serif`
+        ctx.fillStyle = color
+        for (const line of lines) {
+          ctx.fillText(line, n.x, ty)
+          ty += titleLineH
+        }
+        if (hasModel) {
+          ctx.font = '500 11px "Inter","PingFang SC","Microsoft YaHei",sans-serif'
+          ctx.fillStyle = colors.ink2
+          ctx.fillText(fitText(ctx, n.model!, w - 16), n.x, ty)
+        }
       }
       // The seal badge sits on the top-right corner, outside the label box, so
       // a long goal statement never collides with it. A check is shape, not
@@ -1958,13 +1968,14 @@ export function paint(o: PaintOptions) {
     // The short label is the answer to "which fact is this", nothing more; a
     // closure too large for a readable map stays unlabelled.
     const onChain =
-      n.type === 'fact' && (o.pathMode || (o.focus?.has(n.id) && o.focus.size <= FOCUS_LABEL_MAX))
+      n.type === 'fact' && (directLabels?.has(n.id) || o.pathMode || (o.focus?.has(n.id) && o.focus.size <= FOCUS_LABEL_MAX))
     if (
       (n.type === 'fact' || n.type === 'boundary') &&
+      labelOnSelection(n.id) &&
       (isSel || isHover || isMatch || level.factLabels || onChain)
     ) {
       const tier: 'always' | 'focus' | 'budget' =
-        isSel || isHover || isMatch ? 'always' : onChain && !level.factLabels ? 'focus' : 'budget'
+        isSel || isHover || isMatch ? 'always' : onChain ? 'focus' : 'budget'
       drawFactLabel(n, alpha, tier)
     }
   }

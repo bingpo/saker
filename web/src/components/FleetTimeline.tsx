@@ -112,8 +112,8 @@ export function FleetTimeline({
       {/* time axis: same two columns as the lanes, so a label sits exactly on
           its gridline. The end labels hug the chart edges instead of hanging
           half outside it. */}
-      <div className="mb-0.5 flex text-[11px] text-ink-3">
-        <div className="w-24 shrink-0 sm:w-28" aria-hidden />
+      <div className="saker-reading-meta mb-0.5 flex text-[11px] text-ink-3">
+        <div className="w-24 shrink-0 sm:w-28 lg:w-36" aria-hidden />
         <div className="relative h-4 flex-1">
           {ticks.map((t, i) => {
             const first = i === 0
@@ -121,7 +121,7 @@ export function FleetTimeline({
             return (
               <span
                 key={i}
-                className={`saker-nums absolute top-0 whitespace-nowrap font-mono leading-4 ${
+                className={`saker-nums absolute top-0 whitespace-nowrap leading-4 ${
                   first ? 'left-0' : last ? 'right-0' : ''
                 }`}
                 style={first || last ? undefined : { left: `${i * 25}%`, transform: 'translateX(-50%)' }}
@@ -143,10 +143,10 @@ export function FleetTimeline({
               <button
                 type="button"
                 onClick={() => onOpen(project.id)}
-                className="flex w-24 shrink-0 items-center gap-1.5 rounded-sm pr-2 text-left text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:w-28"
+                className="flex w-24 shrink-0 items-center gap-1.5 rounded-sm pr-2 text-left text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:w-28 lg:w-36"
                 title={`${project.name}${project.scope ? ` · ${project.scope}` : ''}`}
               >
-                <span className="truncate text-[11px]">{project.name}</span>
+                <span className="truncate text-[11px] lg:text-caption lg:font-medium">{project.name}</span>
                 {project.intents.running > 0 && (
                   <span className="saker-nums ml-auto shrink-0 font-mono text-[11px] text-info">
                     {project.intents.running}
@@ -178,7 +178,7 @@ export function FleetTimeline({
                       onMouseEnter={(event) => showTip(event, run, s, e)}
                       onMouseMove={(event) => showTip(event, run, s, e)}
                       onMouseLeave={() => setTip(null)}
-                      className={`absolute top-[10px] h-[16px] rounded-sm transition-[filter] hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 ${
+                      className={`absolute top-[10px] h-[16px] rounded transition-[filter] hover:brightness-125 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 ${
                         BAR_TONE[run.status] ?? 'bg-ink-3/40'
                       } ${run.status === 'running' ? 'motion-safe:animate-pulse' : ''}`}
                       style={{ left: `${from}%`, width: `${width}%` }}

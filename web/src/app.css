@@ -149,6 +149,16 @@
   --stopped-foreground: #1a0710;
 }
 
+@media (width >= 64rem) {
+  :root {
+    --ink-3: #566172;
+  }
+
+  .dark {
+    --ink-3: #8f9bad;
+  }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -423,7 +433,8 @@
     padding: clamp(0.65rem, 1.2vi, 1rem) clamp(0.5rem, 1.65vi, 1.25rem);
   }
 
-  .saker-metric-grid > * > .saker-nums {
+  .saker-metric-grid > * > .saker-nums,
+  .saker-metric-grid > a > * > .saker-nums {
     font-size: clamp(1.35rem, 1.15rem + 0.85vi, 1.9rem);
     line-height: 1.1;
   }
@@ -520,6 +531,64 @@
     line-height: 19px;
     color: var(--ink-2);
     overflow-wrap: anywhere;
+  }
+
+  @media (width >= 64rem) {
+    .saker-section-title {
+      font-size: 15px;
+      line-height: 22px;
+    }
+
+    .saker-subtitle,
+    .saker-reading-copy {
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .saker-reading-title {
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.35;
+      letter-spacing: -0.015em;
+    }
+
+    .saker-reading-meta {
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .saker-detail-header,
+    .saker-detail-footer {
+      background-color: color-mix(in oklab, var(--surface-2) 45%, var(--card));
+    }
+
+    .saker-inline-metrics {
+      gap: 1px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      background: var(--hairline);
+    }
+
+    .saker-inline-metrics > * {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border: 0;
+      border-radius: 0;
+      padding: 0.75rem 1rem;
+      background: var(--card);
+    }
+
+    .saker-inline-metrics > * > .saker-nums {
+      margin: 0;
+      font-size: 1.125rem;
+    }
+
+    .saker-inline-metrics > * > :nth-child(3) {
+      display: none;
+    }
   }
 
   /* Metric value: mono, tabular, tight. */
