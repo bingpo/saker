@@ -13,6 +13,7 @@ import {
   EDGE_COLORS,
   FACT_COLORS,
   FOCUS_COLD_ALPHA,
+  FOCUS_LABEL_DIM_ALPHA,
   GeometryCache,
   INTENT_COLORS,
   LOD_SHAPES_K,
@@ -32,6 +33,8 @@ import {
   isNodeVisible,
   lod,
   nodeColor,
+  paint,
+  selectionLabelAlpha,
   viewportOf,
   wrapText,
 } from '../src/graph/render.ts'
@@ -571,4 +574,112 @@ test('the cold dim is a switch, and the chain highlight does not depend on it', 
   // 没有选中：两种状态都不压暗。
   assert.equal(chainDimAlpha('f:other', { coldDim: true }), 1)
   assert.equal(chainDimAlpha('f:other', { coldDim: false }), 1)
+})
+
+// 修复前：宽画布选中一个意图后，paint 里的 `labelOnSelection` 对焦点链外的 id
+// 直接跳过标签绘制；而冷压暗默认关着（节点本体 alpha=1），于是未选中的 B 只剩
+// 一个空药丸，读者看不出 B 是什么。现在标签一律保留，链外只压到半亮。
+test('selecting an intent dims the other labels instead of skipping them', () => {
+  const focus = new Set(['i:a', 'f:main'])
+  const base: Parameters<typeof selectionLabelAlpha>[1] = {
+    width: 1200,
+    selected: 'i:a',
+    focus,
+    showLabels: false,
+  }
+  // 选中节点与链上节点：满亮，它才是这一屏的主语。
+  assert.equal(selectionLabelAlpha('i:a', base), 1)
+  assert.equal(selectionLabelAlpha('f:main', base), 1)
+  // 链外：文字还在，压到可读的半亮（修复前这里根本没有标签）。
+  const dim = selectionLabelAlpha('i:b', base)
+  assert.equal(dim, FOCUS_LABEL_DIM_ALPHA)
+  assert.ok(dim > 0 && dim < 1, '链外标签必须保留文字，只是压暗')
+  // 操作员正在看的对象不压暗：悬停、键盘焦点、搜索命中、链上的关系标签。
+  assert.equal(selectionLabelAlpha('i:b', { ...base, hovered: 'i:b' }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, keyboardFocus: 'i:b' }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, matches: new Set(['i:b']) }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, directLabels: new Set(['i:b']) }), 1)
+  // 边界：窄画布 / 操作员开了「显示全部标签」/ 没有选中 / 没有 focus 集时
+  // 恢复全亮——压暗只发生在原本就会「只读选中链」的宽画布选中态。
+  assert.equal(selectionLabelAlpha('i:b', { ...base, width: 799 }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, showLabels: true }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, selected: null }), 1)
+  assert.equal(selectionLabelAlpha('i:b', { ...base, focus: null }), 1)
+})
+
+/**
+ * 只记录 `fillText` 的假画布：本测试只看标签文字与当时的不透明度，背景点阵
+ * 和边都用 no-op 桩掉。paint 在没有 `document` 时会退回逐个点绘制，不建 pattern。
+ */
+function labelRecorder(): { ctx: CanvasRenderingContext2D; labels: { text: string; alpha: number }[] } {
+  const labels: { text: string; alpha: number }[] = []
+  const target = {
+    globalAlpha: 1,
+    font: '',
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    textAlign: 'start' as CanvasTextAlign,
+    textBaseline: 'alphabetic' as CanvasTextBaseline,
+    lineCap: 'butt' as CanvasLineCap,
+    lineJoin: 'miter' as CanvasLineJoin,
+    fillText(text: string) {
+      labels.push({ text, alpha: target.globalAlpha })
+    },
+    measureText(text: string) {
+      return { width: text.length * 7 }
+    },
+  }
+  const ctx = new Proxy(target, {
+    get(t, prop) {
+      if (prop in t) return (t as Record<string | symbol, unknown>)[prop]
+      return () => {}
+    },
+    set(t, prop, value) {
+      ;(t as Record<string | symbol, unknown>)[prop] = value
+      return true
+    },
+  })
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, labels }
+}
+
+// 同一 bug 的绘制侧复现：选中 A 后，B 的标签必须真的走到 fillText（压暗而不是
+// 跳过）。修复前 `labelOnSelection('off-B')` 为 false，这一帧里 B 的药丸只剩
+// 形状没有字，读者看不出 B 是什么。边界：只断言标签文字，不绑定背景/边细节。
+test('paint draws the unselected pill label dimmed, not missing', () => {
+  const nodes = [pill('sel-A', 400, 300, 80, 18), pill('off-B', 700, 300, 80, 18)]
+  const { ctx, labels } = labelRecorder()
+  paint({
+    ctx,
+    width: 1200,
+    height: 800,
+    dpr: 1,
+    cam: { x: 0, y: 0, k: 1 },
+    nodes,
+    edges: [],
+    byId: new Map(nodes.map((n) => [n.id, n])),
+    selected: 'sel-A',
+    hovered: null,
+    matches: null,
+    focus: new Set(['sel-A']),
+    near: null,
+    chainEdges: null,
+    coldDim: false,
+    focusMix: 1,
+    showLabels: false,
+    time: 0,
+    layered: false,
+    motion: false,
+    appear: new Map(),
+    bands: [],
+    settled: true,
+  })
+  const selected = labels.find((l) => l.text === 'sel-A')
+  const unselected = labels.find((l) => l.text === 'off-B')
+  assert.equal(selected?.alpha, 1)
+  assert.ok(unselected, '修复前 off-B 的标签被跳过：画布上只剩没有字的药丸')
+  assert.ok(
+    unselected.alpha > 0 && unselected.alpha < 1,
+    `未选中标签应压暗但仍可见，实际 alpha=${unselected.alpha}`,
+  )
 })

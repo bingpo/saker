@@ -242,6 +242,53 @@ export function chainDimAlpha(
   return focusAlpha(id, { focus: o.focus, matches: o.matches, focusMix: o.coldDim ? o.focusMix : 0 })
 }
 
+/**
+ * 选中态下焦点链外的标签压到多暗：0.55 是「一跳旁支」那档半亮，仍读得出字，
+ * 又明显让选中链成为主语。这里刻意不压到 `FOCUS_COLD_ALPHA`——那样文字等于
+ * 消失，正是本次要修的 bug。
+ */
+export const FOCUS_LABEL_DIM_ALPHA = 0.55
+
+/**
+ * 选中一个节点后，一条标签该以多少不透明度绘制。
+ *
+ * 修复前这里是一个布尔闸门（`labelOnSelection`）：宽画布上选中节点后，
+ * 焦点链外的标签直接被跳过绘制，而冷压暗默认关着（节点本体 alpha=1），于是
+ * 画面上留下一排有形状没有字的药丸——读者看不出未选中的 B 是什么。现在改为
+ * 「文字保留、压暗」，与 `chainDimAlpha` 的节点分档同一语义：选中链满亮，
+ * 链外仍可读。搜索命中 / 悬停 / 键盘焦点 / 链上关系标签保持满亮。
+ *
+ * 边界：只有宽画布（>=800px）、有选中且拿到 focus 集、操作员没开「显示全部
+ * 标签」时才压暗；窄画布与无选中态恢复全亮，和修复前的可见范围一致。
+ * 纯函数，导出给测试钉住「不是 0」这一条。
+ */
+export function selectionLabelAlpha(
+  id: string,
+  o: {
+    width: number
+    selected?: string | null
+    hovered?: string | null
+    keyboardFocus?: string | null
+    focus?: ReadonlySet<string> | null
+    matches?: ReadonlySet<string> | null
+    directLabels?: ReadonlySet<string> | null
+    showLabels: boolean
+  },
+): number {
+  const readingSelection = o.width >= 800 && Boolean(o.selected && o.focus) && !o.showLabels
+  if (!readingSelection) return 1
+  if (
+    id === o.selected ||
+    id === o.hovered ||
+    id === o.keyboardFocus ||
+    o.focus?.has(id) ||
+    o.matches?.has(id) ||
+    o.directLabels?.has(id)
+  )
+    return 1
+  return FOCUS_LABEL_DIM_ALPHA
+}
+
 /** The shape drawn for one provenance class; null = no mark at all. */
 export type OriginMarker = 'diamond' | 'circle' | 'double-ring' | null
 
@@ -1057,9 +1104,18 @@ export function paint(o: PaintOptions) {
   const directLabels = readingSelection && o.relationLabels && o.relationLabels.size <= FOCUS_LABEL_MAX
     ? o.relationLabels
     : undefined
-  const labelOnSelection = (id: string) =>
-    !readingSelection || id === o.selected || id === o.hovered || id === o.keyboardFocus ||
-    o.focus?.has(id) || o.matches?.has(id) || directLabels?.has(id)
+  // 选中态只压暗链外标签，不删：选项只分配一次，避免每帧每个节点建对象。
+  const labelOptions = {
+    width,
+    selected: o.selected,
+    hovered: o.hovered,
+    keyboardFocus: o.keyboardFocus,
+    focus: o.focus,
+    matches: o.matches,
+    directLabels,
+    showLabels: o.showLabels,
+  }
+  const labelAlpha = (id: string): number => selectionLabelAlpha(id, labelOptions)
 
   ctx.save()
   ctx.translate(cam.x, cam.y)
@@ -1445,7 +1501,7 @@ export function paint(o: PaintOptions) {
     if (n.type !== 'step') continue
     // In the chain-tree view the step is a pill: its title is inside the node,
     // so there is no floating label to collide with the fan of produced facts.
-    if (o.layered || !labelOnSelection(n.id)) continue
+    if (o.layered) continue
     const isSel = n.id === o.selected
     const isHover = n.id === o.hovered
     const isMatch = o.matches?.has(n.id) === true
@@ -1459,7 +1515,8 @@ export function paint(o: PaintOptions) {
       ly: n.y + 20,
       text,
       width: ctx.measureText(text).width + 10,
-      alpha: dim(n.id),
+      // 选中链外的步骤标签同样保留，只是随链一起压暗（selectionLabelAlpha）。
+      alpha: dim(n.id) * labelAlpha(n.id),
       priority: isSel ? 0 : isHover ? 1 : running ? 2 : isMatch ? 2 : 3,
       color: nodeColor(n, palette),
       exempt: isSel || isHover || isMatch,
@@ -1693,33 +1750,37 @@ export function paint(o: PaintOptions) {
         ctx.globalAlpha = alpha
       }
 
-      if (n.type === 'project' || labelOnSelection(n.id)) {
-        ctx.textAlign = 'center'
-        ctx.textBaseline = 'middle'
-        // The label is pre-wrapped by measureNodes; a node measured before the
-        // wrap pass existed (tests, a stale model) still renders one ellipsised
-        // line instead of nothing.
-        const lines =
-          n.labelLines && n.labelLines.length > 0
-            ? n.labelLines
-            : [fitText(ctx, n.label, w - 16)]
-        const hasModel = n.type === 'step' && Boolean(n.model)
-        const titleLineH = 16
-        const modelLineH = 15
-        const blockH = lines.length * titleLineH + (hasModel ? modelLineH : 0)
-        let ty = n.y - blockH / 2 + titleLineH / 2
-        ctx.font = `600 12px "Inter","PingFang SC","Microsoft YaHei",sans-serif`
-        ctx.fillStyle = color
-        for (const line of lines) {
-          ctx.fillText(line, n.x, ty)
-          ty += titleLineH
-        }
-        if (hasModel) {
-          ctx.font = '500 11px "Inter","PingFang SC","Microsoft YaHei",sans-serif'
-          ctx.fillStyle = colors.ink2
-          ctx.fillText(fitText(ctx, n.model!, w - 16), n.x, ty)
-        }
+      // 药丸里的字一律画出来：选中态只按 selectionLabelAlpha 压暗链外标签，
+      // 不再整段跳过（跳过会留下有形状没字的药丸）。project 是画布语境节点，
+      // 不参与选中链压暗。
+      const textAlpha = alpha * (n.type === 'project' ? 1 : labelAlpha(n.id))
+      ctx.globalAlpha = textAlpha
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      // The label is pre-wrapped by measureNodes; a node measured before the
+      // wrap pass existed (tests, a stale model) still renders one ellipsised
+      // line instead of nothing.
+      const lines =
+        n.labelLines && n.labelLines.length > 0
+          ? n.labelLines
+          : [fitText(ctx, n.label, w - 16)]
+      const hasModel = n.type === 'step' && Boolean(n.model)
+      const titleLineH = 16
+      const modelLineH = 15
+      const blockH = lines.length * titleLineH + (hasModel ? modelLineH : 0)
+      let ty = n.y - blockH / 2 + titleLineH / 2
+      ctx.font = `600 12px "Inter","PingFang SC","Microsoft YaHei",sans-serif`
+      ctx.fillStyle = color
+      for (const line of lines) {
+        ctx.fillText(line, n.x, ty)
+        ty += titleLineH
       }
+      if (hasModel) {
+        ctx.font = '500 11px "Inter","PingFang SC","Microsoft YaHei",sans-serif'
+        ctx.fillStyle = colors.ink2
+        ctx.fillText(fitText(ctx, n.model!, w - 16), n.x, ty)
+      }
+      ctx.globalAlpha = alpha
       // The seal badge sits on the top-right corner, outside the label box, so
       // a long goal statement never collides with it. A check is shape, not
       // colour: it survives greyscale and colour-blind palettes.
@@ -1971,12 +2032,12 @@ export function paint(o: PaintOptions) {
       n.type === 'fact' && (directLabels?.has(n.id) || o.pathMode || (o.focus?.has(n.id) && o.focus.size <= FOCUS_LABEL_MAX))
     if (
       (n.type === 'fact' || n.type === 'boundary') &&
-      labelOnSelection(n.id) &&
       (isSel || isHover || isMatch || level.factLabels || onChain)
     ) {
       const tier: 'always' | 'focus' | 'budget' =
         isSel || isHover || isMatch ? 'always' : onChain ? 'focus' : 'budget'
-      drawFactLabel(n, alpha, tier)
+      // 链外的事实标签同样保留，只随选中态压暗（不再直接跳过）。
+      drawFactLabel(n, alpha * labelAlpha(n.id), tier)
     }
   }
 

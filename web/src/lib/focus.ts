@@ -8,9 +8,18 @@
 export type FocusLayer = 'focus' | 'hot' | 'warm' | 'cold'
 export type FocusTemperature = 'hot' | 'warm' | 'cold'
 
+/** The tested scope recorded on a fact (mirrors model.FactScope). */
+export interface FactScope {
+  kind: string
+  value: string
+}
+
 export interface FocusFact {
   id: string
   kind?: string
+  /** Claim scope: endpoint/prefix/host plus the path or host it was tested on.
+   *  Absent means the writer recorded no scope, never "the whole host". */
+  applies_to?: FactScope
   title?: string
   summary?: string
   /** The author/operator withdrew the record; it stays readable for audit. */
@@ -28,6 +37,13 @@ export interface FocusFact {
   observed_at?: string
   /** read path for the full record, e.g. /api/facts/<id> */
   query: string
+}
+
+/** Renders a recorded scope for a row. Empty when none was recorded: a missing
+ *  scope must not read as a host-wide observation. */
+export function focusScopeLabel(scope?: FactScope): string {
+  if (!scope || !scope.kind || !scope.value) return ''
+  return `${scope.kind}:${scope.value}`
 }
 
 export interface FocusPage {
@@ -69,6 +85,7 @@ const REASON_LABELS: Record<string, string> = {
   reference: '参考',
   provenance: '来源链',
   same_recorded_entity: '同实体（跨分支）',
+  same_recorded_scope: '同作用域（主机+路径）',
 }
 
 const STATUS_LABELS: Record<string, string> = {

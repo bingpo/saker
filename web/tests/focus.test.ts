@@ -7,6 +7,7 @@ import {
   focusLayerHint,
   focusLayerLabel,
   focusReasonLabel,
+  focusScopeLabel,
   focusSearchParams,
   focusSnapshotLabel,
   focusFactState,
@@ -26,6 +27,21 @@ function fact(id: string, temperature: FocusFact['temperature'] = 'cold'): Focus
     record_version: 7,
   }
 }
+
+// A focus row carries the claim's tested scope. Rendering it is what stops a
+// route-level observation from reading like a host-wide premise (f_hmt5k3s);
+// absence stays blank, never "the whole host was tested".
+test('the same-scope reason has a human label', () => {
+  assert.equal(focusReasonLabel('same_recorded_scope'), '同作用域（主机+路径）')
+  assert.equal(focusReasonLabel('same_recorded_entity'), '同实体（跨分支）')
+})
+
+test('focus row scope renders as recorded and never widens an empty scope', () => {
+  assert.equal(focusScopeLabel(undefined), '')
+  assert.equal(focusScopeLabel({ kind: '', value: '/x' }), '')
+  assert.equal(focusScopeLabel({ kind: 'endpoint', value: '/web/pw/base/x' }), 'endpoint:/web/pw/base/x')
+  assert.equal(focusScopeLabel({ kind: 'prefix', value: '/web/pw/' }), 'prefix:/web/pw/')
+})
 
 function page(overrides: Partial<FocusPage> = {}): FocusPage {
   return {

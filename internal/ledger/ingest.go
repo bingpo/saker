@@ -150,6 +150,11 @@ func (g *Ingestor) Settle(runID, intentID, caseRoot, workDir string, since time.
 	// the cap to a work dir full of scratch files, which is exactly what a
 	// reverse-engineering session produces.
 	byRel := make(map[string]string, 16)
+	// conditionsByRel remembers what the first declaration said about a shared
+	// capture. Two facts citing the same file under different conditions is a
+	// writer contradiction, not two observations; the first one is recorded and
+	// the conflict is reported instead of silently choosing.
+	conditionsByRel := make(map[string]*model.EvidenceConditions, 16)
 	var declaredNames []string
 	// Handoff problems are collected rather than swallowed: a path that does not
 	// resolve (out of bounds, gone) is exactly what the next round must correct,
@@ -159,9 +164,15 @@ func (g *Ingestor) Settle(runID, intentID, caseRoot, workDir string, since time.
 	for _, df := range facts {
 		for _, rel := range df.Evidence {
 			if _, ok := byRel[rel]; ok {
+				if prev, seen := conditionsByRel[rel]; seen && !prev.Equal(df.Conditions[rel]) {
+					warnings = append(warnings, fmt.Sprintf(
+						"事实「%s」的证据「%s」声明了与同批其他事实不同的条件，已按首条记录：同一份原件只有一组条件",
+						clipRunes(df.Title, 80), clipRunes(rel, 120)))
+				}
 				continue
 			}
-			id, err := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, df.From[rel])
+			conditionsByRel[rel] = df.Conditions[rel]
+			id, err := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, df.From[rel], df.Conditions[rel])
 			if err != nil {
 				if errors.Is(err, errEvidenceStorage) {
 					committed = false
@@ -397,7 +408,7 @@ func (g *Ingestor) harvest(runID, intentID, caseRoot, workDir string, since time
 		if err != nil || info.ModTime().Before(since) {
 			return nil
 		}
-		id, err := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, "")
+		id, err := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, "", nil)
 		if err != nil {
 			storageFailed = storageFailed || errors.Is(err, errEvidenceStorage)
 			warnings = append(warnings, fmt.Sprintf(
@@ -421,7 +432,7 @@ func (g *Ingestor) harvest(runID, intentID, caseRoot, workDir string, since time
 // return why. Falling back to the mutable working path would recreate the F2
 // failure — a later retry overwrites that path, the fact keeps its version, and
 // its "original" silently becomes different bytes.
-func (g *Ingestor) addEvidenceFor(runID, intentID, caseRoot, workDir, rel, from string) (string, error) {
+func (g *Ingestor) addEvidenceFor(runID, intentID, caseRoot, workDir, rel, from string, conditions *model.EvidenceConditions) (string, error) {
 	abs := filepath.Join(workDir, filepath.FromSlash(rel))
 	st, err := os.Stat(abs)
 	if err != nil {
@@ -439,15 +450,16 @@ func (g *Ingestor) addEvidenceFor(runID, intentID, caseRoot, workDir, rel, from 
 		return "", fmt.Errorf("%w：无法保全原件：%w", errEvidenceStorage, err)
 	}
 	e, err := g.Store.AddEvidence(model.Evidence{
-		RunID:     runID,
-		IntentID:  intentID,
-		Name:      filepath.Base(abs),
-		Mime:      mimeByExt(abs),
-		Size:      preserved.Size,
-		URI:       preserved.URI,
-		Digest:    preserved.Digest,
-		SourceURI: evidence.OriginPath(caseRoot, abs),
-		From:      from,
+		RunID:      runID,
+		IntentID:   intentID,
+		Name:       filepath.Base(abs),
+		Mime:       mimeByExt(abs),
+		Size:       preserved.Size,
+		URI:        preserved.URI,
+		Digest:     preserved.Digest,
+		SourceURI:  evidence.OriginPath(caseRoot, abs),
+		From:       from,
+		Conditions: conditions,
 	})
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errEvidenceStorage, err)

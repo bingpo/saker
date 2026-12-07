@@ -297,7 +297,7 @@ func writeSourceFacts(b *strings.Builder, db store.DB, in model.Intent) {
 			// premise needed no checking. Unknown stays unknown and is reported.
 			block = fmt.Sprintf("- %s：【挂载的事实无法核对：账本里没有这条记录，按未成立处理；在交接里写明缺失】\n", id)
 		} else {
-			block = renderScopedFact(f, target, true)
+			block = renderScopedFact(f, target, true, factConditionLabels(db, f)...)
 		}
 		if used+len([]rune(block)) > factsBudget {
 			clipped = true
@@ -383,6 +383,12 @@ func writeEntityAttempts(b *strings.Builder, db store.DB, in model.Intent) {
 			if result != "" {
 				label = "（" + result + "）"
 			}
+			if scope := f.AppliesTo.Label(); scope != "" {
+				// Which route was tried, not just which host. Without it the
+				// next round sees "this entity was tried" and re-probes a
+				// different route under the same host-level impression.
+				label += " [" + scope + "]"
+			}
 			detail := strings.Join(strings.Fields(f.Doc), " ")
 			if detail == "" {
 				detail = strings.Join(strings.Fields(f.Summary), " ")
@@ -454,12 +460,94 @@ func factStatusMarker(f model.Fact) string {
 // renderScopedFact. There is deliberately no doc here: a prompt is not a place
 // to paste pages of terminal output, and the id is enough to read the full row
 // from the ledger API.
-func renderFact(f model.Fact) string {
+func renderFact(f model.Fact, conditions ...string) string {
 	provenance := ""
 	if ref := strings.TrimSpace(f.EntityRef); ref != "" {
 		provenance = "实体：" + ref
 	}
-	return renderFactWith(f, provenance)
+	if scope := f.AppliesTo.Label(); scope != "" {
+		if provenance != "" {
+			provenance += " · "
+		}
+		provenance += "作用域：" + scope
+	}
+	identity, conditionCount := "", 0
+	if len(f.EvidenceIDs) > 0 {
+		identity = conditionLine(conditions)
+		conditionCount = distinctConditionCount(conditions)
+	}
+	return renderFactWith(f, provenance, identity, conditionCount)
+}
+
+// conditionLine states the recorded condition vector next to the claim. A
+// missing vector is "无记录", not "anonymous": the reader must be able to tell
+// "this identity was refused" from "no identity was recorded".
+func conditionLine(conditions []string) string {
+	if len(conditions) == 0 {
+		return "身份/现场：无记录"
+	}
+	return "身份/现场：" + strings.Join(conditions, "；") + "（未记录其他条件）"
+}
+
+// distinctConditionCount counts the distinct condition vectors recorded on a
+// fact's evidence. factConditionLabels already de-duplicates by the rendered
+// vector, so equal labels are one condition; a row with evidence but no
+// recorded conditions contributes none.
+func distinctConditionCount(conditions []string) int {
+	seen := make(map[string]struct{}, len(conditions))
+	for _, c := range conditions {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		seen[c] = struct{}{}
+	}
+	return len(seen)
+}
+
+// factClaimFormLabel renders the declared form on the fact row. It only labels
+// what was declared: a generalization whose evidence does not yet enumerate two
+// distinct conditions is marked 未枚举, and the label never changes whether the
+// conclusion holds. An observation (or a legacy empty value) adds nothing.
+func factClaimFormLabel(f model.Fact, conditionCount int) string {
+	switch f.ClaimFormOrDefault() {
+	case model.ClaimFormGeneralization:
+		if conditionCount < 2 {
+			return "【泛化：未枚举】"
+		}
+		return fmt.Sprintf("【泛化：已枚举 %d 个条件】", conditionCount)
+	case model.ClaimFormHypothesis:
+		return "【假设】"
+	}
+	return ""
+}
+
+// factConditionLabels joins the recorded conditions of a fact's evidence rows.
+// Only recorded fields are read; a legacy evidence row with no conditions adds
+// nothing, so the row renders "无记录" instead of an invented identity.
+func factConditionLabels(db store.DB, f model.Fact) []string {
+	if len(f.EvidenceIDs) == 0 {
+		return nil
+	}
+	byID := make(map[string]model.Evidence, len(db.Evidence))
+	for _, e := range db.Evidence {
+		byID[e.ID] = e
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(f.EvidenceIDs))
+	for _, id := range f.EvidenceIDs {
+		e, ok := byID[id]
+		if !ok {
+			continue
+		}
+		label := e.Conditions.Label()
+		if label == "" || seen[label] {
+			continue
+		}
+		seen[label] = true
+		out = append(out, label)
+	}
+	return out
 }
 
 // renderScopedFact renders one fact together with how its recorded entity
@@ -467,13 +555,18 @@ func renderFact(f model.Fact) string {
 // for a mounted premise: a cross-target premise is labelled
 // premise_out_of_scope, while a cross-target reference is only an analogy. Both
 // are display labels; neither blocks the dispatch.
-func renderScopedFact(f model.Fact, target map[string]bool, premise bool) string {
+func renderScopedFact(f model.Fact, target map[string]bool, premise bool, conditions ...string) string {
 	scope := board.FactEntityScope(f, target)
 	entity := strings.TrimSpace(f.EntityRef)
 	if entity == "" {
 		entity = "未记录"
 	}
 	provenance := "实体：" + entity + " · " + factScopeLabel(scope)
+	if applies := f.AppliesTo.Label(); applies != "" {
+		// The tested scope is part of the claim, not context: a route-level
+		// observation must not be read as a premise for the whole host.
+		provenance += " · 作用域：" + applies
+	}
 	switch {
 	case scope != board.EntityScopeOther:
 	case premise:
@@ -481,7 +574,12 @@ func renderScopedFact(f model.Fact, target map[string]bool, premise bool) string
 	default:
 		provenance += "\n仅作类比，不构成本目标证据。"
 	}
-	return renderFactWith(f, provenance)
+	identity, conditionCount := "", 0
+	if len(f.EvidenceIDs) > 0 {
+		identity = conditionLine(conditions)
+		conditionCount = distinctConditionCount(conditions)
+	}
+	return renderFactWith(f, provenance, identity, conditionCount)
 }
 
 // factScopeLabel renders board.EntityScope as the brief's vocabulary.
@@ -496,12 +594,15 @@ func factScopeLabel(scope string) string {
 	}
 }
 
-func renderFactWith(f model.Fact, provenance string) string {
+func renderFactWith(f model.Fact, provenance, conditions string, conditionCount int) string {
 	var s strings.Builder
 	s.WriteString(factStatusMarker(f))
 	fmt.Fprintf(&s, "### %s · %s", f.ID, f.Kind)
 	if f.Assumption() {
 		fmt.Fprintf(&s, " · %s", model.AssumptionLabel)
+	}
+	if form := factClaimFormLabel(f, conditionCount); form != "" {
+		fmt.Fprintf(&s, " · %s", form)
 	}
 	if f.ObservedAt != nil {
 		fmt.Fprintf(&s, " · 观察于 %s", f.ObservedAt.Format(observedAtLayout))
@@ -514,6 +615,16 @@ func renderFactWith(f model.Fact, provenance string) string {
 	if provenance != "" {
 		s.WriteString(provenance)
 		s.WriteByte('\n')
+	}
+	if conditions != "" {
+		s.WriteString(conditions)
+		s.WriteByte('\n')
+	}
+	// Result belongs to the condition/provenance block, before the summary:
+	// [scope][conditions] → result is the order a reader needs, and the prose
+	// must not be the first thing seen. Only the recorded result:* tag is read.
+	if result := f.Result(); result != "" {
+		fmt.Fprintf(&s, "结果：%s\n", result)
 	}
 	if summary := strings.TrimSpace(f.Summary); summary != "" {
 		s.WriteString(clipRunes(summary, factSummaryRunes))
@@ -561,7 +672,7 @@ func writeContextFacts(b *strings.Builder, db store.DB, in model.Intent) {
 		seen[id] = true
 		for _, f := range db.Facts {
 			if f.ID == id {
-				block := renderScopedFact(f, target, false)
+				block := renderScopedFact(f, target, false, factConditionLabels(db, f)...)
 				if used+len([]rune(block)) > factsBudget {
 					b.WriteString("（其余参考按 fact id 查询）\n")
 					return
@@ -611,7 +722,7 @@ func messageFactRefSection(db store.DB, in model.Intent, refs []string) string {
 			fmt.Fprintf(&b, "- %s：账本里没有这条记录\n", id)
 			continue
 		}
-		block := renderScopedFact(f, target, false)
+		block := renderScopedFact(f, target, false, factConditionLabels(db, f)...)
 		if used+len([]rune(block)) > factsBudget {
 			b.WriteString("（其余引用按 fact id 查询）\n")
 			break
@@ -1177,19 +1288,25 @@ func writeHandoff(b *strings.Builder, eval string) {
 	b.WriteString("\n## 事实写入\n")
 	b.WriteString("发现的事实写入账本：声明一条事实时带上本轮工具调用身份，共享事实实时可见，相关意图收到只带 ID 与版本的机械通知。用会话命令提交（身份、地址、令牌由环境提供，不要自己拼 curl 或填 session/turn/call）：\n")
 	b.WriteString("\"$SAKER_BIN\" declare <<'JSON'\n{\"kind\":\"vuln\",…}\nJSON\n")
-	b.WriteString("声明体：`{\"kind\":\"vuln|host|service|cred|loot|artifact|note|playbook\",\"declaration_id\":\"…\",\"observed_at\":\"…\",\"execution_context_ref\":\"…\",\"entity_ref\":\"host:10.0.0.5\",\"source_ref\":\"…\",\"title\":\"…\",\"summary\":\"…\",\"doc\":\"…\",\"severity\":\"critical\",\"tags\":[\"technique:rce\"],\"evidence\":[\"api-users.json\"],\"confidence\":\"observed|inferred\",\"proof\":\"dynamic|static\"}`\n")
+	b.WriteString("声明体：`{\"kind\":\"vuln|host|service|cred|loot|artifact|note|playbook\",\"declaration_id\":\"…\",\"observed_at\":\"…\",\"execution_context_ref\":\"…\",\"entity_ref\":\"host:10.0.0.5\",\"source_ref\":\"…\",\"title\":\"…\",\"summary\":\"…\",\"doc\":\"…\",\"severity\":\"critical\",\"tags\":[\"technique:rce\"],\"evidence\":[\"api-users.json\"],\"claim_form\":\"observation|generalization|hypothesis\",\"confidence\":\"observed|inferred\",\"proof\":\"dynamic|static\"}`\n")
+	b.WriteString("断言形态（可选，写了就进 claim）：`claim_form` 取 `observation`（一次见证，默认）/`generalization`（全称结论）/`hypothesis`（推断）。`generalization` 要列出枚举见证（多个不同条件的证据），否则渲染为「泛化（未枚举）」且不作为覆盖；不要把一次 403 写成「接口不可访问」。\n")
+	// The structural additions (claim form, scope, evidence conditions) get
+	// their own line instead of being folded into the canonical example: the
+	// example above is a pinned contract (prompt_contract_test), and a form or
+	// scope is only meaningful when the writer actually tested that surface.
+	b.WriteString("作用域与条件（可选；写了就进 claim）：`\"applies_to\":{\"kind\":\"endpoint|prefix|host\",\"value\":\"/api/x\"}`；证据对象可带 `\"auth\":\"anonymous|token|role\"`、`\"principal\":\"…\"`、`\"request\":{\"method\":\"GET\",\"path\":\"/api/x\",\"params\":[\"id\"]}`，例如 `{\"file\":\"api-users.json\",\"auth\":\"anonymous\"}`。\n")
 	// The declaration schema is defined here once (audit F12); the collaborate
 	// skill only explains optional collaboration fields. The rules below are the
 	// handoff contract compressed to six statements: identity, claim type,
 	// reproducibility, evidence, correction/withdrawal/salvage, closure. Anything
 	// that is not needed to write a correct declaration belongs in the skill or in
 	// the harness tool description, not in every task book.
-	b.WriteString("- **身份**：声明字段（唯一来源；`collaborate` skill 只补充协作接口，不重复定义 schema）。`declaration_id` 是这一条观察的稳定标识，`source_ref` 是有稳定外部来源时写来源身份；`declaration_id` 或 `source_ref` 至少给一个。同一观察补证据或更正沿用同一身份，不同观察绝不复用。`entity_ref`：被观察的**实体身份**（如 `host:10.0.0.5`），`tags`/`observed_at`/`execution_context_ref` 是可选检索信息；这些都只记身份与出处，不证明结论。事实不写 `from_fact_ids`，派生关系只由意图的 `from_fact_ids` 表达。\n")
+	b.WriteString("- **身份**：声明字段（唯一来源；`collaborate` skill 只补充协作接口，不重复定义 schema）。`declaration_id` 是这一条观察的稳定标识，`source_ref` 是有稳定外部来源时写来源身份；`declaration_id` 或 `source_ref` 至少给一个。同一观察补证据或更正沿用同一身份，不同观察绝不复用。`entity_ref`：被观察的**实体身份**（如 `host:10.0.0.5`），`tags`/`observed_at`/`execution_context_ref` 是可选检索信息；这些都只记身份与出处，不证明结论。`applies_to` 是这条断言实际测到的**作用域**：单条路由用 `endpoint`（value 写具体路径），一段前缀用 `prefix`，整台主机才用 `host`；它是 claim 的一部分，窄作用域的观察不会被下游当成整个主机或整个前缀的前提。事实不写 `from_fact_ids`，派生关系只由意图的 `from_fact_ids` 表达。\n")
 	b.WriteString("- **断言类型**：按这条事实实际断言的内容选择 `kind`，并按需填对应字段：拿到能力或数据 → `vuln`（能做到本不该做的事）/`cred`（能用的凭据）/`loot`（拿到的东西）；原件里就是这个值 → `host`/`service`；被分析的对象本身 → `artifact`；试过没得手、或只看到现象还不足以下结论 → `note`；可复用的经验 → `playbook`。`kind` 写这条记录断言了什么，不是你希望的结果，也不是挡住你的手段。自检：把这条写进下游意图的 `from_fact_ids`，复核者要重跑什么？只能再看一遍同样的现象，就是 `note`。`title` 是索引：`host`/`service` 保持 `地址:端口` 原文，其余类型用简体中文短句（≤24 字）；英文原文与响应逐字内容放进 `summary`/`doc`。\n")
 	b.WriteString("- **结论可复核**：`vuln` 只写已确认可利用或已复现的问题，`vuln` 的 `doc` 带最小复现命令、实测的请求报文与响应报文关键片段、以及判据；反汇编、反编译、字符串推断标 `proof:\"static\"` 并写清可重放的命令。`vuln` 必须交代等级：`severity` 取 `critical`/`high`/`medium`/`low`，工具输出已有等级（模板等级、扫描结果 severity）就照抄，不自行升降；判不出时留空，并在 `doc` 写「等级判不出：<具体理由>」。\n")
-	b.WriteString("- **证据**：证据放 case 根目录（与 `.saker/` 同级），声明路径必须和文件实际位置一致；`evidence` 按本轮 case 目录解析（本 run 写 `raw/x`，复用别的 case 写 `../in_x/…`）。只有明确引用的原件算证据；harness 原生扫描结果用 `{\"artifact\":\"run_id/result_id\"}` 稳定引用，解析结果必须落在项目 cases 目录内的某个 case（绝对路径、cases 根下或 `../../x` 会让整条声明被拒绝）。证据可带出处 `{\"file\":\"…\",\"url\":\"…\"}`，裸路径等价于 `{\"file\":…}`；留不下文件时写 `{\"url\":\"…\"}`，只记范围与限制，不算证据。结论与证据照原文写、不脱敏：口令、Cookie、令牌、哈希、序列号、内网地址保留原始字符与编码。控制面的操作员凭据由操作员持有，不是你的身份，读到也不使用。\n")
+	b.WriteString("- **证据**：证据放 case 根目录（与 `.saker/` 同级），声明路径必须和文件实际位置一致；`evidence` 按本轮 case 目录解析（本 run 写 `raw/x`，复用别的 case 写 `../in_x/…`）。只有明确引用的原件算证据；harness 原生扫描结果用 `{\"artifact\":\"run_id/result_id\"}` 稳定引用，解析结果必须落在项目 cases 目录内的某个 case（绝对路径、cases 根下或 `../../x` 会让整条声明被拒绝）。证据可带出处 `{\"file\":\"…\",\"url\":\"…\"}` 和**条件向量** `{\"auth\":\"anonymous|token|role\",\"principal\":\"…\",\"request\":{\"method\":\"GET\",\"path\":\"/…\",\"params\":[\"id\"]}}`（同一接口换凭据各测一次就各写一条，平台据此把「同一路由不同条件」并列）；裸路径等价于 `{\"file\":…}`，条件不写就是「未记录」，不是匿名；留不下文件时写 `{\"url\":\"…\"}`，只记范围与限制，不算证据。结论与证据照原文写、不脱敏：口令、Cookie、令牌、哈希、序列号、内网地址保留原始字符与编码。控制面的操作员凭据由操作员持有，不是你的身份，读到也不使用。\n")
 	b.WriteString("- **更正、撤回与死后打捞**：同一观察更正或补证据沿用声明身份，账本保留旧断言版本与核验记录，旧记录不证明新内容。写错的整条事实用 `POST /api/facts/<id>/withdraw`（写理由）移出可用面，不要另写「以 X 为准」的 note 覆盖。运行被取消或进程中断后不能再用旧凭据补声明；已写的 case 文件与上一轮未完成入账会在下一轮任务书列出，按同一身份补声明，离线修复只补写账本、不重跑执行者，已确认的外部动作不要重做。\n")
-	b.WriteString("- **收口**：`note` 用来记录试过什么、为什么放弃，`doc` 写清止于何处（试了什么、没试什么）。死路也按共享记忆记：`note` + `entity_ref`（被试实体）+ `tags`（至少 `attempt`，结果带 `result:blocked|denied|not-found`）+ `doc`（技术/载荷族、结果、证据 ID）；后续挂载同一实体的意图会在任务书「本目标已试」里自动看到，不用手动挂 context_fact_ids。需要人接手、需要让停下的意图重新跑起来、需要改目标或走审批时，写给指挥官：写明哪条意图、要它做什么、你手上有什么材料；意图停放或结束不阻挡这条路，启动那一下由指挥官按。\n")
+	b.WriteString("- **收口**：`note` 用来记录试过什么、为什么放弃，`doc` 写清止于何处（试了什么、没试什么）。死路也按共享记忆记：`note` + `entity_ref`（被试实体）+ `applies_to`（被试路由/前缀）+ `tags`（至少 `attempt`，结果带 `result:blocked|denied|not-found`）+ 至少一个原件 + `doc`（技术/载荷族、结果、证据 ID）；带原件的否定/覆盖结论也是本轮产出，不会因为没有新增正结果被判为无进展；后续挂载同一实体的意图会在任务书「本目标已试」里自动看到，不用手动挂 context_fact_ids。需要人接手、需要让停下的意图重新跑起来、需要改目标或走审批时，写给指挥官：写明哪条意图、要它做什么、你手上有什么材料；意图停放或结束不阻挡这条路，启动那一下由指挥官按。\n")
 	// With an evaluator waiting after the stop, "本轮结束" in a message reads as
 	// settled to both sides: the commander dispatches the successor while the
 	// evaluator may still reopen the very target it just closed. Only an

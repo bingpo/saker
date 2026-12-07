@@ -85,7 +85,12 @@ test('toolbar wraps by container width, not by window width', async () => {
 
 test('the chat dock is clamped by the map width and the safe area', async () => {
   await act(async () => {
-    renderer = create(React.createElement(GraphChatDock, { dock, onClose: noop, onOpenConversation: noop }))
+    // Composer mounting is covered by access-graph-actions.test.ts (this
+    // renderer has no `window`, and ChatComposer reads location at render).
+    // Here the dock shell is what carries the width/safe-area contract.
+    renderer = create(React.createElement(GraphChatDock, {
+      dock, onClose: noop, paused: false, runningExecutors: 0,
+    }))
   })
   const root = renderer!.root.findByProps({ 'data-graph-chat': true })
   const className = String(root.props.className)

@@ -21,7 +21,7 @@ import { fmtTime } from '@/lib/format'
 import { navigate } from '@/lib/navigation'
 import { findAuthorization } from '@/lib/record-links'
 import { authorizationOverlap, authorizationOverlapNote } from '@/lib/authorization-overlap'
-import type { AccessEntry, OperatorInbox, OperatorRequest } from '@/lib/types'
+import type { AccessEntry, AuthorizationRequest, OperatorInbox, OperatorRequest } from '@/lib/types'
 
 const LABEL = { browser: '浏览器现场', state: '登录状态文件', request: '已认证请求' }
 const message = (e: unknown) => e instanceof Error ? e.message : String(e)
@@ -75,6 +75,11 @@ export function Access({ inbox, onOpenInbox }: {
   const [busy, setBusy] = useState('')
   const operation = useRef(false)
   const [notice, setNotice] = useState<{ id: string; summary: string; output?: string; error?: boolean }>()
+  // The focused authorization request is disposed of here, not on the overview
+  // page. Its busy/receipt state is keyed by request id: the detail can be
+  // reopened on another row while a response is still in flight.
+  const [resolveBusy, setResolveBusy] = useState('')
+  const [resolveReceipt, setResolveReceipt] = useState<{ id: string; error: boolean; text: string }>()
   const [handoffReceipt, setHandoffReceipt] = useState('')
   const form = useRef<HTMLDivElement>(null)
   const confirm = useConfirm()
@@ -149,6 +154,37 @@ export function Access({ inbox, onOpenInbox }: {
     await runChange(entry.id, async () => { await api.deleteAccess(entry.id) }).catch(e => {
       setNotice({ id: entry.id, summary: message(e), error: true })
     })
+  }
+
+  // The authorization detail used to offer only "去概览收件箱处理": the record
+  // was on screen but the write lived on another page. This is the same contract
+  // the overview card uses — one "标记已处理" bookkeeping write whose resolution
+  // is a free-form operator note. It closes the row for the operator; it does
+  // not notify the commander, approve a tool call, or start any work. The server
+  // still owns who may resolve the row.
+  async function resolveFocusedRequest(request: AuthorizationRequest) {
+    if (resolveBusy) return
+    if (!await confirm({
+      title: '标记授权请求已处理？',
+      description: `「${request.action || '（没有正文）'}」会从待办中关闭。这只是一条收件箱记录，不会通知指挥官，也不会自动执行或批准任何动作。`,
+      confirmLabel: '标记已处理',
+      cancelLabel: '取消',
+    })) return
+    setResolveBusy(request.id)
+    setResolveReceipt(undefined)
+    try {
+      await api.resolveOperatorRequest(request.id, '操作员已处理')
+      setResolveReceipt({
+        id: request.id,
+        error: false,
+        text: '已标记处理：请求已从待办关闭；没有通知指挥官，也没有自动执行动作。',
+      })
+      refresh()
+    } catch (e) {
+      setResolveReceipt({ id: request.id, error: true, text: message(e) })
+    } finally {
+      setResolveBusy('')
+    }
   }
 
   const pending = (waiting.data ?? []).filter(item => !item.request.completed_at)
@@ -247,10 +283,45 @@ export function Access({ inbox, onOpenInbox }: {
                   <span>创建 <span className="font-mono saker-nums">{fmtTime(focusedRequest.created_at)}</span></span>
                   {focusedRequest.detail_requested && <span>已请求明细</span>}
                 </div>
-                {focusedRequest.status === 'pending' && (
-                  <Button size="sm" variant="outline" onClick={() => onOpenInbox(focusedRequest.id)}>
-                    去概览收件箱处理 <ArrowRight className="size-3.5" aria-hidden="true" />
-                  </Button>
+                {focusedRequest.status === 'pending' ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        disabled={Boolean(resolveBusy)}
+                        onClick={() => void resolveFocusedRequest(focusedRequest)}
+                      >
+                        {resolveBusy === focusedRequest.id
+                          ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                          : <Check className="h-3.5 w-3.5" />}
+                        {resolveBusy === focusedRequest.id ? '处理中…' : '标记已处理'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={Boolean(resolveBusy)}
+                        onClick={() => onOpenInbox(focusedRequest.id)}
+                      >
+                        去概览收件箱处理 <ArrowRight className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-ink-3">
+                      只关闭这条收件箱记录，不会通知指挥官；要让指挥官知道结果，请自己发消息说明。
+                    </p>
+                  </div>
+                ) : (
+                  <p className="saker-break text-[12px] leading-relaxed text-ink-2" data-testid="access-request-closed">
+                    {focusedRequest.status === 'dismissed' ? '已驳回' : '已处理'}
+                    {focusedRequest.resolution ? `：${focusedRequest.resolution}` : ''}
+                  </p>
+                )}
+                {resolveReceipt?.id === focusedRequest.id && (
+                  <p
+                    role={resolveReceipt.error ? 'alert' : 'status'}
+                    className={resolveReceipt.error ? 'saker-break text-xs text-destructive' : 'saker-break text-xs text-ink'}
+                  >
+                    {resolveReceipt.text}
+                  </p>
                 )}
               </div>
             )}

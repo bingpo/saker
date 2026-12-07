@@ -259,6 +259,65 @@ func TestSnapshotCarriesRefsWithoutEvidence(t *testing.T) {
 	}
 }
 
+// A report entry must be able to answer "which identity, which request, when,
+// and which original". A 403 is a claim about the tested conditions, not about
+// the endpoint: the snapshot carries the scope, observation time and the
+// evidence condition vector, and leaves an unrecorded vector nil rather than
+// turning it into "anonymous".
+func TestSnapshotCarriesObservationConditions(t *testing.T) {
+	dir := t.TempDir()
+	seen := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	db := store.DB{
+		Facts: []model.Fact{{
+			ID: "f_403", IntentID: "in_1", Kind: "vuln", Title: "匿名访问 /admin 被拒",
+			Summary: "GET /admin 返回 403", ObservedAt: &seen,
+			AppliesTo:   &model.FactScope{Kind: model.ScopeEndpoint, Value: "/admin"},
+			EvidenceIDs: []string{"e_1", "e_2"},
+		}},
+		Evidence: []model.Evidence{
+			{
+				ID: "e_1", IntentID: "in_1", Name: "anon-403.txt", URI: "in_1/raw/anon-403.txt",
+				Conditions: &model.EvidenceConditions{
+					Auth: model.AuthAnonymous, Principal: "none",
+					Request: &model.EvidenceRequest{Method: "GET", Path: "/admin"},
+				},
+			},
+			// Legacy row: no condition recorded. It must stay nil.
+			{ID: "e_2", IntentID: "in_1", Name: "legacy.txt", URI: "in_1/raw/legacy.txt"},
+		},
+	}
+	if err := writeSnapshot(dir, db, map[string][]string{
+		"f_403": {EvidenceDir + "/e_1-anon-403.txt", EvidenceDir + "/e_2-legacy.txt"},
+	}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, Snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s snapshot
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("snapshot is not json: %v", err)
+	}
+	if len(s.Facts) != 1 {
+		t.Fatalf("facts = %+v", s.Facts)
+	}
+	f := s.Facts[0]
+	if f.AppliesTo == nil || f.AppliesTo.Kind != model.ScopeEndpoint || f.AppliesTo.Value != "/admin" {
+		t.Fatalf("scope = %+v", f.AppliesTo)
+	}
+	if f.ObservedAt == nil || !f.ObservedAt.Equal(seen) {
+		t.Fatalf("observed_at = %+v", f.ObservedAt)
+	}
+	c := f.EvidenceConditions[EvidenceDir+"/e_1-anon-403.txt"]
+	if c == nil || c.Auth != model.AuthAnonymous || c.Request == nil || c.Request.Path != "/admin" {
+		t.Fatalf("conditions = %+v", c)
+	}
+	if _, ok := f.EvidenceConditions[EvidenceDir+"/e_2-legacy.txt"]; ok {
+		t.Fatalf("a legacy row without conditions must not be recorded as anonymous: %+v", f.EvidenceConditions)
+	}
+}
+
 // The snapshot carries each reportable fact's newest review record bound to its
 // current assertion. The record is a copy of the ledger row, not a report-side
 // state: `at` is when the review was written, `by` says who recorded it.

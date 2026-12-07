@@ -43,6 +43,11 @@ type DeclaredFact struct {
 	ObservedAt          *time.Time `json:"observed_at,omitempty"`
 	ExecutionContextRef string     `json:"execution_context_ref,omitempty"`
 	EntityRef           string     `json:"entity_ref,omitempty"`
+	// AppliesTo is the tested scope of the assertion (endpoint|prefix|host).
+	// It is part of the claim: a route-level observation must not silently
+	// become a host-wide premise. An unusable scope rejects the declaration
+	// instead of widening it.
+	AppliesTo *model.FactScope `json:"applies_to,omitempty"`
 	// FromFactIDs is playbook-only: a tactic names the facts it was learned
 	// from, and those become Playbook.FromFactIDs. Facts do not have this field
 	// — the ledger records no per-claim edge, and a declared one is ignored with
@@ -62,6 +67,11 @@ type DeclaredFact struct {
 	// never derives a second, review-dependent confidence label and never
 	// rewrites this value.
 	Confidence string `json:"confidence"`
+	// ClaimForm is how far the assertion reaches: observation (default),
+	// generalization or hypothesis. Absent means a line written before the field
+	// existed and reads as observation; a value outside the three is rejected
+	// with the line, never downgraded in place.
+	ClaimForm string `json:"claim_form,omitempty"`
 	// Severity is the optional grade the writer declares for this conclusion:
 	// critical|high|medium|low. It is a label, not part of the assertion; an
 	// unknown value is dropped (and reported) rather than coerced to a tier.
@@ -91,6 +101,10 @@ type DeclaredFact struct {
 	// From maps a resolved file to its provenance, when the model declared one
 	// ("url:<u>" or "artifact:<id>"). It is recorded, never guessed.
 	From map[string]string `json:"-"`
+	// Conditions maps a resolved file to the auth/principal/request vector it
+	// was captured under. It is recorded, never inferred, and it travels with
+	// the evidence row so "same route, different credential" is a join.
+	Conditions map[string]*model.EvidenceConditions `json:"-"`
 	// Refs are the declared citations that produced no file: a url, an
 	// artifact id, or a file that no longer exists. They do not make the fact
 	// true — they make it checkable by a human, which is why the fact is kept
@@ -120,6 +134,10 @@ type EvidenceRef struct {
 	File     string
 	URL      string
 	Artifact string
+	// Conditions is the declared condition vector of this capture. It is
+	// recorded on the evidence row; a malformed vector is reported and the
+	// unusable field is dropped, never coerced to "anonymous".
+	Conditions *model.EvidenceConditions
 }
 
 // parseEvidenceRefs accepts both shapes. An object without a file names a
@@ -145,10 +163,13 @@ func parseEvidenceRefs(raw json.RawMessage) ([]EvidenceRef, bool) {
 			continue
 		}
 		var obj struct {
-			File     string `json:"file"`
-			Path     string `json:"path"`
-			URL      string `json:"url"`
-			Artifact string `json:"artifact"`
+			File      string                 `json:"file"`
+			Path      string                 `json:"path"`
+			URL       string                 `json:"url"`
+			Artifact  string                 `json:"artifact"`
+			Auth      string                 `json:"auth"`
+			Principal string                 `json:"principal"`
+			Request   *model.EvidenceRequest `json:"request"`
 		}
 		if err := json.Unmarshal(item, &obj); err != nil {
 			return nil, false
@@ -157,10 +178,15 @@ func parseEvidenceRefs(raw json.RawMessage) ([]EvidenceRef, bool) {
 		if file == "" {
 			file = strings.TrimSpace(obj.Path)
 		}
+		conditions := &model.EvidenceConditions{Auth: obj.Auth, Principal: obj.Principal, Request: obj.Request}
+		if conditions.Auth == "" && conditions.Principal == "" && conditions.Request == nil {
+			conditions = nil
+		}
 		out = append(out, EvidenceRef{
-			File:     file,
-			URL:      strings.TrimSpace(obj.URL),
-			Artifact: strings.TrimSpace(obj.Artifact),
+			File:       file,
+			URL:        strings.TrimSpace(obj.URL),
+			Artifact:   strings.TrimSpace(obj.Artifact),
+			Conditions: conditions,
 		})
 	}
 	return out, true
@@ -385,6 +411,27 @@ func readDeclared(casesRoot, workDir string, start int64, final bool) (Declared,
 				"facts.jsonl 第 %d 行的 kind/title 无效（kind=%q），整行无法入账", d.Lines, df.Kind))
 			continue
 		}
+		if scope, reason := model.NormalizeScope(df.AppliesTo); reason != "" {
+			// A declared scope that cannot be represented is not dropped back to
+			// host-wide: that is exactly the widening this field exists to stop.
+			d.Bad++
+			d.Warnings = append(d.Warnings, fmt.Sprintf(
+				"facts.jsonl 第 %d 行的 %s，整行无法入账", d.Lines, reason))
+			continue
+		} else {
+			df.AppliesTo = scope
+		}
+		if form, reason := model.NormalizeClaimForm(df.ClaimForm); reason != "" {
+			// An unknown form is not read as observation: that would silently
+			// upgrade a hypothesis the writer meant to flag. Reject the line and
+			// name the value, the same way an unusable scope is handled.
+			d.Bad++
+			d.Warnings = append(d.Warnings, fmt.Sprintf(
+				"facts.jsonl 第 %d 行的 %s，整行无法入账", d.Lines, reason))
+			continue
+		} else {
+			df.ClaimForm = form
+		}
 		if df.Kind != "playbook" && len(df.FromFactIDs) > 0 {
 			// The row will not keep the edge. Saying so is the point: an ignored
 			// citation that looks recorded is how a direction ends up believing
@@ -408,7 +455,7 @@ func readDeclared(casesRoot, workDir string, start int64, final bool) (Declared,
 		if df.Outcome != model.PlaybookDeadEnd {
 			df.Outcome = model.PlaybookSuccess
 		}
-		ev, from, citations, evidenceWarnings, ok := resolveEvidenceRefs(casesRoot, workDir, df.Title, df.EvidenceRaw)
+		ev, from, conditions, citations, evidenceWarnings, ok := resolveEvidenceRefs(casesRoot, workDir, df.Title, df.EvidenceRaw)
 		d.Warnings = append(d.Warnings, evidenceWarnings...)
 		if !ok {
 			d.Bad++
@@ -421,6 +468,7 @@ func readDeclared(casesRoot, workDir string, start int64, final bool) (Declared,
 		}
 		df.Evidence = ev
 		df.From = from
+		df.Conditions = conditions
 		df.Refs = citations
 
 		df.Location = fmt.Sprintf(".saker/facts.jsonl#bytes=%d-%d", consumed-n, consumed)
@@ -566,13 +614,14 @@ const evidenceOutOfBoundsWarning = "路径越界，必须相对本轮 case 目�
 // Every citation that cannot be opened is also reported as a warning (with the
 // fact title), so "evidence silently lost" becomes "the run row says which path
 // to fix" (task-17). Warnings are deduped per path inside one declaration.
-func resolveEvidenceRefs(casesRoot, workDir, title string, raw json.RawMessage) ([]string, map[string]string, []model.Ref, []string, bool) {
+func resolveEvidenceRefs(casesRoot, workDir, title string, raw json.RawMessage) ([]string, map[string]string, map[string]*model.EvidenceConditions, []model.Ref, []string, bool) {
 	refs, ok := parseEvidenceRefs(raw)
 	if !ok {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, nil, false
 	}
 	out := make([]string, 0, len(refs))
 	var from map[string]string
+	var conditions map[string]*model.EvidenceConditions
 	var citations []model.Ref
 	var warnings []string
 	seen := map[string]bool{}
@@ -610,7 +659,7 @@ func resolveEvidenceRefs(casesRoot, workDir, title string, raw json.RawMessage) 
 		if ref.File == "" {
 			// A source without a file: checkable by a human, not openable here.
 			if ref.URL == "" && ref.Artifact == "" {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, nil, false
 			}
 			if ref.URL != "" {
 				add(model.RefURL, ref.URL)
@@ -628,7 +677,7 @@ func resolveEvidenceRefs(casesRoot, workDir, title string, raw json.RawMessage) 
 			// but the warning names the path so the next round can correct it
 			// instead of the loss being silent (task-17).
 			warn(evidenceOutOfBoundsWarning, ref.File)
-			return nil, nil, nil, warnings, false
+			return nil, nil, nil, nil, warnings, false
 		case evidenceMissing:
 			reason := "文件不存在（已作为引用保留）"
 			if near := missingEvidenceHint(workDir, rel); near != "" {
@@ -648,9 +697,20 @@ func resolveEvidenceRefs(casesRoot, workDir, title string, raw json.RawMessage) 
 				}
 				from[rel] = source + ":" + loc
 			}
+			if ref.Conditions != nil {
+				normalized, reason := model.NormalizeConditions(ref.Conditions)
+				if reason != "" {
+					warn(reason+"；条件已丢弃，证据本身保留", ref.File)
+				} else if normalized != nil {
+					if conditions == nil {
+						conditions = make(map[string]*model.EvidenceConditions, len(refs))
+					}
+					conditions[rel] = normalized
+				}
+			}
 		}
 	}
-	return out, from, citations, warnings, true
+	return out, from, conditions, citations, warnings, true
 }
 
 // source splits the declared origin into its scheme and locator. The url wins

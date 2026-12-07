@@ -118,6 +118,10 @@ func goldenDB() store.DB {
 			FromFactIDs:    []string{"f_goldenpremise"},
 			ContextFactIDs: []string{"f_goldenctx"},
 		}},
+		Evidence: []model.Evidence{{
+			ID: "ev_golden1", RunID: "r_golden", IntentID: "in_golden0001",
+			Name: "golden.html", URI: "in_golden0001/raw/golden.html",
+		}},
 		Facts: []model.Fact{
 			{
 				ID: "f_goldenpremise", Kind: "host",

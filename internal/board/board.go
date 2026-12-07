@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kksty/saker/internal/coverage"
 	"github.com/kksty/saker/internal/model"
 	"github.com/kksty/saker/internal/store"
 )
@@ -68,6 +69,14 @@ type View struct {
 	// is derived from facts, not from the scope text: the program does not
 	// parse scope (D59), it only shows what was actually observed.
 	Coverage []CoverageItem `json:"coverage,omitempty"`
+	// CoverageSummary counts the ledger-derived scope cells: how many were
+	// tested (a result plus evidence) and how many were only discovered.
+	// Nil on an empty ledger, so the existing board JSON is unchanged there.
+	CoverageSummary *CoverageSummary `json:"coverage_summary,omitempty"`
+	// CoverageBlindSpots is the bounded glance at the discovered-but-untested
+	// cells. It carries labels and the supporting fact id, never prose. The
+	// full list is read on demand through /api/coverage.
+	CoverageBlindSpots []CoverageBlindSpot `json:"coverage_blind_spots,omitempty"`
 	// Coordination is the cross-direction occupancy view: which recorded entities
 	// several running directions are on, and which completed external actions
 	// changed an entity without a fact recording the new state. It is read-only:
@@ -211,6 +220,30 @@ type CoverageItem struct {
 	Running bool `json:"running,omitempty"`
 }
 
+// CoverageBlindSpotLimit bounds the blind-spot list on the board and in the
+// commander prompt. The full enumeration stays behind /api/coverage.
+const CoverageBlindSpotLimit = 10
+
+// CoverageSummary is the ledger-derived cell count: "tested" means a fact for
+// the cell carries both a result and evidence. "hosts" counts the hosts that
+// appear in at least one cell.
+type CoverageSummary struct {
+	Tested   int `json:"tested"`
+	Untested int `json:"untested"`
+	Hosts    int `json:"hosts"`
+}
+
+// CoverageBlindSpot is one discovered cell nobody has tested yet. It is a
+// pointer at the evidence, not a conclusion: Host/Selector/Condition are the
+// recorded structured fields and Fact is the row that contributed the cell.
+type CoverageBlindSpot struct {
+	Host         string `json:"host"`
+	SelectorKind string `json:"selector_kind"`
+	Selector     string `json:"selector"`
+	Condition    string `json:"condition,omitempty"`
+	Fact         string `json:"fact,omitempty"`
+}
+
 type Counts struct {
 	Total   int `json:"total"`
 	Pending int `json:"pending"`
@@ -291,6 +324,14 @@ type Item struct {
 	// prefix to mark facts whose session lives outside the ledger.
 	SourceRef string `json:"source_ref,omitempty"`
 	Evidence  int    `json:"evidence,omitempty"`
+	// AppliesTo is the tested scope of a fact row (nil for intent rows and for
+	// facts declared before scopes existed). It is the claim's own boundary:
+	// a reader must not widen it into a host-wide premise.
+	AppliesTo *model.FactScope `json:"applies_to,omitempty"`
+	// Tags are the recorded labels of a fact row. The prompt projection keeps
+	// the result:* polarity on clue rows, so a dead end stays recognisable
+	// instead of collapsing into "线索" with no outcome.
+	Tags []string `json:"tags,omitempty"`
 	// Refs is how many citations this fact made that have no bytes. It is not
 	// folded into Evidence: the two answer different questions (D44).
 	Refs      int       `json:"refs,omitempty"`
@@ -506,14 +547,39 @@ func ForPrompt(v View) View {
 	out.Stopped = promptItems(v.Stopped)
 	out.Waiting = promptItems(v.Waiting)
 	out.Running = promptItems(v.Running)
+	// Blind spots are label rows (host/selector/condition plus the fact id),
+	// so there is no prose to clip. Keep the bounded list and the counts; the
+	// full enumeration is a read, not part of the round prompt.
+	if v.CoverageSummary != nil {
+		summary := *v.CoverageSummary
+		out.CoverageSummary = &summary
+	}
+	out.CoverageBlindSpots = promptBlindSpots(v.CoverageBlindSpots)
 	out.PromptDigest = promptDigest(out)
 	return out
 }
 
+// promptBlindSpots copies at most CoverageBlindSpotLimit rows. Build already
+// caps the list; the clip here keeps a hand-built View from widening the
+// prompt, without mutating the input.
+func promptBlindSpots(spots []CoverageBlindSpot) []CoverageBlindSpot {
+	if len(spots) == 0 {
+		return nil
+	}
+	if len(spots) > CoverageBlindSpotLimit {
+		spots = spots[:CoverageBlindSpotLimit]
+	}
+	return append([]CoverageBlindSpot(nil), spots...)
+}
+
 // ForSession projects the fact-derived fields a session may read. Active
-// non-note rows keep their text; note rows are redacted because a clue is
-// reference material, not a conclusion. Coverage and ports aggregate the
-// operator's whole ledger and are omitted for sessions.
+// non-note rows keep their text; a note keeps its title, scope and result
+// polarity but not its body, because a clue is reference material, not a
+// conclusion — and an anonymous "线索" row made every dead end unreadable.
+// Coverage (the host map) and ports aggregate the operator's whole ledger and
+// are omitted for sessions. The derived scope cells stay: they are labels and
+// fact ids, never prose, and they are the same bounded material the commander
+// prompt carries.
 func ForSession(v View) View {
 	v.RecentFacts = decisionFacts(v.RecentFacts)
 	v.Coverage, v.Ports = nil, nil
@@ -536,10 +602,30 @@ func decisionFacts(items []Item) []Item {
 	for i, it := range items {
 		if it.Kind != "note" {
 			it.Summary = promptClip(it.Summary, PromptSummaryRunes)
+			it.Tags = append([]string(nil), it.Tags...)
 		} else {
-			it = Item{ID: it.ID, Kind: it.Kind, Summary: "线索：内容不进入决策上下文"}
+			// A clue is reference material, so its body stays out of the
+			// decision context. Its title and result polarity do not: dropping
+			// both turned every dead end into the same anonymous line, and the
+			// next round had no way to see that a route was already tried
+			// (f_3uyhqjz was re-probed across intents).
+			it.Summary = "线索：正文不进入决策上下文"
+			it.Tags = resultTags(it.Tags)
 		}
 		out[i] = it
+	}
+	return out
+}
+
+// resultTags keeps only the recorded outcome labels of a clue row. Other tags
+// stay out of the decision context: they are retrieval labels, not conclusions,
+// and the projection exists to keep a clue an index entry.
+func resultTags(tags []string) []string {
+	var out []string
+	for _, tag := range tags {
+		if strings.HasPrefix(tag, model.ResultPrefix) {
+			out = append(out, tag)
+		}
 	}
 	return out
 }
@@ -806,6 +892,8 @@ func BuildFromDB(db store.DB, limit int) View {
 				Kind:      f.Kind,
 				Origin:    originOf(f.Origin),
 				SourceRef: f.SourceRef,
+				AppliesTo: f.AppliesTo,
+				Tags:      append([]string(nil), f.Tags...),
 				Evidence:  len(f.EvidenceIDs),
 				Refs:      len(f.Refs),
 				IntentID:  f.IntentID,
@@ -1043,6 +1131,28 @@ func BuildFromDB(db store.DB, limit int) View {
 	// The cross-direction projection closes the build: it reads the same frozen
 	// snapshot, so its counts and the board's counts describe one moment.
 	v.Coordination = coordinationOf(db, limit)
+	// Scope-cell coverage: same snapshot, same "what was actually observed"
+	// rule as the host map above. An empty ledger leaves both fields nil so the
+	// existing board JSON keeps its shape; the API still reports zero cells.
+	if cov := coverage.Build(db); len(cov.Cells) > 0 {
+		v.CoverageSummary = &CoverageSummary{
+			Tested:   cov.Tested,
+			Untested: cov.Untested,
+			Hosts:    len(cov.Hosts),
+		}
+		for _, c := range cov.BlindSpots {
+			if len(v.CoverageBlindSpots) >= CoverageBlindSpotLimit {
+				break
+			}
+			v.CoverageBlindSpots = append(v.CoverageBlindSpots, CoverageBlindSpot{
+				Host:         c.Host,
+				SelectorKind: c.SelectorKind,
+				Selector:     c.Selector,
+				Condition:    c.Condition,
+				Fact:         c.Fact,
+			})
+		}
+	}
 	return v
 }
 

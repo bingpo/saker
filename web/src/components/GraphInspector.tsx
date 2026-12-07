@@ -16,6 +16,7 @@ import {
   statusLabel,
 } from '@/lib/format'
 import type { Intent, RunPulse } from '@/lib/types'
+import { receiptLines, receiptSummary } from '@/lib/goal-receipt'
 
 function statusText(status?: string, stopped?: boolean, intent?: Intent): string {
   if (!status) return ''
@@ -373,6 +374,33 @@ export function GraphInspector({
                     title={goal.note}
                     mono={false}
                   />
+                )}
+                {/* The stamp's material census. "总量未知" is the honest total
+                    for a prose acceptance scope; the counts are material rows,
+                    not a coverage ratio. */}
+                {goal.coverage_receipt && (
+                  <>
+                    <Meta label="覆盖回执" value={receiptSummary(goal.coverage_receipt)} mono={false} />
+                    {receiptLines(goal.coverage_receipt).map((line) => (
+                      <Meta
+                        key={line.label}
+                        label={line.label}
+                        value={line.text}
+                        className="line-clamp-2"
+                        title={line.text}
+                        mono={false}
+                      />
+                    ))}
+                    {goal.coverage_receipt.note && (
+                      <Meta
+                        label="回执口径"
+                        value={goal.coverage_receipt.note}
+                        className="line-clamp-3"
+                        title={goal.coverage_receipt.note}
+                        mono={false}
+                      />
+                    )}
+                  </>
                 )}
                 {goal.completed_at && <Meta label="达成" value={fmtTime(goal.completed_at)} />}
                 {/* The seal is a historical receipt: when a cited fact changed, the

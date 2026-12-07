@@ -355,7 +355,7 @@ func handoffSection(db store.DB, in model.Intent, h model.Handoff, auth handoffA
 			// Same display rule as an ordinary dispatch: the id, kind and
 			// evidence index are fixed, and the body follows the current ledger
 			// row and claim version.
-			b.WriteString(renderFact(f))
+			b.WriteString(renderFact(f, factConditionLabels(db, f)...))
 		}
 	}
 	if len(h.Evidence) > 0 {

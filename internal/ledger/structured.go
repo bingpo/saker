@@ -42,6 +42,18 @@ func NormalizeStructured(df *DeclaredFact, casesRoot, workDir string) ([]string,
 	if df.Title == "" || !factKinds[df.Kind] {
 		return warnings, fmt.Errorf("%w：kind/title 无效（kind=%q）", ErrInvalidDeclaration, df.Kind)
 	}
+	if scope, reason := model.NormalizeScope(df.AppliesTo); reason != "" {
+		return warnings, fmt.Errorf("%w：%s", ErrInvalidDeclaration, reason)
+	} else {
+		df.AppliesTo = scope
+	}
+	// The form is normalized by the same helper as the file channel. An unknown
+	// value rejects the declaration instead of being read as observation.
+	if form, reason := model.NormalizeClaimForm(df.ClaimForm); reason != "" {
+		return warnings, fmt.Errorf("%w：%s", ErrInvalidDeclaration, reason)
+	} else {
+		df.ClaimForm = form
+	}
 	if df.DeclarationID == "" && df.SourceRef == "" {
 		return warnings, fmt.Errorf("%w：需要 declaration_id 或 source_ref，同一工具调用里的不同声明必须各有身份", ErrInvalidDeclaration)
 	}
@@ -73,12 +85,12 @@ func NormalizeStructured(df *DeclaredFact, casesRoot, workDir string) ([]string,
 	if df.ObservedAt != nil && df.ObservedAt.IsZero() {
 		df.ObservedAt = nil
 	}
-	evidence, from, refs, evidenceWarnings, ok := resolveEvidenceRefs(casesRoot, workDir, df.Title, df.EvidenceRaw)
+	evidence, from, conditions, refs, evidenceWarnings, ok := resolveEvidenceRefs(casesRoot, workDir, df.Title, df.EvidenceRaw)
 	warnings = append(warnings, evidenceWarnings...)
 	if !ok {
 		return warnings, fmt.Errorf("%w：证据列表无法解析，路径必须相对本轮 case 目录且落在项目 cases 目录内", ErrInvalidDeclaration)
 	}
-	df.Evidence, df.From, df.Refs = evidence, from, refs
+	df.Evidence, df.From, df.Conditions, df.Refs = evidence, from, conditions, refs
 	// The location is provenance for a ledger row, not a byte span. The
 	// invocation on the fact carries the exact call identity.
 	identity := df.DeclarationID
@@ -148,7 +160,7 @@ func (g *Ingestor) DeclareStructured(runID, intentID, caseRoot, workDir string, 
 	}
 	evidenceIDs := make([]string, 0, len(df.Evidence))
 	for _, rel := range df.Evidence {
-		id, addErr := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, df.From[rel])
+		id, addErr := g.addEvidenceFor(runID, intentID, caseRoot, workDir, rel, df.From[rel], df.Conditions[rel])
 		if addErr != nil {
 			warnings = append(warnings, fmt.Sprintf(
 				"事实「%s」的证据「%s」无法登记：%v", clipRunes(df.Title, 80), clipRunes(rel, 120), addErr))

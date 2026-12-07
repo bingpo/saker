@@ -601,7 +601,8 @@ func (s *Store) AddEvidence(e model.Evidence) (model.Evidence, error) {
 	if e.Digest != "" && e.IntentID != "" {
 		for _, old := range s.db.Evidence {
 			if old.IntentID == e.IntentID && old.URI == e.URI && old.Digest == e.Digest &&
-				old.SourceURI == e.SourceURI && old.From == e.From && old.Name == e.Name && old.Mime == e.Mime && old.Size == e.Size {
+				old.SourceURI == e.SourceURI && old.From == e.From && old.Name == e.Name && old.Mime == e.Mime && old.Size == e.Size &&
+				old.Conditions.Equal(e.Conditions) {
 				return old, nil
 			}
 		}
@@ -1017,14 +1018,14 @@ func (s *Store) Goals() []model.Goal {
 // and carry its own evidence; the byte check of those originals runs in the API
 // handlers before this is called.
 func (s *Store) PinGoal(id, evidenceID, note string, from []string) (model.Goal, error) {
-	return s.PinGoalByRun(id, evidenceID, note, from, "")
+	return s.PinGoalByRun(id, evidenceID, note, from, "", nil)
 }
 
 // PinGoalByRun is PinGoal with the stamp's author: the commander run that
 // completed the goal, or "" for the operator's manual pin (and for every stamp
 // written before MetByRun existed). ReopenGoal's caller uses this to decide
 // whether a session may withdraw the stamp at all.
-func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun string) (model.Goal, error) {
+func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun string, coverage *model.CoverageReceipt) (model.Goal, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	evidenceID = strings.TrimSpace(evidenceID)
@@ -1099,6 +1100,7 @@ func (s *Store) PinGoalByRun(id, evidenceID, note string, from []string, byRun s
 		s.db.Goals[i].FromClaimVersions = claims
 		s.db.Goals[i].CompletedAt = &now
 		s.db.Goals[i].MetByRun = strings.TrimSpace(byRun)
+		s.db.Goals[i].Coverage = coverage
 		// The stamp is the explicit acceptance record; the run that wrote it
 		// contributed acceptance evidence at this moment.
 		s.noteRunAcceptanceLocked(byRun, now)
@@ -1130,6 +1132,7 @@ func (s *Store) ReopenGoal(id string) (model.Goal, error) {
 			return model.Goal{}, fmt.Errorf("目标 %s 已关闭", id)
 		}
 		s.db.Goals[i].Met = false
+		s.db.Goals[i].Coverage = nil
 		s.db.Goals[i].EvidenceID = ""
 		s.db.Goals[i].Note = ""
 		s.db.Goals[i].From = nil

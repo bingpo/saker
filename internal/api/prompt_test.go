@@ -42,6 +42,63 @@ func testDB() store.DB {
 	}
 }
 
+// A conclusion must carry the conditions it was observed under. "403" alone is
+// not a fact about the endpoint: it is a fact about one identity under one
+// request. The row says what was recorded, and says "无记录" when no condition
+// was recorded — never "anonymous" and never "other identities were tested".
+func TestFactRenderingKeepsObservationConditions(t *testing.T) {
+	db := testDB()
+	db.Evidence = []model.Evidence{
+		{
+			ID: "e_anon", RunID: "r_1", IntentID: "in_new", Name: "anon-403.txt",
+			URI: "in_new/raw/anon-403.txt",
+			Conditions: &model.EvidenceConditions{
+				Auth: model.AuthAnonymous, Principal: "none",
+				Request: &model.EvidenceRequest{Method: "GET", Path: "/admin"},
+			},
+		},
+		{ID: "e_legacy", RunID: "r_1", IntentID: "in_new", Name: "legacy.txt", URI: "in_new/raw/legacy.txt"},
+	}
+	db.Facts = []model.Fact{
+		{
+			ID: "f_anon", Kind: "note", Title: "匿名访问 /admin 被拒",
+			Summary: "GET /admin 返回 403", DeclaredConfidence: "observed",
+			EvidenceIDs: []string{"e_anon"},
+		},
+		{
+			ID: "f_legacy", Kind: "note", Title: "旧证据没有条件",
+			Summary: "有原件但未记录身份", DeclaredConfidence: "observed",
+			EvidenceIDs: []string{"e_legacy"},
+		},
+	}
+	db.Intents[0].FromFactIDs = []string{"f_anon", "f_legacy"}
+
+	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
+	for _, want := range []string{
+		"身份/现场：auth=anonymous",
+		"principal=none",
+		"request=GET /admin",
+		"（未记录其他条件）",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("premise does not carry the recorded condition %q:\n%s", want, p)
+		}
+	}
+	// The legacy row must not be upgraded to anonymous, and the renderer must
+	// not claim the other identities were tested.
+	for _, unwanted := range []string{"auth=anonymous principal=none request=GET /admin；身份/现场：无记录"} {
+		if strings.Contains(p, unwanted) {
+			t.Fatalf("unexpected condition rendering %q", unwanted)
+		}
+	}
+	if strings.Count(p, "身份/现场：无记录") != 1 {
+		t.Fatalf("unrecorded conditions must render exactly once for the legacy row:\n%s", p)
+	}
+	if strings.Contains(p, "其他身份已测试") || strings.Contains(p, "其他身份未被拒绝") {
+		t.Fatalf("renderer asserted an untested identity:\n%s", p)
+	}
+}
+
 // A dispatch names its premises by fact id. When the ledger cannot resolve one,
 // the brief must say the premise is unproven — not that it may be ignored, which
 // is the same as defaulting an unknown to "does not matter".

@@ -29,8 +29,9 @@ func TestDispatchPromptRendersSameEntityAttempts(t *testing.T) {
 			{ID: "f_host", Kind: "host", Title: "10.0.0.5", EntityRef: "host:10.0.0.5"},
 			{
 				ID: "f_ftp", Kind: "note", Title: "FTP 匿名登录被拒", EntityRef: "host:10.0.0.5",
-				Tags: []string{model.TagAttempt, model.ResultDenied},
-				Doc:  "vsftpd 2.3.4；530 Login incorrect；证据 ev_ftp", CreatedAt: created, ObservedAt: &backfilled,
+				AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/ftp/login"},
+				Tags:      []string{model.TagAttempt, model.ResultDenied},
+				Doc:       "vsftpd 2.3.4；530 Login incorrect；证据 ev_ftp", CreatedAt: created, ObservedAt: &backfilled,
 			},
 			{
 				ID: "f_ssh", Kind: "note", Title: "SSH 常见口令被限速", EntityRef: "host:10.0.0.5",
@@ -47,7 +48,7 @@ func TestDispatchPromptRendersSameEntityAttempts(t *testing.T) {
 		},
 	}
 	p := BuildPrompt(db, db.Intents[0], "", "", "", 0, false)
-	for _, want := range []string{"## 本目标已试", "FTP 匿名登录被拒", "530 Login incorrect", "SSH 常见口令被限速", "（blocked）"} {
+	for _, want := range []string{"## 本目标已试", "FTP 匿名登录被拒", "[endpoint:/ftp/login]", "530 Login incorrect", "SSH 常见口令被限速", "（blocked）"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("attempt section is missing %q:\n%s", want, p)
 		}

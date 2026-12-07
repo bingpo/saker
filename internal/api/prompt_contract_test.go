@@ -91,6 +91,12 @@ func TestHandoffContractIsTheSingleDeclarationSchema(t *testing.T) {
 		// "leave it empty when there is no stable identity" wording sent real runs
 		// into a reject-and-retry loop against the validator.
 		"`declaration_id` 或 `source_ref` 至少",
+		// The claim's tested scope and the evidence condition vector are the
+		// two structural fields a route-level observation was missing; the
+		// schema must name them or writers cannot record them.
+		`"applies_to":{"kind":"endpoint|prefix|host"`,
+		`"auth":"anonymous|token|role"`,
+		`"claim_form":"observation|generalization|hypothesis"`,
 	} {
 		if !strings.Contains(handoff, want) {
 			t.Errorf("mandatory handoff schema missing %q:\n%s", want, handoff)

@@ -40,9 +40,10 @@ func TestListEvidencePaginationAndFilters(t *testing.T) {
 	legacy := add("legacy", "in_2", "", when.Add(-time.Second), 3)
 	add("other-run", "in_1", "r2", when, 11)
 	add("other-intent", "in_3", "r1", when, 13)
-	if _, err := st.AddFact(model.Fact{
+	refFact, err := st.AddFact(model.Fact{
 		IntentID: "in_1", Kind: "artifact", Title: "登记引用", EvidenceIDs: []string{a.ID},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,6 +71,24 @@ func TestListEvidencePaginationAndFilters(t *testing.T) {
 	referenced := getPage("?intent=in_1&run=r1&referenced=true")
 	if len(referenced.Evidence) != 1 || referenced.Evidence[0].ID != a.ID {
 		t.Fatalf("referenced page: %+v", referenced)
+	}
+	// The evidence row carries the reverse index of the facts that cite it, so
+	// the console's 关联事实 column is a read, not a client-side join. It is
+	// derived per response; the stored evidence row is unchanged.
+	rowsRes := evidenceGET(t, mux, "/api/evidence?intent=in_1&run=r1&referenced=true")
+	defer rowsRes.Body.Close()
+	var rows struct {
+		Evidence []struct {
+			ID      string   `json:"id"`
+			FactIDs []string `json:"fact_ids"`
+		} `json:"evidence"`
+	}
+	if err := json.NewDecoder(rowsRes.Body).Decode(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows.Evidence) != 1 || rows.Evidence[0].ID != a.ID ||
+		len(rows.Evidence[0].FactIDs) != 1 || rows.Evidence[0].FactIDs[0] != refFact.ID {
+		t.Fatalf("evidence fact index = %+v, want [%s]", rows.Evidence, refFact.ID)
 	}
 	unreferenced := getPage("?intent=in_1&run=r1&referenced=false")
 	if len(unreferenced.Evidence) != 2 || unreferenced.Evidence[0].ID != newer.ID || unreferenced.Evidence[1].ID != b.ID {

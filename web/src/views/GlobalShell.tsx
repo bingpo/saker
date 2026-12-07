@@ -24,16 +24,24 @@ import { createPrefetchRegistry } from '@/lib/prefetch'
 // library, the template library and the model settings. None of it belongs to
 // one engagement, so it lives outside /p/<id>/ and never shows a project
 // selector.
+//
+// 漏洞库不再是 rail 上的一级入口：项目侧已把它并进「发现与证据」的漏洞 tab，
+// 跨项目库从那个 tab 的「全局漏洞库」链接进入。路由与 loader 保留，所以
+// /g/?view=vulns 仍是一个可分享、可直达的实例库地址。
 const GLOBAL_NAV = [
   { id: 'fleet', label: '态势', icon: Radar },
   { id: 'projects', label: '项目', icon: FolderKanban },
   { id: 'kb', label: '世界知识', icon: BookOpen },
-  { id: 'vulns', label: '漏洞库', icon: ShieldAlert },
   { id: 'pocs', label: 'POC 库', icon: SquareTerminal },
 ] as const
 
+// 隐藏的一级页面：不在 rail 里出现，但 `?view=` 仍解析它，并有自己的标题与 loader。
+const GLOBAL_HIDDEN_VIEWS = [
+  { id: 'vulns', label: '漏洞库', icon: ShieldAlert },
+] as const
+
 const SETTINGS = { id: 'settings', label: '设置', icon: SettingsIcon } as const
-const GLOBAL_VIEWS = [...GLOBAL_NAV, SETTINGS] as const
+const GLOBAL_VIEWS = [...GLOBAL_NAV, ...GLOBAL_HIDDEN_VIEWS, SETTINGS] as const
 type GlobalView = (typeof GLOBAL_VIEWS)[number]['id']
 
 // One loader per page, used twice: `lazy` renders it and the hover prefetch

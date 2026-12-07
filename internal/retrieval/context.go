@@ -76,6 +76,29 @@ func deliveryChanges(page ChangePage) DeliveryChangePage {
 	return out
 }
 
+// clipSurveyFacts keeps the survey a summary layer. projectSessionDelivery
+// replaces a survey row with the live ledger row when its claim is unchanged
+// (ProjectSessionFacts), which restores Doc and the provenance fields the
+// caller had just cleared. Measured on the long projects, ten survey facts were
+// ~44 KB per commander round, ~23 KB of it `doc` bodies the reader can fetch by
+// id; that was the dominant prompt cost, not the board. Clipping is applied
+// after projection so a changed row cannot restore its body either.
+func clipSurveyFacts(facts []model.Fact) {
+	for i := range facts {
+		f := &facts[i]
+		f.Doc = ""
+		f.Invocation = nil
+		f.DeclarationRef = ""
+		f.Title = clip(f.Title, 160)
+		f.Summary = clip(f.Summary, 240)
+		// The declared-but-not-settled list is a signal, not a file manifest:
+		// keep the first few names and let the reader fetch the rest by id.
+		if len(f.PendingEvidence) > 5 {
+			f.PendingEvidence = append([]string(nil), f.PendingEvidence[:5]...)
+		}
+	}
+}
+
 func clip(s string, n int) string {
 	r := []rune(s)
 	if len(r) > n {
@@ -109,12 +132,6 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 	if e != nil {
 		return Context{}, e
 	}
-	for i := range survey.Facts {
-		f := &survey.Facts[i]
-		f.Doc = ""
-		f.Title = clip(f.Title, 160)
-		f.Summary = clip(f.Summary, 240)
-	}
 	db, _ := s.ReadView()
 	factIDs := []string{}
 	seen := map[string]bool{}
@@ -126,6 +143,7 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 	}
 	out := Context{DeliveryID: store.NewID("delivery"), Changes: deliveryChanges(changes), Survey: survey, Impacts: Impacts(db, factIDs), Acknowledge: "POST /api/context/ack with delivery_id after processing or explicitly retaining the references in state"}
 	projectSessionDelivery(s, &out)
+	clipSurveyFacts(out.Survey.Facts)
 	for i := range out.Impacts {
 		v := &out.Impacts[i]
 		v.IntentsTotal = len(v.Intents)
@@ -149,6 +167,7 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 	e = json.Unmarshal(saved.Payload, &out)
 	if e == nil {
 		projectSessionDelivery(s, &out)
+		clipSurveyFacts(out.Survey.Facts)
 	}
 	return out, e
 }

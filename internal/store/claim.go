@@ -37,13 +37,18 @@ func claimHash(f model.Fact) string {
 	})
 	base := f.DeclaredConfidence
 	// The struct field order is the hash contract: reordering fields changes
-	// every hash and would silently unverify the whole ledger.
+	// every hash and would silently unverify the whole ledger. The scope is
+	// appended last and omitted when nil, so rows written before scopes existed
+	// keep their stored hash exactly; a scoped assertion is a different claim
+	// and hashes differently even with identical wording.
 	raw, _ := json.Marshal(struct {
 		Kind, Entity, Summary, Doc, Confidence, Proof, Context string
 		Tags, Evidence                                         []string
 		Refs                                                   []model.Ref
 		ObservedAt                                             any
-	}{f.Kind, f.EntityRef, f.Summary, f.Doc, base, f.Proof, f.ExecutionContextRef, tags, evidence, refs, f.ObservedAt})
+		Scope                                                  *model.FactScope `json:"applies_to,omitempty"`
+		ClaimForm                                              string           `json:"claim_form,omitempty"`
+	}{f.Kind, f.EntityRef, f.Summary, f.Doc, base, f.Proof, f.ExecutionContextRef, tags, evidence, refs, f.ObservedAt, f.AppliesTo, f.ClaimForm})
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
 }

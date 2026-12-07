@@ -22,7 +22,6 @@ import {
   Activity,
   BookMarked,
   BrainCircuit,
-  Bug,
   ChevronUp,
   FileText,
   Gauge,
@@ -74,6 +73,7 @@ import type { RuntimeTab } from '@/views/ExecutionEnv'
 import type { RunTab } from '@/views/RunCenter'
 import type { StateTab } from '@/views/StateCenter'
 import { api, gotoProject } from '@/lib/api'
+import { pauseKindLabel } from '@/lib/append-goal'
 import { projectCloseoutGoal, projectPauseState } from '@/lib/project-controls'
 import { inboxBadge } from '@/lib/inbox-summary'
 import { useGraphSnapshot } from '@/lib/graph-data'
@@ -100,7 +100,6 @@ const PANEL_LOADERS = {
   runs: () => import('@/views/RunCenter').then((m) => ({ default: m.RunCenter })),
   access: () => import('@/views/Access').then((m) => ({ default: m.Access })),
   evidence: () => import('@/views/EvidenceHub').then((m) => ({ default: m.EvidenceHub })),
-  vulns: () => import('@/views/Vulns').then((m) => ({ default: m.Vulns })),
   playbooks: () => import('@/views/Playbooks').then((m) => ({ default: m.Playbooks })),
   reports: () => import('@/views/Reports').then((m) => ({ default: m.Reports })),
   commander: () => import('@/views/CommanderView').then((m) => ({ default: m.CommanderView })),
@@ -124,15 +123,15 @@ const MessagesView = lazy(PANEL_LOADERS.messages)
 const RunCenter = lazy(PANEL_LOADERS.runs)
 const Access = lazy(PANEL_LOADERS.access)
 const EvidenceHub = lazy(PANEL_LOADERS.evidence)
-const Vulns = lazy(PANEL_LOADERS.vulns)
 const Playbooks = lazy(PANEL_LOADERS.playbooks)
 const Reports = lazy(PANEL_LOADERS.reports)
 const CommanderView = lazy(PANEL_LOADERS.commander)
 const ExecutionEnv = lazy(PANEL_LOADERS.runtime)
 
 // ---------------------------------------------------------------------------
-// Navigation model (docs/34 §1.1). 13 rail items in 3 groups; six of them are
-// merged pages whose tabs live in `?tab=`.
+// Navigation model (docs/34 §1.1). 12 rail items in 3 groups; six of them are
+// merged pages whose tabs live in `?tab=`. 漏洞 is one of 证据's tabs now, not a
+// rail row of its own.
 // ---------------------------------------------------------------------------
 const NAV = [
   { id: 'overview', label: '概览', icon: LayoutDashboard },
@@ -143,7 +142,6 @@ const NAV = [
   { id: 'runs', label: '运行', icon: Activity },
   { id: 'access', label: '访问与交接', icon: ShieldCheck },
   { id: 'evidence', label: '证据', icon: Paperclip },
-  { id: 'vulns', label: '漏洞', icon: Bug },
   { id: 'playbooks', label: '战场知识', icon: BookMarked },
   { id: 'reports', label: '报告', icon: FileText },
   { id: 'commander', label: '决策', icon: BrainCircuit },
@@ -154,7 +152,7 @@ type ViewID = (typeof NAV)[number]['id']
 
 const NAV_GROUPS: { label: string; items: readonly ViewID[] }[] = [
   { label: '项目现场', items: ['overview', 'graph', 'state', 'docs', 'messages', 'runs', 'access'] },
-  { label: '发现与证据', items: ['evidence', 'vulns', 'playbooks', 'reports'] },
+  { label: '发现与证据', items: ['evidence', 'playbooks', 'reports'] },
   { label: '指挥与运行', items: ['commander', 'runtime'] },
 ]
 
@@ -169,7 +167,7 @@ type TabID = RunTab | RuntimeTab | CommanderTab | EvidenceTab | StateTab
 const RUN_TABS = ['runs', 'workers', 'actions'] as const satisfies readonly RunTab[]
 const RUNTIME_TABS = ['nodes', 'terminal', 'repl', 'toolbox'] as const satisfies readonly RuntimeTab[]
 const COMMANDER_TABS = ['decisions', 'memory'] as const satisfies readonly CommanderTab[]
-const EVIDENCE_TABS = ['evidence', 'traffic', 'assets'] as const satisfies readonly EvidenceTab[]
+const EVIDENCE_TABS = ['vulns', 'evidence', 'traffic', 'assets'] as const satisfies readonly EvidenceTab[]
 const STATE_TABS = ['state', 'focus'] as const satisfies readonly StateTab[]
 
 const GROUP_TABS: Record<GroupID, { tabs: readonly TabID[]; default: TabID }> = {
@@ -197,7 +195,8 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
   evidence: { view: 'evidence' },
   traffic: { view: 'evidence', tab: 'traffic' },
   assets: { view: 'evidence', tab: 'assets' },
-  vulns: { view: 'vulns' },
+  // 漏洞已并入证据组：项目侧旧深链 `?view=vulns` 仍落到漏洞 tab，而不是另开一页。
+  vulns: { view: 'evidence', tab: 'vulns' },
   playbooks: { view: 'playbooks' },
   reports: { view: 'reports' },
   commander: { view: 'commander' },
@@ -226,7 +225,7 @@ const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   run_group: 'runs',
   run_status: 'runs',
   intent: 'state',
-  vuln: 'vulns',
+  vuln: 'evidence',
   // One exact call to point at, and the session that owns it when the run id is
   // not known yet (an approval names its session, not its run).
   call: 'runs',
@@ -311,6 +310,9 @@ interface ViewRoute {
 function recordTab(view: ViewID, params: URLSearchParams): TabID | undefined {
   if (view === 'runs' && (params.get('run') || params.get('run_group') || params.get('run_status'))) return 'runs'
   if (view === 'state' && (params.get('intent') || params.get('goal'))) return 'state'
+  // 一条漏洞记录由漏洞 tab 渲染；`?vuln=` 单独出现时 resolveRoute 也已补上
+  // `view=vulns`，这里保证显式 `?view=evidence&vuln=…` 也打开那个 tab。
+  if (view === 'evidence' && params.get('vuln')) return 'vulns'
   return undefined
 }
 
@@ -757,9 +759,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         onOpenFact={openFact}
       />
     ) : view === 'evidence' ? (
-      <EvidenceHub tab={tab as EvidenceTab} onTab={selectTab} />
-    ) : view === 'vulns' ? (
-      <Vulns lockedProject={current} />
+      <EvidenceHub tab={tab as EvidenceTab} onTab={selectTab} lockedProject={current} />
     ) : view === 'runs' ? (
       <RunCenter
         tab={tab as RunTab}
@@ -825,6 +825,26 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
     : false
   // A closeout in flight is not "parked": resume resumes the closeout's outcome.
   const resumeBlocked = paused && resumeAction ? !resumeAction.enabled : false
+  // The shared header now carries the pause cause, not just the button's hover
+  // title: one line says why the project is parked and what the visible resume
+  // control will do. It is built only from the values the control already uses
+  // (pause reason + kind, and the backend action contract), so the sentence and
+  // the button cannot disagree, and the line never blocks the button.
+  const resumeLabel = commanderStoodBy ? '继续当前目标' : '继续项目'
+  const pauseCause = pauseReason.trim()
+  const pauseKindText = pauseKind ? pauseKindLabel(pauseKind) : ''
+  const pauseNote = paused
+    ? [
+        pauseCause
+          ? `暂停原因：${pauseCause}${pauseKindText ? `（${pauseKindText}）` : ''}`
+          : `暂停原因：${pauseKindText || '后端未提供暂停原因'}`,
+        resumeAction
+          ? `「${resumeLabel}」${resumeAction.enabled ? '可用' : '不可用'}：${
+              resumeAction.reason || '后端未说明原因'
+            }`
+          : `「${resumeLabel}」可用：点击后恢复决策并重新派发待办意图`,
+      ].join('；')
+    : ''
 
   // The board counters are a quiet meta line, not chips: label at 11px ink-3,
   // the number mono/tabular at ink-2, groups separated by a hairline. They sit
@@ -1014,6 +1034,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
             stats,
             controls,
             projectName,
+            pauseNote: pauseNote || undefined,
             error: actionError || loadError || (view !== 'overview' ? boardState.error : undefined) || (graphActive ? graph.error || runsError : undefined),
           }}
         >

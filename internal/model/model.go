@@ -5,6 +5,7 @@
 package model
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -497,6 +498,77 @@ type DeclarationInvocation struct {
 	CallID    string `json:"call_id,omitempty"`
 }
 
+// FactScope is where an assertion applies. It is part of the claim: two
+// observations with the same summary but different scopes are different
+// claims, and a scope-free fact cannot be mounted as a premise for an endpoint
+// it never observed.
+//
+// Kind names the granularity the writer actually tested:
+//
+//	endpoint — one concrete route ("/web/pw/base/getCroProvMedTreatment")
+//	prefix   — every route under a path prefix ("/web/pw/")
+//	host     — the whole recorded entity, the level EntityRef already expressed
+//
+// Value is a path (for endpoint/prefix) or a host identity (for host). It is
+// recorded exactly as the writer declared it: the ledger never widens a scope,
+// never normalises a path into a prefix, and never infers a missing scope from
+// prose or from the title.
+type FactScope struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+// Scope kinds.
+const (
+	ScopeEndpoint = "endpoint"
+	ScopePrefix   = "prefix"
+	ScopeHost     = "host"
+)
+
+// NormalizeScope validates one declared scope and returns it trimmed, or a
+// reason why it is unusable. An unusable scope is not silently dropped or
+// widened: the caller rejects the declaration, because a writer that meant a
+// narrow scope must not end up with a host-wide one.
+func NormalizeScope(s *FactScope) (*FactScope, string) {
+	if s == nil {
+		return nil, ""
+	}
+	kind := strings.ToLower(strings.TrimSpace(s.Kind))
+	value := strings.TrimSpace(s.Value)
+	switch kind {
+	case ScopeEndpoint, ScopePrefix:
+		if value == "" || !strings.HasPrefix(value, "/") {
+			return nil, fmt.Sprintf("scope 无效：kind=%s 的 value 必须是以 / 开头的路径（value=%q）", kind, value)
+		}
+	case ScopeHost:
+		if value == "" {
+			return nil, "scope 无效：kind=host 的 value 不能为空"
+		}
+	default:
+		return nil, fmt.Sprintf("scope 无效：kind 只能是 endpoint|prefix|host（kind=%q）", s.Kind)
+	}
+	return &FactScope{Kind: kind, Value: value}, ""
+}
+
+// Label renders a scope for prompt and console rows: "endpoint:/x", "host:h".
+func (s *FactScope) Label() string {
+	if s == nil {
+		return ""
+	}
+	return s.Kind + ":" + s.Value
+}
+
+// Result returns the first result:* tag value, or "" when none is recorded.
+// It reads the recorded tag only; nothing is inferred from the summary.
+func (f Fact) Result() string {
+	for _, tag := range f.Tags {
+		if strings.HasPrefix(tag, ResultPrefix) {
+			return strings.TrimSpace(strings.TrimPrefix(tag, ResultPrefix))
+		}
+	}
+	return ""
+}
+
 type Fact struct {
 	// DeclarationID is the writer's stable identity for this observation: the
 	// same id re-declared means "the same observation, updated"; a different id
@@ -526,21 +598,32 @@ type Fact struct {
 	// from prose, and it is part of the claim fingerprint.
 	ExecutionContextRef string `json:"execution_context_ref,omitempty"`
 	EntityRef           string `json:"entity_ref,omitempty"`
-	SourceRunID         string `json:"source_run_id,omitempty"`
-	DeclarationRef      string `json:"declaration_ref,omitempty"`
-	ID                  string `json:"id"`
-	IntentID            string `json:"intent_id"`
-	Kind                string `json:"kind"` // host|service|cred|vuln|loot|artifact|note
-	Title               string `json:"title"`
-	Summary             string `json:"summary"`
-	Doc                 string `json:"doc,omitempty"`
+	// AppliesTo is the tested scope of this assertion (see FactScope). It is
+	// part of the claim and part of claimHash: a narrower or wider scope is a
+	// different assertion, and a reader must never widen it on the way out.
+	AppliesTo      *FactScope `json:"applies_to,omitempty"`
+	SourceRunID    string     `json:"source_run_id,omitempty"`
+	DeclarationRef string     `json:"declaration_ref,omitempty"`
+	ID             string     `json:"id"`
+	IntentID       string     `json:"intent_id"`
+	Kind           string     `json:"kind"` // host|service|cred|vuln|loot|artifact|note
+	Title          string     `json:"title"`
+	Summary        string     `json:"summary"`
+	Doc            string     `json:"doc,omitempty"`
 	// DeclaredConfidence is the writer's own claim about how this was obtained:
 	// observed (something was seen) or inferred (read off, guessed, derived).
 	// The store never rewrites it — an inference must not become an observation
 	// by being forgotten. It is part of the assertion fingerprint, so re-declaring
 	// a different base is a new claim version.
 	DeclaredConfidence string `json:"declared_confidence,omitempty"`
-	Origin             string `json:"origin,omitempty"` // declared|derived|heuristic
+	// ClaimForm says how far the assertion reaches: observation (default),
+	// generalization (a pattern stated across conditions) or hypothesis (not yet
+	// confirmed). Empty is a legacy row and reads as observation; a read never
+	// rewrites it. The form is a reader-facing annotation — it does not decide
+	// whether the conclusion holds — and it is not part of store.claimHash, so
+	// re-labelling it does not bump the claim version.
+	ClaimForm string `json:"claim_form,omitempty"`
+	Origin    string `json:"origin,omitempty"` // declared|derived|heuristic
 	// Severity is an optional label: critical|high|medium|low, empty = ungraded.
 	// It is bookkeeping, not part of the assertion — it is deliberately absent
 	// from store.claimHash, so re-grading a proven conclusion keeps its version
@@ -613,6 +696,37 @@ const AssumptionLabel = "假设（推断）"
 // rather than observed. DeclaredConfidence is the writer's own claim and the
 // store never rewrites it (store.AddFact only fills it when empty).
 func (f Fact) Assumption() bool { return f.DeclaredConfidence == "inferred" }
+
+// Claim forms. They label how far a recorded assertion reaches; none of them is
+// a verification state, and no read path converts one into another.
+const (
+	ClaimFormObservation    = "observation"
+	ClaimFormGeneralization = "generalization"
+	ClaimFormHypothesis     = "hypothesis"
+)
+
+// NormalizeClaimForm is the single write-time normaliser for a declared form.
+// It returns the trimmed lowercase value and, for a value that cannot be
+// recorded as written, an empty value plus the reason. An empty input is not an
+// error: it means the line did not declare a form, and the row reads as
+// observation. Nothing is silently downgraded to observation.
+func NormalizeClaimForm(raw string) (string, string) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	switch value {
+	case "", ClaimFormObservation, ClaimFormGeneralization, ClaimFormHypothesis:
+		return value, ""
+	}
+	return "", fmt.Sprintf("claim_form 只能是 observation|generalization|hypothesis（得到 %q）", raw)
+}
+
+// ClaimFormOrDefault returns the recorded form, or observation when the row
+// predates the field. It never writes the fallback back onto the row.
+func (f Fact) ClaimFormOrDefault() string {
+	if f.ClaimForm == "" {
+		return ClaimFormObservation
+	}
+	return f.ClaimForm
+}
 
 // Ref is where a claim says its support lives, when that place is not a file
 // the ledger can open. Scheme is one of the Ref* constants below.
@@ -878,6 +992,137 @@ const (
 	MessageNote     = "note"
 )
 
+// EvidenceConditions is the condition vector one capture was taken under. It
+// answers "same route, which credential?" from recorded fields instead of
+// prose: auth is the credential class, Principal is the recorded identity (a
+// role name, a user id, an account label), and Request is the fingerprint of
+// the call that produced the bytes.
+//
+// The ledger records these and never gates on them: an anonymous capture and a
+// token capture of the same route coexist as two rows, and deciding what that
+// comparison means stays with the reader.
+type EvidenceConditions struct {
+	// Auth is the credential class: anonymous|token|role. Empty means the
+	// writer did not record one (not "anonymous").
+	Auth      string           `json:"auth,omitempty"`
+	Principal string           `json:"principal,omitempty"`
+	Request   *EvidenceRequest `json:"request,omitempty"`
+}
+
+// EvidenceRequest is the request fingerprint of a capture: the method, the
+// path, and the parameter names that were exercised (values are evidence, not
+// identity, and are not copied here).
+type EvidenceRequest struct {
+	Method string   `json:"method,omitempty"`
+	Path   string   `json:"path,omitempty"`
+	Params []string `json:"params,omitempty"`
+}
+
+// Auth condition values. They are labels, not an enum the write path
+// reinterprets: an unknown value is reported and dropped rather than coerced
+// to "anonymous".
+const (
+	AuthAnonymous = "anonymous"
+	AuthToken     = "token"
+	AuthRole      = "role"
+)
+
+// NormalizeConditions validates and trims one declared condition vector.
+// It returns nil when nothing was declared, and a reason when a declared value
+// cannot be recorded as written (an unknown auth class). The caller drops the
+// bad field with a warning; it never becomes "anonymous".
+func NormalizeConditions(c *EvidenceConditions) (*EvidenceConditions, string) {
+	if c == nil {
+		return nil, ""
+	}
+	out := &EvidenceConditions{
+		Auth:      strings.ToLower(strings.TrimSpace(c.Auth)),
+		Principal: strings.TrimSpace(c.Principal),
+	}
+	switch out.Auth {
+	case "", AuthAnonymous, AuthToken, AuthRole:
+	default:
+		return nil, fmt.Sprintf("auth 只能是 anonymous|token|role（得到 %q）", c.Auth)
+	}
+	if c.Request != nil {
+		req := &EvidenceRequest{
+			Method: strings.ToUpper(strings.TrimSpace(c.Request.Method)),
+			Path:   strings.TrimSpace(c.Request.Path),
+		}
+		seen := map[string]bool{}
+		for _, p := range c.Request.Params {
+			p = strings.TrimSpace(p)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			req.Params = append(req.Params, p)
+		}
+		if req.Method != "" || req.Path != "" || len(req.Params) > 0 {
+			out.Request = req
+		}
+	}
+	if out.Auth == "" && out.Principal == "" && out.Request == nil {
+		return nil, ""
+	}
+	return out, ""
+}
+
+// Equal reports whether two condition vectors record the same conditions. Nil
+// and an all-empty vector are different: nil means "not recorded", while an
+// explicitly empty object declared nothing either, so both compare equal only
+// when both are nil or both carry a field.
+func (c *EvidenceConditions) Equal(other *EvidenceConditions) bool {
+	if c == nil || other == nil {
+		return c == nil && other == nil
+	}
+	if c.Auth != other.Auth || c.Principal != other.Principal {
+		return false
+	}
+	if (c.Request == nil) != (other.Request == nil) {
+		return false
+	}
+	if c.Request == nil {
+		return true
+	}
+	if c.Request.Method != other.Request.Method || c.Request.Path != other.Request.Path {
+		return false
+	}
+	if len(c.Request.Params) != len(other.Request.Params) {
+		return false
+	}
+	for i := range c.Request.Params {
+		if c.Request.Params[i] != other.Request.Params[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Label renders the recorded condition for a row: "auth=anonymous principal=…".
+func (c *EvidenceConditions) Label() string {
+	if c == nil {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if c.Auth != "" {
+		parts = append(parts, "auth="+c.Auth)
+	}
+	if c.Principal != "" {
+		parts = append(parts, "principal="+c.Principal)
+	}
+	if c.Request != nil {
+		req := strings.TrimSpace(strings.TrimSpace(c.Request.Method + " " + c.Request.Path))
+		if req != "" {
+			parts = append(parts, "request="+req)
+		}
+		if len(c.Request.Params) > 0 {
+			parts = append(parts, "params="+strings.Join(c.Request.Params, ","))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 // Evidence is an original artifact. New rows point URI at a byte-for-byte
 // preserved copy under the case root and record its Digest, so a later rewrite
 // of the working path cannot silently change what the ledger proves. Rows
@@ -892,6 +1137,12 @@ type Evidence struct {
 	Mime     string `json:"mime,omitempty"`
 	Size     int64  `json:"size"`
 	URI      string `json:"uri"`
+	// Conditions records the auth state, principal and request fingerprint the
+	// capture was taken under. It is structured so "the same endpoint under a
+	// different credential" is a join over evidence rows instead of prose the
+	// platform cannot compare. Nil means the writer recorded none — it is not
+	// "anonymous", and a later reader must not fill it in.
+	Conditions *EvidenceConditions `json:"conditions,omitempty"`
 	// Digest is the SHA-256 (hex) of the preserved bytes URI opens. Empty means
 	// the row predates preservation or the source had no stable bytes.
 	Digest string `json:"digest,omitempty"`
@@ -904,6 +1155,82 @@ type Evidence struct {
 	// an address: the ledger still opens URI (D44).
 	From      string    `json:"from,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// CoverageReceipt is the material census written with a goal stamp. It answers
+// the question a boolean "met" hides: which items rest on a verified original,
+// which only have partial material, which the operator explicitly removed, and
+// whether the acceptance scope can be enumerated at all.
+//
+// It is a receipt, not a gate: the stamp still belongs to the operator or the
+// commander. When the scope is prose (the common case) TotalKnown is false and
+// Total is 0 — "total unknown" is the honest value, not a guessed percentage.
+// The receipt never rewrites itself; it records the revisions it was computed
+// against so a later reader can tell what was actually accepted.
+type CoverageReceipt struct {
+	At            time.Time `json:"at"`
+	GoalRevision  uint64    `json:"goal_revision,omitempty"`
+	ScopeRevision uint64    `json:"scope_revision,omitempty"`
+	// TotalKnown false means the acceptance scope is not an enumerable list;
+	// Total is then 0 and the lists below are material, not a coverage ratio.
+	TotalKnown bool `json:"total_known"`
+	Total      int  `json:"total,omitempty"`
+	// Covered/Untested are surface-cell counts. They are kept apart from the
+	// Full/Partial material lists on purpose: a list of preserved originals is
+	// not a coverage ratio, and counting material rows as if they were cells
+	// overstates how much of the declared surface was actually exercised.
+	Covered  int `json:"covered,omitempty"`
+	Untested int `json:"untested,omitempty"`
+	// Full are facts whose originals are present and verifiable.
+	Full []ReceiptItem `json:"full_evidence,omitempty"`
+	// Partial are facts whose support is not a verified original: a citation
+	// with no bytes, declared evidence that never settled, or an original that
+	// no longer matches its digest.
+	Partial []ReceiptItem `json:"partial_material,omitempty"`
+	// BlindSpots are declared surface cells the work did not test. They are
+	// recorded, not subtracted from Covered/Untested: the scorer would otherwise
+	// have to infer what "untested" means from the material list.
+	BlindSpots []ReceiptItem `json:"blind_spots,omitempty"`
+	// Excluded are operator-scope stop entries that explicitly removed entities
+	// or directions from the work. They are listed with their reason, never
+	// silently subtracted from a total.
+	Excluded []ReceiptExclusion `json:"excluded,omitempty"`
+	Note     string             `json:"note,omitempty"`
+}
+
+// ReceiptItem is one material row in a coverage receipt. Fact is empty for a
+// row that is not a fact (for example a whole intent that produced no evidence).
+type ReceiptItem struct {
+	// Key is the stable cell identity this row belongs to, when the row names
+	// one (host/path/condition). Waivers reference these keys and de-duplication
+	// uses them; it is not derived from the title.
+	Key    string `json:"key,omitempty"`
+	Fact   string `json:"fact,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// GoalCoverage is the declared acceptance surface of a goal: which hosts, path
+// prefixes and conditions the operator expects to be covered. Every list is
+// optional and empty means "not declared", never "cover nothing". Waivers name
+// ReceiptItem.Key values the operator explicitly excused. The field records the
+// scope; it does not decide whether the goal is met.
+type GoalCoverage struct {
+	Hosts        []string `json:"hosts,omitempty"`
+	PathPrefixes []string `json:"path_prefixes,omitempty"`
+	Conditions   []string `json:"conditions,omitempty"`
+	// Waivers are ReceiptItem.Key values the operator explicitly excused. They
+	// are kept as written, not expanded into the other lists.
+	Waivers []string `json:"waivers,omitempty"`
+}
+
+// ReceiptExclusion is one operator decision that removed work from the accepted
+// scope. The entry id and time are the source record.
+type ReceiptExclusion struct {
+	ID       string    `json:"id"`
+	At       time.Time `json:"at"`
+	Entities []string  `json:"entity_refs,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
 }
 
 // Goal is an operator-defined endpoint: Start is where the work begins (the
@@ -959,6 +1286,15 @@ type Goal struct {
 	// automatically — history keeps what was actually claimed then.
 	ReceiptStale   bool     `json:"receipt_stale,omitempty"`
 	ReceiptChanged []string `json:"receipt_changed,omitempty"`
+	// Coverage is the material census written with this stamp. Nil on goals
+	// stamped before receipts existed and on a reopened goal (the receipt
+	// describes a decision that no longer stands). It is never recomputed on
+	// read.
+	Coverage *CoverageReceipt `json:"coverage_receipt,omitempty"`
+	// CoverageScope is the acceptance surface the operator declared for this
+	// goal. Nil means none was declared; it is an input to the work, not a
+	// verdict, and no read path computes coverage from it here.
+	CoverageScope *GoalCoverage `json:"coverage_scope,omitempty"`
 	// IdempotencyKey makes an explicit "append a goal and continue" retry-safe:
 	// a repeated request with the same key returns the goal it already created
 	// instead of appending a second one. Empty on goals created by the commander

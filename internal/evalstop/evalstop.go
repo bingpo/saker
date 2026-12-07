@@ -37,6 +37,7 @@ package evalstop
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -122,6 +123,13 @@ type Evidence struct {
 	facts        map[string]struct{}
 	capabilities map[string]struct{}
 	access       map[string]struct{}
+	// coverage is the selector×condition×result set: a route (or prefix) was
+	// probed under a recorded condition and produced a recorded outcome,
+	// including a negative one. It is separate from the fact categories so a
+	// negative observation counts as new information without pretending the
+	// run obtained a capability. Repeating the same probe under the same
+	// condition adds nothing.
+	coverage map[string]struct{}
 }
 
 // NewEvidence returns an empty evidence set.
@@ -130,23 +138,39 @@ func NewEvidence() Evidence {
 		facts:        map[string]struct{}{},
 		capabilities: map[string]struct{}{},
 		access:       map[string]struct{}{},
+		coverage:     map[string]struct{}{},
 	}
 }
 
-// AddFact adds one ledger fact as acceptance evidence. A withdrawn row is not
-// evidence, and a note (kind=note) is a clue or a blocking note, never evidence
-// of acceptance — the b-02 loop kept writing such notes every round.
-func (e *Evidence) AddFact(f model.Fact) {
+// AddFact adds one ledger fact as acceptance evidence. conditions are the
+// recorded condition labels of its evidence rows (optional; unavailable while a
+// declaration is still pending settlement). A withdrawn row is not evidence.
+//
+// An ordinary fact counts by kind. A note never counts as a fact, but a note
+// that records a scoped outcome with at least one declared original is
+// information gain: "this route, under this condition, returned denied" is a
+// result the next round can use, and without it a run that only maps negative
+// space would be judged dry (the ybgfw and 503 cases). The b-02 loop's
+// unscoped note still counts as nothing: the key needs a scope, a result and a
+// declared original. The note's body still stays out of decision prompts; only
+// the recorded key is counted.
+func (e *Evidence) AddFact(f model.Fact, conditions ...string) {
 	if e == nil {
 		return
 	}
 	kind := strings.ToLower(strings.TrimSpace(f.Kind))
 	id := strings.TrimSpace(f.ID)
-	if id == "" || kind == kindNote || f.Withdrawn() {
+	if id == "" || f.Withdrawn() {
 		return
 	}
 	if e.facts == nil {
 		*e = NewEvidence()
+	}
+	if key := coverageKey(f, conditions); key != "" {
+		e.coverage[key] = struct{}{}
+	}
+	if kind == kindNote {
+		return
 	}
 	switch kind {
 	case kindCred, kindVuln, kindLoot, kindArtifact:
@@ -156,6 +180,35 @@ func (e *Evidence) AddFact(f model.Fact) {
 	default:
 		e.facts[id] = struct{}{}
 	}
+}
+
+// coverageKey is the progress identity of one coverage observation: the tested
+// selector, the recorded condition, and the outcome. "" means the fact does not
+// claim coverage: it records no scope, no result, or no original evidence, and
+// counting it would let a bare clue reset the dry-round stop line.
+//
+// Evidence may be pending at an eval boundary (the ledger attaches settled
+// evidence only at settlement), so a named original path is enough here; the
+// prompt contract calls that the declared original.
+func coverageKey(f model.Fact, conditions []string) string {
+	if f.AppliesTo == nil {
+		return ""
+	}
+	result := f.Result()
+	if result == "" {
+		return ""
+	}
+	if len(f.EvidenceIDs) == 0 && len(f.PendingEvidence) == 0 {
+		return ""
+	}
+	cond := make([]string, 0, len(conditions))
+	for _, c := range conditions {
+		if c = strings.TrimSpace(c); c != "" {
+			cond = append(cond, c)
+		}
+	}
+	slices.Sort(cond)
+	return "coverage\x00" + f.AppliesTo.Label() + "\x00" + result + "\x00" + strings.Join(cond, "|")
 }
 
 // AddAccess adds one reached target. key is the normalized host[:port] identity
@@ -175,7 +228,9 @@ func (e *Evidence) AddAccess(key string) {
 }
 
 // Count is the number of distinct pieces of evidence in the set.
-func (e Evidence) Count() int { return len(e.facts) + len(e.capabilities) + len(e.access) }
+func (e Evidence) Count() int {
+	return len(e.facts) + len(e.capabilities) + len(e.access) + len(e.coverage)
+}
 
 // union returns the set union without mutating either side.
 func (e Evidence) union(other Evidence) Evidence {
@@ -198,6 +253,12 @@ func (e Evidence) union(other Evidence) Evidence {
 	for key := range other.access {
 		out.access[key] = struct{}{}
 	}
+	for key := range e.coverage {
+		out.coverage[key] = struct{}{}
+	}
+	for key := range other.coverage {
+		out.coverage[key] = struct{}{}
+	}
 	return out
 }
 
@@ -219,6 +280,11 @@ func (e Evidence) gain(other Evidence) Gain {
 			g.Access++
 		}
 	}
+	for key := range other.coverage {
+		if _, seen := e.coverage[key]; !seen {
+			g.Coverage++
+		}
+	}
 	return g
 }
 
@@ -227,10 +293,13 @@ type Gain struct {
 	Facts        int
 	Capabilities int
 	Access       int
+	// Coverage is newly covered selector×condition×result space, including
+	// negative outcomes. It is progress even when nothing was obtained.
+	Coverage int
 }
 
 // Total reports whether the boundary added anything at all.
-func (g Gain) Total() int { return g.Facts + g.Capabilities + g.Access }
+func (g Gain) Total() int { return g.Facts + g.Capabilities + g.Access + g.Coverage }
 
 // Boundary is one evaluator status event reduced to the fields the stop line
 // judges.

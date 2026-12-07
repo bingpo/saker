@@ -44,6 +44,10 @@ const (
 	FocusReasonReference  = "reference"            // task.ContextFactIDs: explicitly referenced
 	FocusReasonProvenance = "provenance"           // TaskSources: the recorded ancestry of the task
 	FocusReasonSameEntity = "same_recorded_entity" // same recorded entity_ref, any branch
+	// FocusReasonSameScope is the claim's tested scope matching one of this
+	// task's mounted facts. It is narrower than the entity: a route-level
+	// observation is a hot neighbour of the same route, not of the whole host.
+	FocusReasonSameScope = "same_recorded_scope"
 )
 
 // FocusContract is the read contract every consumer of the projection gets,
@@ -68,7 +72,7 @@ type FocusContract struct {
 // a role or a tool. Keeping them as one exported value is what makes the model
 // input and the human API describe the same projection the same way.
 const (
-	FocusHeatNote = "temperature 说明本任务为何引用这一行：required/pinned/reference 为 hot，provenance/same_recorded_entity 为 warm，其余为 cold。" +
+	FocusHeatNote = "temperature 说明本任务为何引用这一行：required/pinned/reference 为 hot，provenance/same_recorded_entity/same_recorded_scope 为 warm，其余为 cold。" +
 		"hot 只表示任务依赖该行，不代表该事实为真或已有证据；是否采信由读者依据账本中的证据与断言版本自行判断。"
 	FocusStatusNote = "withdrawn 表示该事实已被作者或操作员撤回；missing 表示它被任务引用但当前快照里没有这一行；其余行为活跃记录；" +
 		"这些与「本页未加载」不是一回事，热度也不改变任何记录。核验记录是另行追加的独立记录，本投影不据此过滤或排序。"
@@ -132,6 +136,10 @@ type FocusFact struct {
 	Kind    string `json:"kind,omitempty"`
 	Title   string `json:"title,omitempty"`
 	Summary string `json:"summary,omitempty"`
+	// AppliesTo is the tested scope recorded on the fact, so a focus row says
+	// whether the observation covers one route, a prefix or the host. Nil is
+	// "no scope recorded", never "the whole host was tested".
+	AppliesTo *model.FactScope `json:"applies_to,omitempty"`
 	// Withdrawn marks the only state a fact records: the author or operator
 	// said the record should not stand. It is not a judgement about the
 	// assertion, and withdrawn rows stay readable.
@@ -365,6 +373,10 @@ func focusReasons(db store.DB, intentID string) (map[string][]string, error) {
 	// expanded transitively, so a run of same-entity observations does not drag
 	// in the whole ledger.
 	entities := map[string]bool{}
+	// Warm: the tested scope of the same mounted facts. It is a narrower seed
+	// than the entity: a worker on /api/x should see the other observations of
+	// /api/x first, not every record of the host. Only recorded scopes seed it.
+	scopes := map[string]bool{}
 	for _, ref := range task.InterestEntityRefs {
 		if ref != "" {
 			entities[ref] = true
@@ -379,13 +391,22 @@ func focusReasons(db store.DB, intentID string) (map[string][]string, error) {
 		wanted[id] = true
 	}
 	for _, f := range db.Facts {
-		if f.EntityRef != "" && wanted[f.ID] {
+		if !wanted[f.ID] {
+			continue
+		}
+		if f.EntityRef != "" {
 			entities[f.EntityRef] = true
+		}
+		if scope := factScopeKey(f); scope != "" {
+			scopes[scope] = true
 		}
 	}
 	for _, f := range db.Facts {
 		if f.EntityRef != "" && entities[f.EntityRef] {
 			addReason(f.ID, FocusReasonSameEntity)
+		}
+		if scope := factScopeKey(f); scope != "" && scopes[scope] {
+			addReason(f.ID, FocusReasonSameScope)
 		}
 	}
 	return reasons, nil
@@ -394,12 +415,22 @@ func focusReasons(db store.DB, intentID string) (map[string][]string, error) {
 // focusRow materializes the summary layer for one fact. It is the only place a
 // FocusFact is built from a ledger row, so the API page and the whole-projection
 // consumer cannot disagree about a row.
+// factScopeKey pairs the recorded entity with the tested scope. A path alone
+// is not an endpoint: /api/x on two hosts is two different observations.
+func factScopeKey(f model.Fact) string {
+	if f.AppliesTo == nil {
+		return ""
+	}
+	return f.EntityRef + "\x00" + f.AppliesTo.Label()
+}
+
 func focusRow(f model.Fact, reasons map[string][]string, versions map[string]uint64) FocusFact {
 	row := FocusFact{
 		ID:        f.ID,
 		Kind:      f.Kind,
 		Title:     clip(f.Title, FocusTitleRunes),
 		Summary:   clip(f.Summary, FocusSummaryRunes),
+		AppliesTo: f.AppliesTo,
 		Withdrawn: f.Withdrawn(),
 		Reasons:   reasons[f.ID],
 		SourceRun: f.SourceRunID,
@@ -435,7 +466,7 @@ func focusTemperature(reasons []string) string {
 		switch reason {
 		case FocusReasonRequired, FocusReasonPinned, FocusReasonReference:
 			return FocusHot
-		case FocusReasonProvenance, FocusReasonSameEntity:
+		case FocusReasonProvenance, FocusReasonSameEntity, FocusReasonSameScope:
 			warm = true
 		}
 	}

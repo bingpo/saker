@@ -241,6 +241,39 @@ func TestColdLayerKeepsOldFactsQueryable(t *testing.T) {
 	}
 }
 
+// A focus row must say how wide the observation was. Without the recorded
+// scope a reader sees only a summary and a host, and the route-level
+// observation reads like a host-wide premise (f_hmt5k3s).
+func TestFocusRowCarriesTheRecordedScope(t *testing.T) {
+	s := ledger(t)
+	t.Cleanup(func() { _ = s.Close() })
+	scoped, err := s.AddFact(model.Fact{
+		Kind: "note", Title: "接口无 token", Summary: "返回 163396",
+		AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/web/pw/base/getCroProvMedTreatment"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateIntent(model.Intent{Title: "scope fixture", FromFactIDs: []string{scoped.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, version := s.ReadView()
+	versions, err := s.FactVersionsAt(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := FocusItems(db, task.ID, versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := focusRowsByID(rows)[scoped.ID]
+	if row.AppliesTo == nil || row.AppliesTo.Kind != model.ScopeEndpoint ||
+		row.AppliesTo.Value != "/web/pw/base/getCroProvMedTreatment" {
+		t.Fatalf("focus row scope = %+v, want the recorded endpoint scope", row.AppliesTo)
+	}
+}
+
 func TestFocusMissingAndWithdrawnPremisesAreExplicit(t *testing.T) {
 	s := ledger(t)
 	t.Cleanup(func() { _ = s.Close() })
@@ -395,4 +428,68 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// A route-level observation is a hot neighbour of the same route, not of the
+// whole host. Before same_recorded_scope, a worker on /api/x saw every record
+// sharing the host as "same entity" and had to re-read the host's history to
+// find the one path it was actually testing.
+func TestFocusSurfacesTheSameRecordedScope(t *testing.T) {
+	s := ledger(t)
+	t.Cleanup(func() { _ = s.Close() })
+	mounted, err := s.AddFact(model.Fact{
+		Kind: "note", Title: "匿名 /api/x 403",
+		EntityRef: "host:10.0.0.5",
+		AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/api/x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameScope, err := s.AddFact(model.Fact{
+		Kind: "note", Title: "带 token /api/x 200",
+		EntityRef: "host:10.0.0.5",
+		AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/api/x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHostOtherScope, err := s.AddFact(model.Fact{
+		Kind: "note", Title: "/admin 越权",
+		EntityRef: "host:10.0.0.5",
+		AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/admin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.AddFact(model.Fact{
+		Kind: "note", Title: "别的主机",
+		EntityRef: "host:10.0.0.9",
+		AppliesTo: &model.FactScope{Kind: model.ScopeEndpoint, Value: "/api/x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateIntent(model.Intent{Title: "same scope", FromFactIDs: []string{mounted.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, version := s.ReadView()
+	versions, err := s.FactVersionsAt(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := FocusItems(db, task.ID, versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := focusRowsByID(rows)
+	if !hasReason(byID[sameScope.ID], FocusReasonSameScope) || byID[sameScope.ID].Temperature != FocusWarm {
+		t.Fatalf("same scope row = %+v, want warm same_recorded_scope", byID[sameScope.ID])
+	}
+	if !hasReason(byID[sameHostOtherScope.ID], FocusReasonSameEntity) || hasReason(byID[sameHostOtherScope.ID], FocusReasonSameScope) {
+		t.Fatalf("same host, other scope = %+v, want same entity only", byID[sameHostOtherScope.ID])
+	}
+	if hasReason(byID[other.ID], FocusReasonSameScope) {
+		t.Fatalf("a different host's /api/x must not inherit the scope: %+v", byID[other.ID])
+	}
 }

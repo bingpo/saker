@@ -27,7 +27,7 @@ func TestEnsureWritesEmbeddedSkills(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"name: saker-report", "findings.json"} {
+	for _, want := range []string{"name: saker-report", "findings.json", "覆盖与盲区", "blind_spots", "总量未知"} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("skill body missing %q", want)
 		}

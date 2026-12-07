@@ -18,6 +18,22 @@ func detachGoal(g model.Goal) model.Goal {
 		at := *g.CompletedAt
 		g.CompletedAt = &at
 	}
+	if g.Coverage != nil {
+		c := *g.Coverage
+		c.Full = append([]model.ReceiptItem(nil), g.Coverage.Full...)
+		c.Partial = append([]model.ReceiptItem(nil), g.Coverage.Partial...)
+		c.BlindSpots = append([]model.ReceiptItem(nil), g.Coverage.BlindSpots...)
+		c.Excluded = append([]model.ReceiptExclusion(nil), g.Coverage.Excluded...)
+		g.Coverage = &c
+	}
+	if g.CoverageScope != nil {
+		scope := *g.CoverageScope
+		scope.Hosts = append([]string(nil), g.CoverageScope.Hosts...)
+		scope.PathPrefixes = append([]string(nil), g.CoverageScope.PathPrefixes...)
+		scope.Conditions = append([]string(nil), g.CoverageScope.Conditions...)
+		scope.Waivers = append([]string(nil), g.CoverageScope.Waivers...)
+		g.CoverageScope = &scope
+	}
 	return g
 }
 
@@ -118,6 +134,10 @@ func detachFact(f model.Fact) model.Fact {
 	if f.RetractedAt != nil {
 		at := *f.RetractedAt
 		f.RetractedAt = &at
+	}
+	if f.AppliesTo != nil {
+		scope := *f.AppliesTo
+		f.AppliesTo = &scope
 	}
 	f.EvidenceIDs = append([]string(nil), f.EvidenceIDs...)
 	f.PendingEvidence = append([]string(nil), f.PendingEvidence...)

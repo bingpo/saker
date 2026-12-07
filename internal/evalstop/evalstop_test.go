@@ -175,6 +175,45 @@ func TestNotesAreCluesNotAcceptanceEvidence(t *testing.T) {
 	}
 }
 
+// A scoped negative observation is information gain. The ybgfw run only produced
+// "this route, under this condition, is empty/denied" results; the old rule
+// counted only new facts, so a run that mapped negative space looked dry and the
+// evaluator loop cut it (and the 503 routes were re-probed across intents).
+// The key is selector×condition×result, so re-probing the same pair is still dry.
+func TestScopedNegativeNoteWithOriginalIsProgress(t *testing.T) {
+	o := New(Policy{DryRounds: 2}, time.Time{})
+	empty := NewEvidence()
+	denied := fact("f_denied", "note")
+	denied.AppliesTo = &model.FactScope{Kind: model.ScopeEndpoint, Value: "/ybgfw/queryUserByStatusPage"}
+	denied.Tags = []string{"result:denied"}
+	denied.PendingEvidence = []string{"raw/empty-list.json"} // named original, not yet settled
+
+	judge(t, o, startEvent(1, 0), empty, false)
+	d := judge(t, o, endEvent(1, 0, false, ""), denialEvidence(denied), false)
+	if d.Stop || d.DryRounds != 0 || d.Gain.Coverage != 1 {
+		t.Fatalf("scoped denial = %+v, want one coverage gain and no dry round", d)
+	}
+	// The same selector/condition/result re-read is not a second piece of
+	// progress: repeating a probe must not keep the loop alive.
+	judge(t, o, startEvent(2, 0), empty, false)
+	if d := judge(t, o, endEvent(2, 0, false, ""), denialEvidence(denied), false); d.Gain.Coverage != 0 || d.DryRounds != 1 {
+		t.Fatalf("repeated denial = %+v, want no gain and dry 1", d)
+	}
+
+	// A clue without a scope, a result or an original is still not progress.
+	bare := fact("f_bare", "note")
+	judge(t, o, startEvent(3, 0), empty, false)
+	if d := judge(t, o, endEvent(3, 0, false, ""), denialEvidence(bare), false); !d.Stop || d.Cause != CauseNoProgress {
+		t.Fatalf("bare clue = %+v, want the no-progress stop", d)
+	}
+}
+
+func denialEvidence(f model.Fact) Evidence {
+	e := NewEvidence()
+	e.AddFact(f)
+	return e
+}
+
 // A new target access counts even before a ledger fact names it: the run's own
 // HTTP observations are acceptance evidence of a new target. Re-probing the same
 // service is not.

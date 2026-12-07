@@ -1319,9 +1319,38 @@ func (r *Runner) debounce(ctx context.Context, reason string) (string, bool) {
 	}
 }
 
+// blindSpotsUnwaived reports whether any open, met goal still carries a
+// Coverage.BlindSpots key that its declared CoverageScope did not waive. It is
+// a stop line, not a dispatch gate: the goal may be stamped, but the declared
+// surface is not closed until the operator either tests the cell or names its
+// Key in Waivers, so auto-pause must wait for one more decision round.
+//
+// Goals without a CoverageScope — every goal written before the field existed —
+// keep the old behaviour exactly: a met goal is finished. Duplicate blind-spot
+// rows are harmless: the answer is a boolean and waiving a key covers it once.
+func blindSpotsUnwaived(goals []model.Goal) bool {
+	for _, g := range goals {
+		if g.Closed || !g.Met || g.CoverageScope == nil || g.Coverage == nil {
+			continue
+		}
+		waived := make(map[string]bool, len(g.CoverageScope.Waivers))
+		for _, k := range g.CoverageScope.Waivers {
+			waived[k] = true
+		}
+		for _, bs := range g.Coverage.BlindSpots {
+			if !waived[bs.Key] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *Runner) needsAttention() bool {
-	for _, g := range r.Store.Goals() {
-		if !g.Closed && (!g.Met || g.ReceiptStale) {
+	goals := r.Store.Goals()
+	unwaived := blindSpotsUnwaived(goals)
+	for _, g := range goals {
+		if !g.Closed && (!g.Met || g.ReceiptStale || unwaived) {
 			return true
 		}
 	}
@@ -1349,11 +1378,20 @@ func (r *Runner) needsAttention() bool {
 // A project with no goals is deliberately not finished — it may be a fresh
 // engagement the operator is still setting up, and auto-pausing it would fight
 // the next click.
+//
+// A stamped goal whose declared coverage still has unwaived blind spots is not
+// complete: the receipt already names the cells, the commander must either test
+// them or the operator must waive their Keys. That is why this checks the stop
+// line directly as well as through needsAttention().
 func (r *Runner) workFinished() bool {
 	if r.Store == nil || r.needsAttention() {
 		return false
 	}
-	for _, g := range r.Store.Goals() {
+	goals := r.Store.Goals()
+	if blindSpotsUnwaived(goals) {
+		return false
+	}
+	for _, g := range goals {
 		if !g.Closed {
 			return true
 		}

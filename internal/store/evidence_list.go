@@ -23,6 +23,32 @@ type EvidencePage struct {
 	NextCursor string           `json:"next_cursor,omitempty"`
 }
 
+// EvidenceFactIDs returns, for every evidence id, the ids of the facts whose
+// EvidenceIDs name it. It is the reverse index the evidence list needs to show
+// "which claim does this original support"; it is derived on read, never stored,
+// so a fact correction or withdrawal changes the answer without a migration.
+func (s *Store) EvidenceFactIDs() map[string][]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[string][]string{}
+	for _, f := range s.db.Facts {
+		for _, id := range f.EvidenceIDs {
+			if id == "" {
+				continue
+			}
+			out[id] = append(out[id], f.ID)
+		}
+	}
+	for id := range out {
+		// A declaration may cite the same file twice; the reverse index is a set,
+		// not a repeat count (a duplicate id would also duplicate React keys in
+		// the console's fact column).
+		slices.Sort(out[id])
+		out[id] = slices.Compact(out[id])
+	}
+	return out
+}
+
 // EvidencePage reads evidence and the current fact references under one ledger
 // lock. The cursor identifies the last row's sort position even if a later
 // fact update changes whether that row matches the filter.

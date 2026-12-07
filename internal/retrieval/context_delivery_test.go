@@ -103,3 +103,56 @@ func TestSessionDeliveryRechecksWithdrawnFactOnReplay(t *testing.T) {
 		}
 	}
 }
+
+// The survey is a summary layer, not a second copy of the ledger. A changed
+// fact used to be restored to its live row by ProjectSessionFacts after the
+// caller cleared Doc/Title/Summary, so ten survey facts carried ~23 KB of doc
+// bodies per commander round (measured on p-2vacfb). The test pins that the
+// projection cannot undo the clip.
+func TestSurveyFactsStayInTheSummaryLayer(t *testing.T) {
+	s := ledger(t)
+	doc := strings.Repeat("命令与原始输出。", 4000)
+	f, err := s.AddFact(model.Fact{
+		Kind: "vuln", Title: "很长的事实", Summary: "摘要",
+		Doc:            doc,
+		ClaimHash:      strings.Repeat("a", 64),
+		DeclarationRef: "structured#call=call_1#decl=d_1",
+		Invocation:     &model.DeclarationInvocation{RunID: "r_1", SessionID: "s_1", TurnID: "t_1", CallID: "c_1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := WorkingContext(s, "commander")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *model.Fact
+	for i := range ctx.Survey.Facts {
+		if ctx.Survey.Facts[i].ID == f.ID {
+			got = &ctx.Survey.Facts[i]
+			break
+		}
+	}
+	if got == nil {
+		t.Fatalf("survey missing %s: %+v", f.ID, ctx.Survey.Facts)
+	}
+	if got.Doc != "" {
+		t.Fatalf("survey restored the doc body (%d runes)", len([]rune(got.Doc)))
+	}
+	if got.Invocation != nil || got.DeclarationRef != "" {
+		t.Fatalf("survey kept provenance fields the reader can fetch by id: %+v", got)
+	}
+	// ClaimHash stays: it is the identity the replay projection uses to tell a
+	// current row from a superseded one. It is an opaque 64-char fingerprint,
+	// not a body.
+	if got.ClaimHash == "" {
+		t.Fatal("survey lost the claim hash needed for replay visibility")
+	}
+	raw, err := json.Marshal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > 4096 {
+		t.Fatalf("one summary fact produced %d bytes; the survey is not a body", len(raw))
+	}
+}

@@ -1454,6 +1454,16 @@ function FrontierPanel({
   // The server keeps parked directions out of the working frontier view.
   const stopped = items.filter((item) => !item.ready).length
   const ordered = items.toSorted((a, b) => Number(hasFrontierIssue(b)) - Number(hasFrontierIssue(a)))
+  // Default to the rows that ask something of the operator — stopped/failed
+  // (`ready` false) or a mounted premise that no longer stands. Ready rows with
+  // intact premises are still one click away through 「全部 N」; this is a view
+  // filter, not a claim that the hidden rows are unimportant. Waiting-for-human
+  // rows have their own always-visible section above, and parked directions
+  // never reach this list (the server keeps them out of the working frontier).
+  const [showAll, setShowAll] = useState(false)
+  const attention = ordered.filter(hasFrontierIssue)
+  const visible = showAll ? ordered : attention
+  const hidden = ordered.length - attention.length
   return (
     <Panel
       title={
@@ -1472,9 +1482,23 @@ function FrontierPanel({
         </span>
       }
       extra={
-        <Button size="xs" variant="ghost" onClick={onOpen}>
-          图谱
-        </Button>
+        <div className="flex items-center gap-1">
+          {hidden > 0 && (
+            <Button
+              size="xs"
+              variant={showAll ? 'outline' : 'ghost'}
+              aria-expanded={showAll}
+              aria-controls="overview-frontier-list"
+              onClick={() => setShowAll((value) => !value)}
+              data-testid="overview-frontier-toggle"
+            >
+              {showAll ? `只看需注意 ${attention.length}` : `全部 ${ordered.length}`}
+            </Button>
+          )}
+          <Button size="xs" variant="ghost" onClick={onOpen}>
+            图谱
+          </Button>
+        </div>
       }
       className={'flex min-h-0 flex-col ' + (className ?? '')}
       style={style}
@@ -1545,13 +1569,14 @@ function FrontierPanel({
           />
         ) : null
       ) : (
-        <ul className="divide-y divide-hairline/70">
-          {!ordered.some(hasFrontierIssue) && (
+        <ul id="overview-frontier-list" className="divide-y divide-hairline/70">
+          {visible.length === 0 && (
             <li className="px-3 py-2 text-[11px] text-ink-3" data-testid="overview-no-blockers">
-              当前列表没有停止或前提异常的意图。
+              当前没有需要操作员注意的意图。
+              {hidden > 0 ? `其余 ${hidden} 条均可起跑且前提无异常，点「全部 ${ordered.length}」查看。` : ''}
             </li>
           )}
-          {ordered.map((f, index) => {
+          {visible.map((f, index) => {
             const firstBlocker = index === 0 && hasFrontierIssue(f)
             // Markers are display-only: a row from an older board simply has no
             // new fields, so nothing is invented for it.
@@ -1756,8 +1781,10 @@ function FactsDisclosure({
  *  "same" means the next wake is skipped, not that nothing is happening.
  *
  *  It reports, it does not judge: no same-family call, no coverage arithmetic
- *  beyond "a host has no direction that names it". Those stay with the commander
- *  (D54/D59). */
+ *  beyond "no open direction names this host". That is a mention count, not a
+ *  test result: a host can be fully tested with no live direction pointing at
+ *  it, and a host with a live direction can still be untested. Coverage is a
+ *  claim about facts and evidence, so the wording must not call this "未覆盖". */
 function BriefingBar({ board }: { board: BoardResponse }) {
   const [open, setOpen] = useState(false)
   const dec = board.decider
@@ -1774,7 +1801,9 @@ function BriefingBar({ board }: { board: BoardResponse }) {
   // parked directions out of the frontier.
   const blocked = (board.frontier ?? []).filter((f) => (f.blocked_on?.length ?? 0) > 0)
   const ports = board.ports ?? []
-  const uncovered = (board.coverage ?? []).filter((c) => !c.open && !c.running)
+  // "No live intent mentions it" — not "uncovered". A host can be fully tested
+  // and have no open direction naming it; the reverse is also true.
+  const unmentioned = (board.coverage ?? []).filter((c) => !c.open && !c.running)
 
   const parts = [
     pending > 0 ? `${fmtInt(pending)} 个意图待派` : '没有待派意图',
@@ -1785,7 +1814,7 @@ function BriefingBar({ board }: { board: BoardResponse }) {
     (board.intents.waiting ?? 0) > 0 ? `${board.intents.waiting} 个意图等待中` : null,
     stopped ? `${stopped} 个已停止` : null,
     ports.length ? `${ports.length} 组端口` : null,
-    uncovered.length ? `${uncovered.length} 台主机没有意图覆盖` : null,
+    unmentioned.length ? `${unmentioned.length} 台主机无在办意图提及` : null,
   ].filter(Boolean)
 
   const verdict = !dec?.enabled
@@ -1836,14 +1865,14 @@ function BriefingBar({ board }: { board: BoardResponse }) {
               </div>
             ))}
           </BriefGroup>
-          <BriefGroup label="未覆盖主机" empty="每一台已知主机都有意图">
-            {uncovered.slice(0, 8).map((c) => (
+          <BriefGroup label="无在办意图提及的主机" empty="没有这类主机：每台已知主机都有在办意图提及；提及不等于覆盖">
+            {unmentioned.slice(0, 8).map((c) => (
               <div key={c.host} className="truncate font-mono">
                 {c.host}
                 {c.services ? <span className="ml-1 text-ink-3">{c.services} 服务</span> : null}
               </div>
             ))}
-            {uncovered.length > 8 && <div className="text-ink-3">还有 {uncovered.length - 8} 台…</div>}
+            {unmentioned.length > 8 && <div className="text-ink-3">还有 {unmentioned.length - 8} 台…</div>}
           </BriefGroup>
         </div>
       )}

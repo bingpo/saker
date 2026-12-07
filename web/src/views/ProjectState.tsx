@@ -4,6 +4,7 @@ import {
   ChevronDown,
   CircleAlert,
   CircleDashed,
+  Crosshair,
   FileText,
   Flag,
   Gauge,
@@ -23,6 +24,16 @@ import { RetryIntentDialog } from '@/components/RetryIntentDialog'
 import { StopIntentButton } from '@/components/StopIntentButton'
 import { StopIntentDialog, type StopTarget } from '@/components/StopIntentDialog'
 import { api, formatIntentActionError } from '@/lib/api'
+import {
+  COVERAGE_BLIND_PREVIEW,
+  COVERAGE_EMPTY_TEXT,
+  coverageBlindPreview,
+  coverageConditionLabel,
+  coverageDiscovered,
+  coverageReadError,
+  coverageSummaryText,
+  fetchCoverage,
+} from '@/lib/coverage'
 import { PHASE_LABEL, isPhaseActive, phaseDetail, phaseOf } from '@/lib/decider'
 import {
   cancelCauseText,
@@ -53,6 +64,7 @@ import { navigate } from '@/lib/navigation'
 import { findGoal } from '@/lib/record-links'
 import type {
   BoardResponse,
+  CoverageResponse,
   FrontierItem,
   Goal,
   Intent,
@@ -88,6 +100,13 @@ export function ProjectState({
   const board = boardState
   const intents = usePoll(api.intents, 4000)
   const runs = usePoll(api.runs, 4000)
+  // The scope cells are a read over the ledger, not a scan: this panel only
+  // shows what the facts/evidence already recorded. The operation's own poll
+  // keeps it independent of the board payload (and of the intent selection).
+  const coverage = usePoll(
+    () => fetchCoverage({ layer: 'blind', limit: COVERAGE_BLIND_PREVIEW }),
+    8000,
+  )
   // Deep link from the run ledger: ?view=state&intent=<id>. The URL is the
   // route, so the selection starts from it instead of always landing on the
   // first row of the roster.
@@ -139,7 +158,7 @@ export function ProjectState({
 
   const loading = board.loading || intents.loading || runs.loading
   const refreshing = board.refreshing || intents.refreshing || runs.refreshing
-  const retry = () => { board.reload(); intents.reload(); runs.reload() }
+  const retry = () => { board.reload(); intents.reload(); runs.reload(); coverage.reload() }
 
   async function reopenIntent(id: string) {
     setActionError('')
@@ -211,6 +230,7 @@ export function ProjectState({
             }}
           />
         )}
+        <CoveragePanel state={coverage} />
         {loading ? (
           <div className="min-h-0 flex-1 space-y-3" aria-busy="true">
             <SkeletonCard />
@@ -312,6 +332,98 @@ export function ProjectState({
         }}
       />
     </Page>
+  )
+}
+
+/**
+ * 覆盖与盲区：账本已有事实/证据派生出的作用域 cell。
+ *
+ * 纯展示：没有「一键补测」、没有固定清单、没有覆盖率。数字来自服务端的
+ * 全量计数；读取失败时显示失败而不是 0。空账本只说还没有可派生的 cell，
+ * 因为没有被记录的端点对平台仍然是未知的。
+ */
+function CoveragePanel({ state }: { state: AsyncState<CoverageResponse> }) {
+  const data = state.data
+  const failed = !!state.error
+  const empty = !!data && coverageDiscovered(data) === 0
+  const spots = data ? coverageBlindPreview(data) : []
+
+  return (
+    <section
+      data-testid="state-coverage"
+      aria-label="覆盖与盲区"
+      className="saker-panel shrink-0 rounded-xl px-4 py-3"
+    >
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <div className="saker-eyebrow flex items-center gap-1.5">
+          <Crosshair className="h-3.5 w-3.5 text-ink-3" aria-hidden="true" />
+          覆盖与盲区
+        </div>
+        {failed ? (
+          <span data-testid="state-coverage-error" className="text-[12px] leading-relaxed text-destructive">
+            {coverageReadError(state.error)}
+          </span>
+        ) : data ? (
+          <span data-testid="state-coverage-summary" className="font-mono text-[12px] saker-nums text-ink-2">
+            {coverageSummaryText(data)}
+          </span>
+        ) : (
+          <span className="text-[12px] text-ink-3">读取中…</span>
+        )}
+        <span className="text-[11px] text-ink-3 @3xl:ml-auto">账本派生 · 不是整站枚举</span>
+      </div>
+      {!failed && data && (
+        empty ? (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-ink-3">{COVERAGE_EMPTY_TEXT}</p>
+        ) : spots.length === 0 ? (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-ink-3">已发现的 cell 都有结果。</p>
+        ) : (
+          <ul
+            data-testid="state-coverage-blind-spots"
+            className="mt-2 grid gap-1 @3xl:grid-cols-2"
+            aria-label="已发现但未测的作用域 cell"
+          >
+            {spots.map((spot) => (
+              <li
+                key={spot.key}
+                className="flex min-w-0 items-baseline gap-2 rounded-md bg-surface-2/60 px-2 py-1 text-[11px] leading-5"
+              >
+                <span className="max-w-[42%] shrink-0 truncate font-mono text-ink-2" title={spot.host || '主机未记录'}>
+                  {spot.host || '主机未记录'}
+                </span>
+                <span
+                  className="min-w-0 flex-1 truncate font-mono text-ink"
+                  title={`${spot.selector_kind} ${spot.selector}`}
+                >
+                  {spot.selector}
+                </span>
+                <span
+                  className={cn('max-w-[46%] shrink-0 truncate', spot.condition ? 'text-caution' : 'text-ink-3')}
+                  title={coverageConditionLabel(spot)}
+                >
+                  {coverageConditionLabel(spot)}
+                </span>
+                {/* The waiver is an exact Key; the goal scope dialog takes a
+                    pasted Key, so make the copy action explicit instead of
+                    asking the operator to read a separator from a title. */}
+                <button
+                  type="button"
+                  className="shrink-0 rounded px-1 text-[10px] text-ink-3 transition-colors hover:bg-surface-3 hover:text-ink"
+                  title={`复制盲区 Key（用于目标覆盖范围的豁免）：${spot.key}`}
+                  aria-label={`复制盲区 Key ${spot.key}`}
+                  onClick={() => { void navigator.clipboard?.writeText(spot.key) }}
+                >
+                  复制 Key
+                </button>
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+      {!failed && data?.note && (
+        <p className="mt-1.5 text-[11px] leading-relaxed text-ink-3">{data.note}</p>
+      )}
+    </section>
   )
 }
 

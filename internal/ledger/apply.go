@@ -69,6 +69,7 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 			ObservedAt:          cloneTime(df.ObservedAt),
 			ExecutionContextRef: df.ExecutionContextRef,
 			EntityRef:           df.EntityRef,
+			AppliesTo:           cloneScope(df.AppliesTo),
 			IntentID:            intentID,
 			SourceRunID:         declaredBy,
 			DeclarationRef:      df.Location,
@@ -77,6 +78,7 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 			Summary:             summary,
 			Doc:                 df.Doc,
 			DeclaredConfidence:  df.Confidence,
+			ClaimForm:           df.ClaimForm,
 			Severity:            df.Severity,
 			Proof:               df.Proof,
 			Tags:                cloneList(df.Tags),
@@ -106,9 +108,11 @@ func ApplyDeclaration(st *store.Store, intentID, runID string, df DeclaredFact, 
 		f.DeclarationRef = next.DeclarationRef
 		f.DeclarationID, f.ObservedAt, f.ExecutionContextRef = next.DeclarationID, next.ObservedAt, next.ExecutionContextRef
 		f.EntityRef = next.EntityRef
+		f.AppliesTo = next.AppliesTo
 		f.Summary = next.Summary
 		f.Doc = next.Doc
 		f.DeclaredConfidence = next.DeclaredConfidence
+		f.ClaimForm = next.ClaimForm
 		f.Severity = next.Severity
 		f.Proof = next.Proof
 		f.Tags = next.Tags
@@ -148,9 +152,16 @@ func declarationUpdate(existing model.Fact, df DeclaredFact, declaredBy, summary
 	next.ObservedAt = cloneTime(df.ObservedAt)
 	next.ExecutionContextRef = df.ExecutionContextRef
 	next.EntityRef = df.EntityRef
+	next.AppliesTo = cloneScope(df.AppliesTo)
 	next.Summary = summary
 	next.Doc = df.Doc
 	next.DeclaredConfidence = df.Confidence
+	// A declared form, once recorded, is not erased by a later line that omits
+	// it: the same rule Severity and SourceRef follow. An empty value still
+	// reads as observation on old rows.
+	if df.ClaimForm != "" {
+		next.ClaimForm = df.ClaimForm
+	}
 	// A grade, once declared, is not erased by a later line that omits it: the
 	// same rule SourceRef follows. Only a valid declared value updates it.
 	if df.Severity != "" {
@@ -208,8 +219,10 @@ func pendingEvidence(evidenceIDs, declared, existing []string) []string {
 func sameDeclarationFields(a, b model.Fact) bool {
 	if a.SourceRunID != b.SourceRunID || a.DeclarationRef != b.DeclarationRef ||
 		a.DeclarationID != b.DeclarationID || a.ExecutionContextRef != b.ExecutionContextRef ||
-		a.EntityRef != b.EntityRef || a.Summary != b.Summary || a.Doc != b.Doc ||
-		a.DeclaredConfidence != b.DeclaredConfidence || a.Severity != b.Severity ||
+		a.EntityRef != b.EntityRef || !sameScope(a.AppliesTo, b.AppliesTo) ||
+		a.Summary != b.Summary || a.Doc != b.Doc ||
+		a.DeclaredConfidence != b.DeclaredConfidence || a.ClaimForm != b.ClaimForm ||
+		a.Severity != b.Severity ||
 		a.Proof != b.Proof || a.SourceRef != b.SourceRef ||
 		a.Origin != b.Origin {
 		return false
@@ -226,6 +239,21 @@ func sameDeclarationFields(a, b model.Fact) bool {
 }
 
 func sameInvocation(a, b *model.DeclarationInvocation) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func cloneScope(in *model.FactScope) *model.FactScope {
+	if in == nil {
+		return nil
+	}
+	value := *in
+	return &value
+}
+
+func sameScope(a, b *model.FactScope) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}

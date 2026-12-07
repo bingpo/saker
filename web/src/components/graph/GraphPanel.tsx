@@ -704,6 +704,9 @@ export function GraphPanel({
   }
 
   const running = board?.intents.running ?? 0
+  // The dock's composer uses the same paused/running hints as 概览 and 通信; the
+  // board is the shell's read, so no extra poll lives here.
+  const paused = Boolean(board?.project_paused || board?.decider.paused)
 
   return (
     <Page
@@ -1093,14 +1096,15 @@ export function GraphPanel({
         <GraphHoverInspector model={model} selected={selected} pulseFor={pulseFor} width={dock.width} />
       )}
 
+      {/* The composer posts the directive itself; the page only refreshes the
+          board/snapshot after the server accepted it. */}
       {chatDock && (
         <GraphChatDock
           dock={dock}
           onClose={() => setChatDock(false)}
-          onOpenConversation={() => {
-            setChatDock(false)
-            onNavigate('messages')
-          }}
+          paused={paused}
+          runningExecutors={running}
+          onSent={refresh}
         />
       )}
 

@@ -97,11 +97,15 @@ const STATUS_TEXT: Record<string, string> = {
 }
 
 /**
- * One project as a card, not a chip: the title is the entity, the phase is what
- * it is doing now, and the most recent run plus its token spend is the evidence
- * underneath. Reading order is name → phase → latest run → tokens.
+ * One project row in the density-first table: the name is the entity, the
+ * status and commander columns say what it is doing now, and the last columns
+ * carry the numbers an operator compares across projects. The previous
+ * per-project card repeated the same labels once per card and pushed the
+ * comparison off-screen. The two things that must survive the switch are the
+ * link into the project and the pause reason, so both live in the first two
+ * cells instead of in a hover-only tooltip.
  */
-function ProjectCard({ project, now }: { project: FleetProject; now: number }) {
+function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
   const dec = project.decider
   const phase = phaseOf(dec)
   const active = isPhaseActive(phase)
@@ -109,95 +113,126 @@ function ProjectCard({ project, now }: { project: FleetProject; now: number }) {
   const elapsed = since > 0 ? Math.max(0, Math.round((now - since) / 1000)) : 0
   const bar = active ? phaseProgress(elapsed) : 0
   const detail = phaseDetail(dec)
+  const statusNote = phase === 'paused' && dec.paused_reason ? `暂停原因：${dec.paused_reason}` : detail
   const recent = project.recent_runs?.[0]
   const tokens = project.tokens ?? 0
+  const pending = Math.max(0, project.intents.pending - (project.intents.stopped ?? 0))
   const goalsOpen = Math.max(0, project.goals.total - project.goals.met)
 
   return (
-    <button
-      type="button"
-      onClick={() => openProject(project.id)}
-      className="saker-panel saker-project-card group flex min-w-0 flex-col rounded-xl p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      title={`${project.name}${project.scope ? ` · ${project.scope}` : ''}`}
-    >
-      <div className="flex min-w-0 items-start gap-2.5">
-        <span className="saker-project-emblem grid size-8 shrink-0 place-items-center rounded-lg text-primary" aria-hidden="true">
-          <FolderKanban className="size-4" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[15px] font-semibold leading-5 text-ink">{project.name}</div>
-          <div className="saker-break mt-0.5 line-clamp-1 text-caption text-ink-2">
-            {project.scope || project.id}
-          </div>
+    <tr className="align-top transition-colors hover:bg-surface-2/60 focus-within:bg-surface-2/60">
+      <th scope="row" className="px-3 py-2.5 text-left font-normal">
+        <a
+          href={`/p/${encodeURIComponent(project.id)}/`}
+          className="group inline-flex max-w-full items-center gap-1 rounded-sm text-[13px] font-medium leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          title={`进入项目 ${project.name}`}
+        >
+          <span className="truncate">{project.name}</span>
+          <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-ink-3 group-hover:text-primary" />
+        </a>
+        <div className="saker-break mt-0.5 line-clamp-1 text-[11px] leading-4 text-ink-3" title={project.scope || project.id}>
+          {project.scope || project.id}
         </div>
+      </th>
+      <td className="px-3 py-2.5">
         <StatusIndicator
           status={phaseStatus(phase)}
           label={PHASE_LABEL[phase] ?? phase}
           compact
           className="shrink-0"
         />
-      </div>
-
-      <div className="mt-2 flex min-w-0 items-center gap-2 text-[11px] leading-4 text-ink-3">
-        <span className="saker-nums shrink-0 font-mono">
-          {dec.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : '待命'}
-        </span>
-        {active && elapsed > 0 && <span className="saker-nums shrink-0 font-mono">{elapsed}s</span>}
-        {dec.activity?.wake && (
-          <span className="ml-auto min-w-0 truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-ink-3" title={dec.activity.wake}>
-            {dec.activity.wake}
+        <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-ink-3" title={statusNote}>
+          {statusNote}
+        </div>
+      </td>
+      <td className="px-3 py-2.5">
+        <div className="flex items-baseline gap-1.5 text-[11px] leading-4 text-ink-3">
+          <span className="saker-nums font-mono text-ink-2">
+            {dec.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : '待命'}
           </span>
+          {active && elapsed > 0 && <span className="saker-nums font-mono">{elapsed}s</span>}
+        </div>
+        <Meter
+          value={bar}
+          max={100}
+          tone={phase === 'paused' || phase === 'blocked' ? 'warning' : 'info'}
+          className="mt-1.5 h-1 w-20 max-w-full"
+          aria-label="指挥官本轮进度"
+        />
+        {dec.activity?.wake && (
+          <div className="mt-1 truncate font-mono text-[10px] leading-4 text-ink-3" title={`下次唤醒 ${dec.activity.wake}`}>
+            唤醒 {dec.activity.wake}
+          </div>
         )}
-      </div>
-
-      <Meter
-        value={bar}
-        max={100}
-        tone={phase === 'paused' || phase === 'blocked' ? 'warning' : 'info'}
-        className="mt-2 h-1"
-        aria-label="指挥官本轮进度"
-      />
-
-      <div className="mt-1.5 truncate text-[11px] leading-4 text-ink-3" title={detail}>
-        {detail}
-      </div>
-
-      <div className="mt-auto pt-3">
-        <div className="flex min-w-0 items-center gap-1.5 border-t border-hairline pt-2.5 text-[11px] leading-4 text-ink-3">
-          <span className="shrink-0">最近 run</span>
-          {recent ? (
-            <>
+      </td>
+      <td className="px-3 py-2.5 text-[11px] leading-5 text-ink-3">
+        <div>
+          <span className="saker-nums font-mono text-[13px] text-ink">{fmtInt(pending)}</span> 待派
+        </div>
+        <div>
+          在跑 <span className="saker-nums font-mono">{fmtInt(project.intents.running)}</span>
+        </div>
+        {goalsOpen > 0 && (
+          <div>
+            未达目标 <span className="saker-nums font-mono">{fmtInt(goalsOpen)}</span>
+          </div>
+        )}
+      </td>
+      <td className="px-3 py-2.5 text-[11px] leading-4 text-ink-3">
+        {recent ? (
+          <>
+            <div className="flex min-w-0 items-center gap-1.5">
               <StatusIndicator status={runStatus(recent.status)} label={runStatusLabel(recent)} compact className="shrink-0" />
-              <span className="min-w-0 flex-1 truncate text-[12px] text-ink-2" title={recent.title}>
+              <span className="truncate text-[12px] text-ink-2" title={recent.title}>
                 {recent.title || '—'}
               </span>
-              <span className="saker-nums shrink-0 font-mono text-ink-2">
-                {recent.tokens ? fmtInt(recent.tokens) : '—'} tok
-              </span>
-            </>
-          ) : (
-            <span className="truncate">还没有运行</span>
-          )}
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-4 text-ink-3 sm:gap-x-3">
-          <span className={project.intents.running > 0 ? 'text-info' : ''}>
-            在跑 <span className="saker-nums font-mono">{fmtInt(project.intents.running)}</span>
-          </span>
-          <span>
-            待派 <span className="saker-nums font-mono">{fmtInt(Math.max(0, project.intents.pending - (project.intents.stopped ?? 0)))}</span>
-          </span>
-          {goalsOpen > 0 && (
-            <span>
-              未达目标 <span className="saker-nums font-mono">{fmtInt(goalsOpen)}</span>
-            </span>
-          )}
-          <span className="ml-auto inline-flex items-center gap-1.5 saker-nums font-mono">
-            累计 {fmtInt(tokens)} tok
-            <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-ink-3 group-hover:text-ink" />
-          </span>
-        </div>
+            </div>
+            <time className="saker-nums mt-0.5 block font-mono text-[10px] text-ink-3" dateTime={recent.started_at}>
+              {fmtTime(recent.started_at)}
+            </time>
+          </>
+        ) : (
+          <span>还没有运行</span>
+        )}
+      </td>
+      <td className="saker-nums px-3 py-2.5 text-right font-mono text-[11px] leading-5 text-ink-2">
+        {fmtInt(tokens)} tok
+      </td>
+    </tr>
+  )
+}
+
+function ProjectTable({ projects, now }: { projects: FleetProject[]; now: number }) {
+  return (
+    <div className="saker-panel overflow-hidden rounded-xl">
+      <div
+        role="region"
+        aria-labelledby="fleet-projects-caption"
+        tabIndex={0}
+        className="overflow-x-auto overscroll-x-contain [scrollbar-color:var(--ink-3)_transparent] [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        <table className="w-full min-w-[48rem] table-fixed border-separate border-spacing-0 text-[12px]">
+          <caption id="fleet-projects-caption" className="sr-only">
+            项目：名称、状态、指挥官轮次与进度、待处理、最近活动、累计 token
+          </caption>
+          <thead className="bg-surface-2 text-left text-[11px] font-medium text-ink-3">
+            <tr>
+              <th scope="col" className="w-[27%] border-b border-hairline px-3 py-2 font-medium">项目</th>
+              <th scope="col" className="w-[17%] border-b border-hairline px-3 py-2 font-medium">状态</th>
+              <th scope="col" className="w-[16%] border-b border-hairline px-3 py-2 font-medium">指挥官</th>
+              <th scope="col" className="w-[11%] border-b border-hairline px-3 py-2 font-medium">待处理</th>
+              <th scope="col" className="w-[21%] border-b border-hairline px-3 py-2 font-medium">最近活动</th>
+              <th scope="col" className="w-[8%] border-b border-hairline px-3 py-2 text-right font-medium">累计</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-hairline/70">
+            {projects.map((project) => (
+              <ProjectRow key={project.id} project={project} now={now} />
+            ))}
+          </tbody>
+        </table>
       </div>
-    </button>
+    </div>
   )
 }
 
@@ -855,11 +890,7 @@ export function Fleet() {
 
                 <section className="space-y-3" aria-labelledby="fleet-project-activity">
                   <h2 id="fleet-project-activity" className="saker-section-title">项目活动</h2>
-                  <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-4">
-                    {timelineProjects.map((project) => (
-                      <ProjectCard key={project.id} project={project} now={now} />
-                    ))}
-                  </div>
+                  <ProjectTable projects={timelineProjects} now={now} />
                 </section>
 
                 <Panel

@@ -171,7 +171,19 @@ func (l *evalStopLine) evidence() (evalstop.Evidence, bool) {
 	out := evalstop.NewEvidence()
 	if l.store != nil {
 		for _, f := range l.store.RunFacts(l.runID) {
-			out.AddFact(f)
+			// Conditions are recorded on the evidence rows; a declaration that
+			// is still pending settlement has none yet, and its coverage key
+			// then carries the scope and result without a condition. The key is
+			// still a key: the same pending declaration re-read adds nothing.
+			var conditions []string
+			for _, id := range f.EvidenceIDs {
+				if ev, ok := l.store.EvidenceByID(id); ok {
+					if label := ev.Conditions.Label(); label != "" {
+						conditions = append(conditions, label)
+					}
+				}
+			}
+			out.AddFact(f, conditions...)
 		}
 	}
 	return out, l.pendingFileDeclarations()

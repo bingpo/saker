@@ -4,7 +4,7 @@ import { Activity, Ban, Bot, Clock3, Coins, Copy, FileText, RefreshCw, Search, S
 import { cn } from '@cyber/theme'
 import {
   Badge, Button, Callout, EmptyState, Input, ScrollArea, Skeleton, SkeletonList,
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, StatTile, StatusIndicator,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, StatTile, StatusDot, StatusIndicator,
 } from '@cyber/ui'
 import { Page, Panel, pageGutter } from '@/components/Page'
 import { WorkspaceSidebar } from '@/components/WorkspaceSidebar'
@@ -20,6 +20,7 @@ import { api, ApiError } from '@/lib/api'
 import { deepEqual } from '@/lib/equal'
 import {
   cancelCauseText,
+  fmtAgo,
   fmtDuration,
   fmtInt,
   fmtTime,
@@ -44,6 +45,34 @@ import { sessionActivityLabel } from '@/lib/session-activity'
 import type { Event, Intent, Run } from '@/lib/types'
 
 const EVENT_INTERVAL_MS = 3000
+
+/**
+ * One run row is 36px, the same height as the graph list rows (GraphListView):
+ * status, direction/executor, model, start, duration, tokens and the warning
+ * count all stay on the single line. The list body is its own @container (see
+ * bodyClassName), so the column breakpoints below react to the left rail's real
+ * width rather than the viewport: a narrow rail drops the model/start columns
+ * first and keeps the identity column, instead of squeezing every column to
+ * nothing. Tokens stay: a run may not have reported any, and then the cell is
+ * blank rather than a fabricated 0.
+ */
+const RUN_ROW = 'flex h-9 w-full min-w-0 items-center gap-x-1.5 px-2 text-left'
+const RUN_HEAD = 'flex shrink-0 items-center gap-x-1.5 border-b border-hairline px-2 py-1 text-[10px] leading-4 text-ink-3/80'
+const RUN_COL = {
+  status: 'w-[60px] shrink-0',
+  model: 'hidden w-[56px] shrink-0 truncate font-mono text-[10px] @sm:block',
+  start: 'hidden w-[52px] shrink-0 truncate text-right font-mono text-[10px] @md:block',
+  duration: 'w-[38px] shrink-0 text-right font-mono text-[11px]',
+  tokens: 'hidden w-[44px] shrink-0 truncate text-right font-mono text-[10px] @xs:block',
+  warnings: 'w-[22px] shrink-0 text-right text-[11px]',
+} as const
+
+/** This run's ledger token count, or undefined when no figure was reported.
+ *  The status strip and the list row must agree on that unknown, so one helper
+ *  reads the usage object the same way for both. */
+function runTokenCount(run: Run): number | undefined {
+  return run.usage?.known === false ? undefined : run.usage?.total_tokens ?? run.tokens
+}
 
 const PROFILE_SOURCE_LABEL: Record<string, string> = {
   explicit: '显式指定',
@@ -379,7 +408,7 @@ export function Runs({
   }
 
   const streamLoading = eventsLoading || eventRun !== selected
-  const runTokens = current?.usage?.known === false ? undefined : current?.usage?.total_tokens ?? current?.tokens
+  const runTokens = current ? runTokenCount(current) : undefined
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   return (
@@ -397,7 +426,7 @@ export function Runs({
           <Panel
             title={`运行分组（${visible.length}${needle ? ` / ${filteredGroups.length}` : ''}）`}
             className="flex max-h-[min(52dvh,24rem)] min-h-0 flex-1 flex-col @3xl:max-h-none"
-            bodyClassName="flex min-h-0 flex-1 flex-col p-0"
+            bodyClassName="@container flex min-h-0 flex-1 flex-col p-0"
             extra={
               <span className="saker-nums font-mono text-[11px] text-ink-3">
                 {failedOnly ? `失败 ${fmtInt(failedGroups.reduce((count, group) => count + group.runs.length, 0))} 次` : `共 ${fmtInt(runs.data?.length ?? 0)} 次`}
@@ -448,6 +477,21 @@ export function Runs({
                 </Callout>
               </div>
             )}
+            {/* Column headers, not a real <table>: the rows are buttons that
+                select a group, and the list keeps its role=list semantics. The
+                same width constants drive both rows and headers so a hidden
+                column never leaves a stray header behind. */}
+            {visible.length > 0 && (
+              <div aria-hidden="true" className={RUN_HEAD}>
+                <span className={RUN_COL.status}>状态</span>
+                <span className="min-w-0 flex-1 truncate">意图 / 执行者</span>
+                <span className={RUN_COL.model}>模型</span>
+                <span className={RUN_COL.start}>开始</span>
+                <span className={RUN_COL.duration}>耗时</span>
+                <span className={RUN_COL.tokens}>tokens</span>
+                <span className={RUN_COL.warnings}>告警</span>
+              </div>
+            )}
             <div
               className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 [scrollbar-color:var(--ink-3)_transparent] [scrollbar-width:thin]"
               aria-busy={firstLoad}
@@ -478,51 +522,96 @@ export function Runs({
               <p role="status" aria-live="polite" className="sr-only">
                 显示 {visible.length} / {groups.length} 组运行
               </p>
-              <ul role="list" className="space-y-1" aria-label="执行者与运行记录">
+              <ul role="list" className="divide-y divide-hairline/60" aria-label="执行者与运行记录">
                 {visible.map((group, index) => {
                   const r = group.runs[0]
                   const executor = executorOf(r)
                   const active = currentGroup?.key === group.key
+                  const warnCount = r.warnings?.length ?? 0
+                  const tokens = runTokenCount(r)
                   return (
                     <li
                       key={group.key}
-                      className={`rounded-lg border border-transparent transition-colors ${
-                        index >= 6 ? '[contain-intrinsic-size:auto_9rem] [content-visibility:auto]' : ''
-                      } ${
-                        active ? 'border-info/25 bg-info/[0.07] shadow-[inset_2px_0_0_var(--info)]' : 'hover:bg-surface-2'
-                      }`}
+                      className={cn(
+                        'rounded-md transition-colors',
+                        index >= 6 ? '[contain-intrinsic-size:auto_2.25rem] [content-visibility:auto]' : '',
+                      )}
                     >
                       <button
                         type="button"
                         onClick={() => selectGroup(group.key)}
                         aria-pressed={active}
-                        className="w-full rounded-lg px-2.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        className={cn(
+                          RUN_ROW,
+                          'rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                          active
+                            ? 'bg-info/[0.07] text-ink shadow-[inset_2px_0_0_var(--info)]'
+                            : 'text-ink-2 hover:bg-surface-2/70 hover:text-ink',
+                        )}
                       >
-                        <div className="flex items-center gap-2">
-                          <StatusIndicator compact status={statusKind(r.status)} label={runStatusLabel(r)} />
+                        <span className={cn(RUN_COL.status, 'flex min-w-0 items-center gap-1 overflow-hidden')} title={runStatusLabel(r)}>
+                          <span aria-hidden="true" className="flex shrink-0">
+                            <StatusDot status={statusKind(r.status)} className="h-1.5 w-1.5" />
+                          </span>
+                          <span className="truncate">{runStatusLabel(r)}</span>
                           {group.running && r.status !== 'running' && (
-                            <StatusIndicator compact status={statusKind('running')} label="另有运行中" />
+                            <span
+                              role="img"
+                              aria-label="组内另有运行中"
+                              title="组内另有运行中"
+                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-info"
+                            />
                           )}
-                          {r.purpose ? <PurposeBadge purpose={r.purpose} /> : <Badge size="sm" variant="muted">执行者</Badge>}
-                          {(r.warnings?.length ?? 0) > 0 && !r.warnings_dismissed && (
-                            <span className="text-[11px] font-medium text-warning" title={r.warnings!.join('\n')}>
-                              ⚠ {r.warnings!.length}
+                        </span>
+                        <span
+                          className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden"
+                          title={[executor.label, executor.detail, r.model].filter(Boolean).join(' · ')}
+                        >
+                          {r.purpose ? (
+                            <PurposeBadge purpose={r.purpose} />
+                          ) : (
+                            <span className="min-w-0 truncate font-medium text-ink">
+                              {executor.label}
                             </span>
                           )}
-                          <span className="saker-nums ml-auto font-mono text-[11px] text-ink-3">
-                            {fmtDuration(r.started_at, r.ended_at)}
-                          </span>
-                        </div>
-                        <div className="mt-1 truncate text-[13px] font-medium text-ink" title={executor.label}>
-                          {executor.label}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-ink-3">
-                          <span className="min-w-0 flex-1 truncate" title={r.model}>{r.model || fmtTime(r.started_at)}</span>
-                          <span className="saker-nums shrink-0">{fmtInt(group.runs.length)} 次</span>
-                        </div>
-                        {needle && !matchesFilter(r) && (
-                          <div className="text-[11px] font-medium text-primary">匹配历史运行，可在详情下拉选择</div>
-                        )}
+                          {group.runs.length > 1 && (
+                            <span
+                              className="saker-nums shrink-0 font-mono text-[10px] text-ink-3"
+                              title={`组内共 ${group.runs.length} 次运行；在详情下拉里切换`}
+                            >
+                              ×{group.runs.length}
+                            </span>
+                          )}
+                          {needle && !matchesFilter(r) && (
+                            <span className="shrink-0 rounded bg-info/12 px-1 text-[10px] text-info" title="匹配历史运行，可在详情下拉选择">
+                              历史
+                            </span>
+                          )}
+                        </span>
+                        <span className={RUN_COL.model} title={r.model || '模型未记录'}>{r.model || '—'}</span>
+                        <span className={RUN_COL.start} title={`开始 ${fmtTime(r.started_at)}`}>{fmtAgo(r.started_at)}</span>
+                        <span
+                          className={RUN_COL.duration}
+                          title={`开始 ${fmtTime(r.started_at)}${r.ended_at ? ` · 结束 ${fmtTime(r.ended_at)}` : ' · 运行中'}`}
+                        >
+                          {fmtDuration(r.started_at, r.ended_at)}
+                        </span>
+                        <span className={RUN_COL.tokens} title={tokens === undefined ? '账本未记录这次运行的 Token' : `这次运行的 Token：${fmtInt(tokens)}`}>
+                          {tokens === undefined ? '' : fmtInt(tokens)}
+                        </span>
+                        {/* The warning count is a visible column, not a title-only
+                            detail: a collapsed row must still show ⚠N at a glance. */}
+                        <span className={RUN_COL.warnings}>
+                          {warnCount > 0 && !r.warnings_dismissed && (
+                            <span
+                              className="font-medium text-warning"
+                              title={(r.warnings ?? []).join('\n')}
+                              aria-label={`${warnCount} 条告警`}
+                            >
+                              ⚠{warnCount}
+                            </span>
+                          )}
+                        </span>
                       </button>
                     </li>
                   )
@@ -745,393 +834,401 @@ export function Runs({
                 </div>
               </ScrollArea>
               <section aria-label="来源与运行参数" className="saker-detail-footer shrink-0 border-t border-hairline">
-                <RememberedRunDetails key={current.id} memoryKey={`runs.metadata.${current.id}`} className="shrink-0 border-b border-hairline bg-surface-2/20">
-                  <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
-                    运行配置与证据
-                    {(current.warnings?.length ?? 0) > 0
-                      ? current.warnings_dismissed
-                        ? ' · 告警已忽略'
-                        : ` · ${current.warnings!.length} 条告警`
-                      : ''}
-                    {(current.infos?.length ?? 0) > 0 ? ` · ${current.infos!.length} 条提示` : ''}
-                  </summary>
-                  <div className="max-h-[38vh] space-y-2 overflow-y-auto px-3 py-2 text-[12px]">
-                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                      {(current.resolved_profile || current.profile) && (
-                        <Badge size="sm" variant="secondary" title="历史运行记录：本次 run 所在的模型配置">
-                          profile {current.resolved_profile || current.profile}
-                        </Badge>
-                      )}
-                      {current.profile && current.profile !== current.resolved_profile && (
-                        <Badge size="sm" variant="outline" title="派发时请求的 profile">
-                          请求 {current.profile}
-                        </Badge>
-                      )}
-                      {current.profile_source && (
-                        <span className="text-ink-3">
-                          {PROFILE_SOURCE_LABEL[current.profile_source] ?? current.profile_source}
-                        </span>
-                      )}
-                      {current.model && <span className="text-ink-3">模型 {current.model}</span>}
-                      {current.provider && <span className="text-ink-3">协议 {current.provider}</span>}
-                      {current.context_window ? (
-                        <span className="text-ink-3">上下文窗口 {fmtInt(current.context_window)}</span>
-                      ) : current.context_tokens ? (
-                        <span className="text-ink-3">上下文窗口 未知（已观测 {fmtInt(current.context_tokens)}）</span>
-                      ) : null}
-                      {current.purpose && <PurposeBadge purpose={current.purpose} />}
-                      {current.generation && <span className="text-ink-3">第 {current.generation} 代</span>}
-                      {current.continued_from && <span className="saker-break">续自 {current.continued_from}</span>}
-                      {current.handoff_from && (
-                        <span className="saker-break">交接自 {current.handoff_from}{current.handoff_version == null ? '' : ` · v${current.handoff_version}`}</span>
-                      )}
-                      {current.eval_pass != null && (
-                        <span className="saker-break">评估{current.eval_pass ? '通过' : '未通过'}{current.eval_reason && ` · ${current.eval_reason}`}</span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-ink-3">
-                      {current.queued_at && (
-                        <>
-                          <span>
-                            复核排队{' '}
-                            {current.queue_ms == null
-                              ? fmtDuration(current.queued_at, current.execution_started_at ?? current.ended_at)
-                              : `${(current.queue_ms / 1000).toFixed(1)}s`}
-                          </span>
-                          <span>
-                            执行{' '}
-                            {current.execution_ms == null
-                              ? current.execution_started_at
-                                ? fmtDuration(current.execution_started_at, current.ended_at)
-                                : '尚未开始'
-                              : `${(current.execution_ms / 1000).toFixed(1)}s`}
-                          </span>
-                        </>
-                      )}
-                      <span>工具失败 {current.tool_failures ?? '未记录'}</span>
-                      {!!current.native_subagent_calls && (
-                        <span>
-                          原生 subagent {current.native_subagent_calls} 次
-                          {sessionActivityLabel(current.session_activity)
-                            ? ` · ${sessionActivityLabel(current.session_activity)}`
-                            : ''}
-                        </span>
-                      )}
-                      {current.note_read && (
-                        <span>
-                          笔记输入 v{current.note_read.version} · 写入{' '}
-                          {current.note_writes?.map((ref) => `v${ref.version}`).join('、') || '无回执'}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="shrink-0 text-ink-3">来源意图</span>
-                      {currentIntent ? (
-                        onOpenIntent ? (
-                          <button
-                            type="button"
-                            data-testid="run-intent-link"
-                            onClick={() => onOpenIntent(currentIntent.id)}
-                            className="min-w-0 truncate rounded text-left text-[12px] font-medium text-info transition-colors hover:bg-surface-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                            aria-label={`查看意图：${currentIntent.title}`}
-                            title="查看意图"
-                          >
-                            {currentIntent.title}
-                            <span className="ml-1 font-mono text-[11px] text-ink-3">{currentIntent.id}</span>
-                            <span className="ml-1" aria-hidden="true">↗</span>
-                          </button>
-                        ) : (
-                          <span className="min-w-0 truncate text-[12px] text-ink-2">
-                            {currentIntent.title}
-                            <span className="ml-1 font-mono text-[11px] text-ink-3">{currentIntent.id}</span>
-                          </span>
-                        )
-                      ) : !current.purpose && current.intent_id ? (
-                        <span className="min-w-0 truncate font-mono text-[11px] text-warning" title="意图记录不在账本里">
-                          {current.intent_id}（意图不在账本）
-                        </span>
-                      ) : (
-                        <span className="text-ink-3">支持运行，不挂意图</span>
-                      )}
-                      {/* 跨页联动（docs/34 §4）：与「状态」入口并列的图谱入口。
-                          只对有 intent_id 的 run 显示；support run 不挂意图，就没有。 */}
-                      {onOpenGraphIntent && current.intent_id && (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          data-testid="run-open-graph"
-                          title="在图谱中选中这条意图"
-                          onClick={() => onOpenGraphIntent(current.intent_id!)}
-                        >
-                          图谱
-                        </Button>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="shrink-0 text-ink-3">执行者</span>
-                      {currentExecutor?.participantID ? (
-                        <span
-                          className="min-w-0 truncate text-[12px] text-ink-2"
-                          title={[currentExecutor.participantID, currentExecutor.sessionID].filter(Boolean).join(' · ')}
-                        >
-                          <span className="font-mono">{currentExecutor.participantID}</span>
-                          {currentExecutor.sessionID && (
-                            <span className="ml-1 font-mono text-[11px] text-ink-3">
-                              {' · 会话 '}{currentExecutor.sessionID.slice(0, 10)}…
-                            </span>
-                          )}
-                        </span>
-                      ) : (
-                        <span className="text-[12px] text-ink-3">
-                          {currentExecutor?.kind === 'executor' ? '执行者不在参与者列表' : '支持运行，没有执行者参与者'}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-ink-3">
-                      <span>
-                        usage{' '}
-                        {current.usage?.known
-                          ? `in ${fmtInt(current.usage.input_tokens ?? 0)} / out ${fmtInt(current.usage.output_tokens ?? 0)} · 其中缓存输入 ${fmtInt(current.usage.cached_input_tokens ?? 0)} · ${fmtInt(current.usage.requests ?? 0)} req`
-                          : current.usage
-                            ? '未知（供应商未报告）'
-                            : '未记录'}
-                      </span>
-                      {current.tool_failures !== undefined && <span>工具失败 {fmtInt(current.tool_failures)}</span>}
-                      {current.exit_reason && current.status !== 'canceled' && (
-                        <span className="truncate" title={current.exit_reason}>
-                          exit {current.exit_reason}
-                        </span>
-                      )}
-                    </div>
-                    {current.status === 'canceled' && (
-                      // Same shape as the 状态 page: label own line, reason full width.
-                      <div className="min-w-0">
-                        <div className="w-fit rounded border border-warning/25 bg-warning/12 px-1 font-medium text-warning">取消原因</div>
-                        <div
-                          className="saker-break mt-1 text-[11px] leading-relaxed text-ink-2"
-                          title={cancelCauseText(current.cancel_cause)}
-                        >
-                          {runCancelReason(current)}
-                        </div>
-                      </div>
-                    )}
-                    {current.brief_path && (
-                      <div className="flex items-center gap-1.5">
-                        <span className="shrink-0 text-ink-3">任务书归档</span>
-                        <span className="saker-break min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2" title={current.brief_path}>
-                          {current.brief_path}
-                        </span>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          title={copyFeedback?.key === current.brief_path && copyFeedback.status === 'failed'
-                            ? '复制失败：请手动选择路径'
-                            : '复制任务书路径（只读，不发起文件下载）'}
-                          onClick={() => void copyText(current.brief_path!, current.brief_path!)}
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
-                        <span className="shrink-0 text-[11px] text-ink-3">
-                          {copyFeedback?.key === current.brief_path
-                            ? copyFeedback.status === 'ok' ? '已复制' : '复制失败'
-                            : '只读路径'}
-                        </span>
-                        {copyFeedback?.key === current.brief_path && copyFeedback.status === 'failed' && (
-                          <span role="status" className="saker-break basis-full text-[11px] text-destructive">
-                            剪贴板不可用；上面的路径可以直接选中手工复制。
+                {/* Reference material, not the stream the operator watches:
+                    configuration/evidence, tool approvals, the native session and
+                    the project token split sit behind one default-collapsed
+                    entry, so the stream keeps one row instead of four. Inner
+                    disclosures keep their own per-run memory and on-demand
+                    reads (approvals never dial on run selection). */}
+                <RunDetailsFold runID={current.id}>
+                  <RememberedRunDetails key={current.id} memoryKey={`runs.metadata.${current.id}`} className="shrink-0 border-b border-hairline bg-surface-2/20">
+                    <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
+                      运行配置与证据
+                      {(current.warnings?.length ?? 0) > 0
+                        ? current.warnings_dismissed
+                          ? ' · 告警已忽略'
+                          : ` · ${current.warnings!.length} 条告警`
+                        : ''}
+                      {(current.infos?.length ?? 0) > 0 ? ` · ${current.infos!.length} 条提示` : ''}
+                    </summary>
+                    <div className="max-h-[38vh] space-y-2 overflow-y-auto px-3 py-2 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        {(current.resolved_profile || current.profile) && (
+                          <Badge size="sm" variant="secondary" title="历史运行记录：本次 run 所在的模型配置">
+                            profile {current.resolved_profile || current.profile}
+                          </Badge>
+                        )}
+                        {current.profile && current.profile !== current.resolved_profile && (
+                          <Badge size="sm" variant="outline" title="派发时请求的 profile">
+                            请求 {current.profile}
+                          </Badge>
+                        )}
+                        {current.profile_source && (
+                          <span className="text-ink-3">
+                            {PROFILE_SOURCE_LABEL[current.profile_source] ?? current.profile_source}
                           </span>
                         )}
-                        {current.brief_archive?.sha256 && (
-                          <span className="shrink-0 font-mono text-[10px] text-ink-3" title={current.brief_archive.sha256}>
-                            sha {current.brief_archive.sha256.slice(0, 12)}
-                          </span>
+                        {current.model && <span className="text-ink-3">模型 {current.model}</span>}
+                        {current.provider && <span className="text-ink-3">协议 {current.provider}</span>}
+                        {current.context_window ? (
+                          <span className="text-ink-3">上下文窗口 {fmtInt(current.context_window)}</span>
+                        ) : current.context_tokens ? (
+                          <span className="text-ink-3">上下文窗口 未知（已观测 {fmtInt(current.context_tokens)}）</span>
+                        ) : null}
+                        {current.purpose && <PurposeBadge purpose={current.purpose} />}
+                        {current.generation && <span className="text-ink-3">第 {current.generation} 代</span>}
+                        {current.continued_from && <span className="saker-break">续自 {current.continued_from}</span>}
+                        {current.handoff_from && (
+                          <span className="saker-break">交接自 {current.handoff_from}{current.handoff_version == null ? '' : ` · v${current.handoff_version}`}</span>
+                        )}
+                        {current.eval_pass != null && (
+                          <span className="saker-break">评估{current.eval_pass ? '通过' : '未通过'}{current.eval_reason && ` · ${current.eval_reason}`}</span>
                         )}
                       </div>
-                    )}
-                    {current.brief_archive?.status === 'pending' && (
-                      <div className="saker-break rounded-md border border-warning/25 bg-warning/12 px-2.5 py-1.5 text-[11px] leading-relaxed text-warning" data-testid="brief-archive-pending">
-                        任务书文件可能已经写成，但账本路径没有写回：本次下发无法按引用追溯。不要用后来的任务书措辞补写这份归档。
-                      </div>
-                    )}
-                    {current.brief_archive?.status === 'write_failed' && (
-                      <div className="saker-break rounded-md border border-destructive/25 bg-destructive/12 px-2.5 py-1.5 text-[11px] leading-relaxed text-destructive" data-testid="brief-archive-failed">
-                        任务书归档写入失败：{current.brief_archive.error || '未知原因'}；本次下发无法追溯。
-                      </div>
-                    )}
-                    {/* What this run was dispatched against, frozen: premise claim
-                        versions and the context record versions it actually saw. */}
-                    <RunEvidenceView run={current} facts={facts.data ?? []} onSelectFact={openFactInGraph} />
-                    {/* The run's own outcome and its handoff delivery are two
-                        different states: a done run can still owe facts or
-                        evidence. Both are shown, with the exact declaration
-                        spans an offline idempotent repair needs. */}
-                    {current.ingest && (
-                      <div
-                        className={cn(
-                          'space-y-1 rounded-md border px-2.5 py-2',
-                          current.ingest.committed
-                            ? 'border-hairline bg-surface-2/30'
-                            : 'border-warning/25 bg-warning/[0.07]',
-                        )}
-                      >
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] font-medium">
-                          {current.ingest.committed ? (
-                            <ShieldCheck className="h-3.5 w-3.5 text-ink-3" />
-                          ) : (
-                            <TriangleAlert className="h-3.5 w-3.5 text-warning" />
-                          )}
-                          <span className={current.ingest.committed ? 'text-ink-2' : 'text-warning'}>
-                            交接入账：{current.ingest.committed ? '已全部落账' : '运行已结束，交付未入账'}
-                          </span>
-                          <span className="text-[11px] font-normal text-ink-3">
-                            声明 {fmtInt(current.ingest.declared)} 条 · 事实{' '}
-                            {fmtInt(current.ingest.persisted_facts)}/{fmtInt(current.ingest.facts)} ·
-                            证据 {fmtInt(current.ingest.persisted_evidence)} · 打法{' '}
-                            {fmtInt(current.ingest.persisted_playbooks)}/{fmtInt(current.ingest.playbooks)} ·
-                            游标 {fmtInt(current.ingest.cursor_before)}
-                            {current.ingest.committed
-                              ? ` → ${fmtInt(current.ingest.cursor_after)}`
-                              : `（停在 ${fmtInt(current.ingest.cursor_before)}）`}
-                          </span>
-                        </div>
-                        {!current.ingest.committed && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-ink-3">
+                        {current.queued_at && (
                           <>
-                            {(current.ingest.pending ?? []).slice(0, 8).map((p, i) => (
-                              <div key={`${p.declaration_id ?? p.location ?? i}`} className="saker-break text-[11px] leading-relaxed text-ink-2">
-                                <span className="font-mono text-ink-1">{p.declaration_id || p.title || '未命名声明'}</span>
-                                {p.location ? <span className="ml-1 font-mono text-ink-3">{p.location}</span> : null}
-                                {(p.reasons ?? []).length > 0 ? <span>：{(p.reasons ?? []).join('；')}</span> : null}
-                              </div>
-                            ))}
-                            {(current.ingest.pending ?? []).length > 8 && (
-                              <div className="text-[11px] text-ink-3">
-                                …还有 {(current.ingest.pending ?? []).length - 8} 条，见 run.ingest.pending
-                              </div>
-                            )}
-                            {(current.ingest.reasons ?? []).length > 0 && (
-                              <div className="saker-break text-[11px] leading-relaxed text-ink-3">
-                                {(current.ingest.reasons ?? []).join('；')}
-                              </div>
-                            )}
-                            <div className="text-[11px] text-ink-3">
-                              修复只按同一批声明幂等补写账本，不重跑执行者、不重做外部动作：先停止 saker 并暂停项目，再执行
-                              <span className="ml-1 font-mono">saker-repair --project &lt;项目&gt; --intent {current.intent_id} --ingest --commit</span>
-                            </div>
+                            <span>
+                              复核排队{' '}
+                              {current.queue_ms == null
+                                ? fmtDuration(current.queued_at, current.execution_started_at ?? current.ended_at)
+                                : `${(current.queue_ms / 1000).toFixed(1)}s`}
+                            </span>
+                            <span>
+                              执行{' '}
+                              {current.execution_ms == null
+                                ? current.execution_started_at
+                                  ? fmtDuration(current.execution_started_at, current.ended_at)
+                                  : '尚未开始'
+                                : `${(current.execution_ms / 1000).toFixed(1)}s`}
+                            </span>
                           </>
                         )}
+                        <span>工具失败 {current.tool_failures ?? '未记录'}</span>
+                        {!!current.native_subagent_calls && (
+                          <span>
+                            原生 subagent {current.native_subagent_calls} 次
+                            {sessionActivityLabel(current.session_activity)
+                              ? ` · ${sessionActivityLabel(current.session_activity)}`
+                              : ''}
+                          </span>
+                        )}
+                        {current.note_read && (
+                          <span>
+                            笔记输入 v{current.note_read.version} · 写入{' '}
+                            {current.note_writes?.map((ref) => `v${ref.version}`).join('、') || '无回执'}
+                          </span>
+                        )}
                       </div>
-                    )}
-                    {current.wait_delivery && (
-                      <div className="rounded-md border border-hairline bg-surface-2/30 px-2.5 py-1.5 text-[11px] text-ink-3">
-                        等待结果交付：
-                        {current.wait_delivery.status === 'received'
-                          ? '执行者已收到'
-                          : current.wait_delivery.status === 'archived'
-                            ? '输入已归档，等待执行者确认'
-                            : '结果已就绪，等待派发归档'}
-                        {current.wait_delivery.brief_path ? (
-                          <span className="ml-1 font-mono">{current.wait_delivery.brief_path}</span>
-                        ) : null}
+                      <div className="flex items-center gap-1.5">
+                        <span className="shrink-0 text-ink-3">来源意图</span>
+                        {currentIntent ? (
+                          onOpenIntent ? (
+                            <button
+                              type="button"
+                              data-testid="run-intent-link"
+                              onClick={() => onOpenIntent(currentIntent.id)}
+                              className="min-w-0 truncate rounded text-left text-[12px] font-medium text-info transition-colors hover:bg-surface-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                              aria-label={`查看意图：${currentIntent.title}`}
+                              title="查看意图"
+                            >
+                              {currentIntent.title}
+                              <span className="ml-1 font-mono text-[11px] text-ink-3">{currentIntent.id}</span>
+                              <span className="ml-1" aria-hidden="true">↗</span>
+                            </button>
+                          ) : (
+                            <span className="min-w-0 truncate text-[12px] text-ink-2">
+                              {currentIntent.title}
+                              <span className="ml-1 font-mono text-[11px] text-ink-3">{currentIntent.id}</span>
+                            </span>
+                          )
+                        ) : !current.purpose && current.intent_id ? (
+                          <span className="min-w-0 truncate font-mono text-[11px] text-warning" title="意图记录不在账本里">
+                            {current.intent_id}（意图不在账本）
+                          </span>
+                        ) : (
+                          <span className="text-ink-3">支持运行，不挂意图</span>
+                        )}
+                        {/* 跨页联动（docs/34 §4）：与「状态」入口并列的图谱入口。
+                            只对有 intent_id 的 run 显示；support run 不挂意图，就没有。 */}
+                        {onOpenGraphIntent && current.intent_id && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            data-testid="run-open-graph"
+                            title="在图谱中选中这条意图"
+                            onClick={() => onOpenGraphIntent(current.intent_id!)}
+                          >
+                            图谱
+                          </Button>
+                        )}
                       </div>
-                    )}
-                    {(current.warnings?.length ?? 0) > 0 &&
-                      (current.warnings_dismissed ? (
-                        <div className="rounded-md border border-hairline bg-surface-2/40 px-2.5 py-2 text-[11px] text-ink-3">
-                          交接告警已忽略（{current.warnings!.length} 条，原始记录仍保留在账本）
-                        </div>
-                      ) : (
-                        <div className="space-y-1 rounded-md border border-warning/25 bg-warning/[0.07] px-2.5 py-2">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-warning">
-                            <TriangleAlert className="h-3.5 w-3.5" /> 告警（{current.warnings!.length}）
-                            {current.status === 'done' && current.intent_id && (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="ml-auto"
-                                disabled={dismissingWarnings === current.id}
-                                onClick={() => dismissWarnings(current)}
-                              >
-                                {dismissingWarnings === current.id ? '忽略中…' : '忽略这些告警'}
-                              </Button>
+                      <div className="flex items-center gap-1.5">
+                        <span className="shrink-0 text-ink-3">执行者</span>
+                        {currentExecutor?.participantID ? (
+                          <span
+                            className="min-w-0 truncate text-[12px] text-ink-2"
+                            title={[currentExecutor.participantID, currentExecutor.sessionID].filter(Boolean).join(' · ')}
+                          >
+                            <span className="font-mono">{currentExecutor.participantID}</span>
+                            {currentExecutor.sessionID && (
+                              <span className="ml-1 font-mono text-[11px] text-ink-3">
+                                {' · 会话 '}{currentExecutor.sessionID.slice(0, 10)}…
+                              </span>
                             )}
+                          </span>
+                        ) : (
+                          <span className="text-[12px] text-ink-3">
+                            {currentExecutor?.kind === 'executor' ? '执行者不在参与者列表' : '支持运行，没有执行者参与者'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-ink-3">
+                        <span>
+                          usage{' '}
+                          {current.usage?.known
+                            ? `in ${fmtInt(current.usage.input_tokens ?? 0)} / out ${fmtInt(current.usage.output_tokens ?? 0)} · 其中缓存输入 ${fmtInt(current.usage.cached_input_tokens ?? 0)} · ${fmtInt(current.usage.requests ?? 0)} req`
+                            : current.usage
+                              ? '未知（供应商未报告）'
+                              : '未记录'}
+                        </span>
+                        {current.tool_failures !== undefined && <span>工具失败 {fmtInt(current.tool_failures)}</span>}
+                        {current.exit_reason && current.status !== 'canceled' && (
+                          <span className="truncate" title={current.exit_reason}>
+                            exit {current.exit_reason}
+                          </span>
+                        )}
+                      </div>
+                      {current.status === 'canceled' && (
+                        // Same shape as the 状态 page: label own line, reason full width.
+                        <div className="min-w-0">
+                          <div className="w-fit rounded border border-warning/25 bg-warning/12 px-1 font-medium text-warning">取消原因</div>
+                          <div
+                            className="saker-break mt-1 text-[11px] leading-relaxed text-ink-2"
+                            title={cancelCauseText(current.cancel_cause)}
+                          >
+                            {runCancelReason(current)}
                           </div>
-                          {current.warnings!.map((w, i) => (
-                            <div key={i} className="saker-break text-[11px] leading-relaxed text-ink-2">
-                              {/subagent/i.test(w) && (
-                                <Badge size="sm" variant="warning" className="mr-1">
-                                  原生 subagent
-                                </Badge>
+                        </div>
+                      )}
+                      {current.brief_path && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="shrink-0 text-ink-3">任务书归档</span>
+                          <span className="saker-break min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2" title={current.brief_path}>
+                            {current.brief_path}
+                          </span>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            title={copyFeedback?.key === current.brief_path && copyFeedback.status === 'failed'
+                              ? '复制失败：请手动选择路径'
+                              : '复制任务书路径（只读，不发起文件下载）'}
+                            onClick={() => void copyText(current.brief_path!, current.brief_path!)}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </Button>
+                          <span className="shrink-0 text-[11px] text-ink-3">
+                            {copyFeedback?.key === current.brief_path
+                              ? copyFeedback.status === 'ok' ? '已复制' : '复制失败'
+                              : '只读路径'}
+                          </span>
+                          {copyFeedback?.key === current.brief_path && copyFeedback.status === 'failed' && (
+                            <span role="status" className="saker-break basis-full text-[11px] text-destructive">
+                              剪贴板不可用；上面的路径可以直接选中手工复制。
+                            </span>
+                          )}
+                          {current.brief_archive?.sha256 && (
+                            <span className="shrink-0 font-mono text-[10px] text-ink-3" title={current.brief_archive.sha256}>
+                              sha {current.brief_archive.sha256.slice(0, 12)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {current.brief_archive?.status === 'pending' && (
+                        <div className="saker-break rounded-md border border-warning/25 bg-warning/12 px-2.5 py-1.5 text-[11px] leading-relaxed text-warning" data-testid="brief-archive-pending">
+                          任务书文件可能已经写成，但账本路径没有写回：本次下发无法按引用追溯。不要用后来的任务书措辞补写这份归档。
+                        </div>
+                      )}
+                      {current.brief_archive?.status === 'write_failed' && (
+                        <div className="saker-break rounded-md border border-destructive/25 bg-destructive/12 px-2.5 py-1.5 text-[11px] leading-relaxed text-destructive" data-testid="brief-archive-failed">
+                          任务书归档写入失败：{current.brief_archive.error || '未知原因'}；本次下发无法追溯。
+                        </div>
+                      )}
+                      {/* What this run was dispatched against, frozen: premise claim
+                          versions and the context record versions it actually saw. */}
+                      <RunEvidenceView run={current} facts={facts.data ?? []} onSelectFact={openFactInGraph} />
+                      {/* The run's own outcome and its handoff delivery are two
+                          different states: a done run can still owe facts or
+                          evidence. Both are shown, with the exact declaration
+                          spans an offline idempotent repair needs. */}
+                      {current.ingest && (
+                        <div
+                          className={cn(
+                            'space-y-1 rounded-md border px-2.5 py-2',
+                            current.ingest.committed
+                              ? 'border-hairline bg-surface-2/30'
+                              : 'border-warning/25 bg-warning/[0.07]',
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] font-medium">
+                            {current.ingest.committed ? (
+                              <ShieldCheck className="h-3.5 w-3.5 text-ink-3" />
+                            ) : (
+                              <TriangleAlert className="h-3.5 w-3.5 text-warning" />
+                            )}
+                            <span className={current.ingest.committed ? 'text-ink-2' : 'text-warning'}>
+                              交接入账：{current.ingest.committed ? '已全部落账' : '运行已结束，交付未入账'}
+                            </span>
+                            <span className="text-[11px] font-normal text-ink-3">
+                              声明 {fmtInt(current.ingest.declared)} 条 · 事实{' '}
+                              {fmtInt(current.ingest.persisted_facts)}/{fmtInt(current.ingest.facts)} ·
+                              证据 {fmtInt(current.ingest.persisted_evidence)} · 打法{' '}
+                              {fmtInt(current.ingest.persisted_playbooks)}/{fmtInt(current.ingest.playbooks)} ·
+                              游标 {fmtInt(current.ingest.cursor_before)}
+                              {current.ingest.committed
+                                ? ` → ${fmtInt(current.ingest.cursor_after)}`
+                                : `（停在 ${fmtInt(current.ingest.cursor_before)}）`}
+                            </span>
+                          </div>
+                          {!current.ingest.committed && (
+                            <>
+                              {(current.ingest.pending ?? []).slice(0, 8).map((p, i) => (
+                                <div key={`${p.declaration_id ?? p.location ?? i}`} className="saker-break text-[11px] leading-relaxed text-ink-2">
+                                  <span className="font-mono text-ink-1">{p.declaration_id || p.title || '未命名声明'}</span>
+                                  {p.location ? <span className="ml-1 font-mono text-ink-3">{p.location}</span> : null}
+                                  {(p.reasons ?? []).length > 0 ? <span>：{(p.reasons ?? []).join('；')}</span> : null}
+                                </div>
+                              ))}
+                              {(current.ingest.pending ?? []).length > 8 && (
+                                <div className="text-[11px] text-ink-3">
+                                  …还有 {(current.ingest.pending ?? []).length - 8} 条，见 run.ingest.pending
+                                </div>
                               )}
-                              {w}
-                            </div>
-                          ))}
+                              {(current.ingest.reasons ?? []).length > 0 && (
+                                <div className="saker-break text-[11px] leading-relaxed text-ink-3">
+                                  {(current.ingest.reasons ?? []).join('；')}
+                                </div>
+                              )}
+                              <div className="text-[11px] text-ink-3">
+                                修复只按同一批声明幂等补写账本，不重跑执行者、不重做外部动作：先停止 saker 并暂停项目，再执行
+                                <span className="ml-1 font-mono">saker-repair --project &lt;项目&gt; --intent {current.intent_id} --ingest --commit</span>
+                              </div>
+                            </>
+                          )}
                         </div>
-                      ))}
-                    {(current.infos?.length ?? 0) > 0 && (
-                      <RememberedRunDetails memoryKey={`runs.infos.${current.id}`} className="rounded-md border border-hairline px-2.5 py-1.5">
-                        <summary className="cursor-pointer text-[11px] text-ink-3">
-                          交接提示（{current.infos!.length} 条，非问题）
-                        </summary>
-                        <div className="mt-1 space-y-1">
-                          {current.infos!.map((info, i) => (
-                            <div key={i} className="saker-break text-[11px] leading-relaxed text-ink-3">
-                              {info}
-                            </div>
-                          ))}
+                      )}
+                      {current.wait_delivery && (
+                        <div className="rounded-md border border-hairline bg-surface-2/30 px-2.5 py-1.5 text-[11px] text-ink-3">
+                          等待结果交付：
+                          {current.wait_delivery.status === 'received'
+                            ? '执行者已收到'
+                            : current.wait_delivery.status === 'archived'
+                              ? '输入已归档，等待执行者确认'
+                              : '结果已就绪，等待派发归档'}
+                          {current.wait_delivery.brief_path ? (
+                            <span className="ml-1 font-mono">{current.wait_delivery.brief_path}</span>
+                          ) : null}
                         </div>
-                      </RememberedRunDetails>
-                    )}
-                    {!current.purpose && current.intent_id && <RunCase key={current.id} run={current} />}
-                  </div>
-                </RememberedRunDetails>
-
-                {/* Tool approval for this run's session. Loaded on demand: merely
-                    selecting a settled run must not dial its host (a pending read
-                    is a management query that journals its own attempt). */}
-                {current.session_id && (
-                  <RememberedRunDetails
-                    key={`guardrail-${current.id}`}
-                    memoryKey={`runs.guardrail.${current.id}`}
-                    className="shrink-0 border-b border-hairline bg-surface-2/20"
-                  >
-                    <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
-                      工具调用审批 · 会话 {current.session_id.slice(0, 10)}…
-                    </summary>
-                    <div className="px-3 py-2">
-                      <GuardrailCard
-                        session={current.session_id}
-                        autoLoad={false}
-                        onChanged={refreshAll}
-                        onLocateCall={({ callID }) => locateCallInStream(callID)}
-                      />
+                      )}
+                      {(current.warnings?.length ?? 0) > 0 &&
+                        (current.warnings_dismissed ? (
+                          <div className="rounded-md border border-hairline bg-surface-2/40 px-2.5 py-2 text-[11px] text-ink-3">
+                            交接告警已忽略（{current.warnings!.length} 条，原始记录仍保留在账本）
+                          </div>
+                        ) : (
+                          <div className="space-y-1 rounded-md border border-warning/25 bg-warning/[0.07] px-2.5 py-2">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium text-warning">
+                              <TriangleAlert className="h-3.5 w-3.5" /> 告警（{current.warnings!.length}）
+                              {current.status === 'done' && current.intent_id && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  className="ml-auto"
+                                  disabled={dismissingWarnings === current.id}
+                                  onClick={() => dismissWarnings(current)}
+                                >
+                                  {dismissingWarnings === current.id ? '忽略中…' : '忽略这些告警'}
+                                </Button>
+                              )}
+                            </div>
+                            {current.warnings!.map((w, i) => (
+                              <div key={i} className="saker-break text-[11px] leading-relaxed text-ink-2">
+                                {/subagent/i.test(w) && (
+                                  <Badge size="sm" variant="warning" className="mr-1">
+                                    原生 subagent
+                                  </Badge>
+                                )}
+                                {w}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      {(current.infos?.length ?? 0) > 0 && (
+                        <RememberedRunDetails memoryKey={`runs.infos.${current.id}`} className="rounded-md border border-hairline px-2.5 py-1.5">
+                          <summary className="cursor-pointer text-[11px] text-ink-3">
+                            交接提示（{current.infos!.length} 条，非问题）
+                          </summary>
+                          <div className="mt-1 space-y-1">
+                            {current.infos!.map((info, i) => (
+                              <div key={i} className="saker-break text-[11px] leading-relaxed text-ink-3">
+                                {info}
+                              </div>
+                            ))}
+                          </div>
+                        </RememberedRunDetails>
+                      )}
+                      {!current.purpose && current.intent_id && <RunCase key={current.id} run={current} />}
                     </div>
                   </RememberedRunDetails>
-                )}
 
-                {/* Canonical host session: the native command menu and ListEvents
-                    history. Both load on demand (one host dial each). */}
-                {current.session_id && (
-                  <RememberedRunDetails
-                    key={`native-${current.id}`}
-                    memoryKey={`runs.native.${current.id}`}
-                    className="shrink-0 border-b border-hairline bg-surface-2/20"
-                  >
-                    <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
-                      原生会话（命令目录 / 宿主历史）
-                    </summary>
-                    <div className="max-h-[38vh] space-y-4 overflow-y-auto overscroll-contain px-3 py-2">
-                      <RunCommandsPanel runID={current.id} sessionID={current.session_id} />
-                      <RunHistoryPanel runID={current.id} sessionID={current.session_id} />
-                    </div>
-                  </RememberedRunDetails>
-                )}
+                  {/* Tool approval for this run's session. Loaded on demand: merely
+                      selecting a settled run must not dial its host (a pending read
+                      is a management query that journals its own attempt). */}
+                  {current.session_id && (
+                    <RememberedRunDetails
+                      key={`guardrail-${current.id}`}
+                      memoryKey={`runs.guardrail.${current.id}`}
+                      className="shrink-0 border-b border-hairline bg-surface-2/20"
+                    >
+                      <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
+                        工具调用审批 · 会话 {current.session_id.slice(0, 10)}…
+                      </summary>
+                      <div className="px-3 py-2">
+                        <GuardrailCard
+                          session={current.session_id}
+                          autoLoad={false}
+                          onChanged={refreshAll}
+                          onLocateCall={({ callID }) => locateCallInStream(callID)}
+                        />
+                      </div>
+                    </RememberedRunDetails>
+                  )}
 
-                {/* Cost of the whole engagement, folded in here because this is
-                    where the operator decides whether to call a run off. It is
-                    project-scoped on purpose: one run carries one role, so the
-                    "who is burning tokens" split only exists across runs — the
-                    summary says so, or the numbers would read as this run's. */}
-                <RunTokenSection key={`tokens-${current.id}`} runID={current.id} />
+                  {/* Canonical host session: the native command menu and ListEvents
+                      history. Both load on demand (one host dial each). */}
+                  {current.session_id && (
+                    <RememberedRunDetails
+                      key={`native-${current.id}`}
+                      memoryKey={`runs.native.${current.id}`}
+                      className="shrink-0 border-b border-hairline bg-surface-2/20"
+                    >
+                      <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
+                        原生会话（命令目录 / 宿主历史）
+                      </summary>
+                      <div className="max-h-[38vh] space-y-4 overflow-y-auto overscroll-contain px-3 py-2">
+                        <RunCommandsPanel runID={current.id} sessionID={current.session_id} />
+                        <RunHistoryPanel runID={current.id} sessionID={current.session_id} />
+                      </div>
+                    </RememberedRunDetails>
+                  )}
+
+                  {/* Cost of the whole engagement, folded in here because this is
+                      where the operator decides whether to call a run off. It is
+                      project-scoped on purpose: one run carries one role, so the
+                      "who is burning tokens" split only exists across runs — the
+                      summary says so, or the numbers would read as this run's. */}
+                  <RunTokenSection key={`tokens-${current.id}`} runID={current.id} />
+                </RunDetailsFold>
               </section>
             </div>
           )}
@@ -1147,10 +1244,40 @@ function RememberedRunDetails({memoryKey,className,children}:{memoryKey:string;c
 }
 
 /**
- * The token split, folded into the run detail. Numbers are the project's, not
- * this run's: a run is one role (commander / executor / judge), so a per-role
- * split only exists across runs. The read happens on open — selecting a settled
- * run must not add a request that aggregates every run in the project.
+ * The one entry for the run's reference material: configuration/evidence, tool
+ * approvals, the native session and the project token split. Collapsed by
+ * default and remembered per run (the session-state scope already includes the
+ * current path), so the event stream keeps a single row. The four inner blocks
+ * stay as their own disclosures: they remember their state under the original
+ * keys and keep reads on demand — selecting a settled run must not dial its
+ * host. The outer summary is informational; opening it only reveals the inner
+ * rows, never a host read by itself.
+ */
+function RunDetailsFold({ runID, children }: { runID: string; children: ReactNode }) {
+  const [open, setOpen] = useSessionState(`runs.details.${runID}`, false)
+  return (
+    <details
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+      className="shrink-0 bg-surface-2/10"
+    >
+      <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
+        运行诊断
+        <span className="ml-2 text-[11px] font-normal text-ink-3">配置与证据 · 工具审批 · 原生会话 · Token 分账</span>
+      </summary>
+      <div className="border-t border-hairline">{children}</div>
+    </details>
+  )
+}
+
+/**
+ * Project token accounting (commander / executor / judge), still folded inside
+ * the run diagnostics. The numbers are the project's, not this run's: one run
+ * carries one role, so a per-role split only exists across runs. The summary
+ * must say that outright — inside a single run's detail, a heading that only
+ * says "project cumulative" still reads like this run's own split. The read
+ * happens on open: selecting a settled run must not add a request that
+ * aggregates every run in the project.
  */
 function RunTokenSection({ runID }: { runID: string }) {
   const [open, setOpen] = useSessionState(`runs.tokens.${runID}`, false)
@@ -1162,9 +1289,13 @@ function RunTokenSection({ runID }: { runID: string }) {
       className="shrink-0 border-b border-hairline bg-surface-2/20"
     >
       <summary className="cursor-pointer select-none px-3 py-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60">
-        Token 分账 · 本项目累计（指挥官 / 执行者 / 裁判）
+        本项目 Token 记账（与所选 run 无关）
+        <span className="ml-2 text-[11px] font-normal text-ink-3">本项目累计 · 指挥官 / 执行者 / 裁判</span>
       </summary>
       <div className="px-3 py-2">
+        <p className="mb-2 text-[11px] leading-relaxed text-ink-3">
+          本项目累计，与所选 run 无关；这次 run 的用量见上方「Token 用量」。
+        </p>
         <TokenBreakdownCard breakdown={usage.data} error={usage.error} loading={usage.loading} />
       </div>
     </details>

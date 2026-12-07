@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/kksty/saker/internal/evidence"
 	"github.com/kksty/saker/internal/ledger"
@@ -72,7 +73,20 @@ func (s *Server) completeGoal(w http.ResponseWriter, r *http.Request) {
 	if who, ok := identityOf(r); ok {
 		byRun = who.RunID
 	}
-	g, err := ledger.CompleteGoalByRun(s.Store, id, req.From, req.Note, byRun)
+	// A request may omit the id (the commander's action does): the ledger picks
+	// the first unmet goal. Resolve it the same way here so the receipt names
+	// the revision it was computed against.
+	goalID := strings.TrimSpace(id)
+	if goalID == "" {
+		for _, goal := range s.Store.Goals() {
+			if !goal.Met && !goal.Closed {
+				goalID = goal.ID
+				break
+			}
+		}
+	}
+	receipt := s.coverageReceipt(goalID, req.From)
+	g, err := ledger.CompleteGoalByRun(s.Store, id, req.From, req.Note, byRun, receipt)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

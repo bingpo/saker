@@ -11,6 +11,7 @@ import {
   focusLayerHint,
   focusLayerLabel,
   focusReasonLabel,
+  focusScopeLabel,
   focusSnapshotLabel,
   focusStatusLabel,
   mergeFocusPages,
@@ -254,6 +255,11 @@ function FocusRow({
         )}
         <span className="font-mono text-ink-3">{fact.id}</span>
         {fact.kind ? <span className="text-ink-3">{fact.kind}</span> : null}
+        {focusScopeLabel(fact.applies_to) ? (
+          <span className="font-mono text-ink-3" title="这条断言实际测到的作用域">
+            {focusScopeLabel(fact.applies_to)}
+          </span>
+        ) : null}
       </div>
       {fact.title ? <p className="saker-break mt-1 line-clamp-2 text-[12px] font-medium leading-relaxed text-ink">{fact.title}</p> : null}
       {fact.summary ? <p className="saker-break mt-0.5 line-clamp-3 text-[12px] leading-relaxed text-ink-2">{fact.summary}</p> : null}

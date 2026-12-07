@@ -86,6 +86,10 @@ func writeTaskManifest(workDir, prefix string, db store.DB, intentID string) err
 		ID      string `json:"id"`
 		Version uint64 `json:"version"`
 		State   string `json:"state"`
+		// AppliesTo is the recorded scope of the premise. A reader that mounts
+		// this fact must see how narrow the observation was; absent means the
+		// writer recorded no scope, not that the host was tested.
+		AppliesTo *model.FactScope `json:"applies_to,omitempty"`
 	}
 	byID := map[string]model.Fact{}
 	versions := map[string]uint64{}
@@ -110,7 +114,8 @@ func writeTaskManifest(workDir, prefix string, db store.DB, intentID string) err
 				} else if f.Withdrawn() {
 					state = premiseWithdrawn
 				}
-				refs = append(refs, ref{id, versions[id], state})
+				fact := byID[id]
+				refs = append(refs, ref{id, versions[id], state, fact.AppliesTo})
 			}
 		}
 	}

@@ -28,6 +28,7 @@ import type {
   Fact,
   FleetResponse,
   Goal,
+  GoalCoverage,
   GuardrailPending,
   GuardrailResolveResult,
   ImportResult,
@@ -288,7 +289,9 @@ function readEvidencePage(body: unknown): EvidencePage {
       typeof row.uri === 'string' && typeof row.intent_id === 'string' &&
       typeof row.run_id === 'string' && typeof row.size === 'number' &&
       typeof row.created_at === 'string' && (row.mime === undefined || typeof row.mime === 'string') &&
-      (row.source_uri === undefined || typeof row.source_uri === 'string'),
+      (row.source_uri === undefined || typeof row.source_uri === 'string') &&
+      (row.fact_ids === undefined ||
+        (Array.isArray(row.fact_ids) && row.fact_ids.every((id) => typeof id === 'string'))),
     )
   ) {
     throw new Error('证据列表响应格式异常')
@@ -782,6 +785,11 @@ export const api = {
   // read; without one the server answers 409 instead of overwriting a newer save.
 	updateGoal: (id: string, statement: string, start: string, revision: number) => post<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/update`, {statement,start,revision}),
 	closeGoal: (id: string, reason: string) => post<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/close`, {reason}),
+  // The declared acceptance surface is a plain recorded selection, so it is a
+  // full replacement instead of a versioned document edit: an all-empty scope
+  // clears it back to "not declared". No goal revision travels with it.
+  setGoalCoverage: (id: string, scope: GoalCoverage) =>
+    put<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/coverage`, scope),
   // Operator-defined endpoint: 起点 (where we start) + 终点 (falsifiable end
   // state). There is no quantified-criterion input any more.
   createGoal: (statement: string, start: string) =>

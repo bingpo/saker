@@ -18,6 +18,11 @@ const (
 	ResultNotFound = "result:not-found"
 
 	resultPrefix = "result:"
+
+	// ResultPrefix is the exported spelling of the same convention, for
+	// readers outside this file (the board's clue projection and the progress
+	// metric) that must not invent a second prefix.
+	ResultPrefix = resultPrefix
 )
 
 // AttemptResult reports whether f is a dead-end attempt record and returns its

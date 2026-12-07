@@ -498,6 +498,10 @@ export interface Evidence {
   size: number
   uri: string
   source_uri?: string
+  /** Read-only reverse index: facts whose `EvidenceIDs` name this row. A server
+   *  that has not derived it yet omits the field, and the table hides the
+   *  「关联事实」 column rather than showing an empty one for every row. */
+  fact_ids?: string[]
   created_at: string
 }
 
@@ -551,6 +555,52 @@ export interface PlaybooksResponse {
   count: number
 }
 
+export interface ReceiptItem {
+  /** Coverage cell key, used for waivers; empty on a material row. */
+  key?: string
+  fact?: string
+  title?: string
+  reason?: string
+}
+
+export interface ReceiptExclusion {
+  id: string
+  at: string
+  entity_refs?: string[]
+  summary?: string
+}
+
+/** The acceptance surface the operator declared for one goal. It is an input to
+ *  the work (the coverage receipt and the universal stop line), never a verdict:
+ *  an absent field or an empty list means "not declared", not "cover nothing".
+ *  `waivers` are discovered blind-spot cell keys the operator excused. */
+export interface GoalCoverage {
+  hosts?: string[]
+  /** Address prefixes; every value must start with "/". */
+  path_prefixes?: string[]
+  conditions?: string[]
+  waivers?: string[]
+}
+
+/** The material census written with a goal stamp. `total_known=false` means the
+ *  acceptance scope is prose: the receipt lists material, it is not a ratio. */
+export interface CoverageReceipt {
+  at: string
+  goal_revision?: number
+  scope_revision?: number
+  total_known: boolean
+  total?: number
+  /** Surface cells inside a declared coverage scope (total_known=true). */
+  covered?: number
+  untested?: number
+  /** Discovered cells nobody tested; carry the Key for waivers. */
+  blind_spots?: ReceiptItem[]
+  full_evidence?: ReceiptItem[]
+  partial_material?: ReceiptItem[]
+  excluded?: ReceiptExclusion[]
+  note?: string
+}
+
 export interface Goal {
   closed?: boolean
   closed_at?: string
@@ -576,6 +626,12 @@ export interface Goal {
   /** Read-only: the cited fact ids whose claim changed after the stamp. */
   receipt_changed?: string[]
   quantified_target?: string
+  /** Written with the stamp: verified originals, partial material, operator
+   *  exclusions. Nil on older stamps and on a reopened goal. */
+  coverage_receipt?: CoverageReceipt
+  /** Operator-declared acceptance surface. Absent means none was declared, and
+   *  such a goal keeps its pre-scope behaviour. */
+  coverage_scope?: GoalCoverage
   created_at: string
   /** Read-only: the revision an edit must carry back. Without it the server
    *  answers 409, so a save cannot silently overwrite someone else's edit. */
@@ -1365,6 +1421,12 @@ export interface BoardView {
   ports?: PortGroup[]
   /** Known-host map: what the ledger has actually seen, not the scope text. */
   coverage?: CoverageItem[]
+  /** Ledger-derived scope cells: tested has a result plus evidence, untested
+   *  was only discovered. Nil on an empty ledger. */
+  coverage_summary?: CoverageSummary
+  /** Bounded (max 10) glance at discovered-but-untested cells; labels and the
+   *  supporting fact id, never prose. Full list: GET /api/coverage. */
+  coverage_blind_spots?: CoverageBlindSpot[]
   /** Pending directions that carry stop fields (a subset of the work above):
    *  someone stopped them, or their last run failed. */
   stopped_intents?: BoardItem[]
@@ -1391,6 +1453,66 @@ export interface CoverageItem {
   last_intent?: string
   open?: boolean
   running?: boolean
+}
+
+/** Counts of ledger-derived scope cells. "hosts" is hosts appearing in a cell. */
+export interface CoverageSummary {
+  tested: number
+  untested: number
+  hosts: number
+}
+
+/** One discovered-but-untested cell on the board prompt (labels + fact id). */
+export interface CoverageBlindSpot {
+  host: string
+  selector_kind: string
+  selector: string
+  /** The structured condition label recorded on the cited evidence; absent
+   *  when the writer recorded none (not "anonymous"). */
+  condition?: string
+  /** The fact row that contributed the cell. */
+  fact?: string
+}
+
+/** One host × selector × condition cell from GET /api/coverage. */
+export interface CoverageCell {
+  /** Stable identity across rebuilds. */
+  key: string
+  host: string
+  selector_kind: string
+  selector: string
+  condition?: string
+  condition_known: boolean
+  result?: string
+  /** True only when a fact for the cell has both a result and evidence. */
+  tested: boolean
+  fact?: string
+  evidence_ids?: string[]
+  last_seen: string
+}
+
+/** Per-host summary of the cells (not the host-map coverage list). */
+export interface CoverageHostSummary {
+  host: string
+  tested: number
+  untested: number
+  selectors: number
+}
+
+/**
+ * GET /api/coverage. `tested`/`untested`/`hosts` describe the whole requested
+ * scope; `cells` is one page of the requested layer; `blind_spots` is a
+ * bounded glance (max 10). Nothing here enumerates undiscovered endpoints.
+ */
+export interface CoverageResponse {
+  cells: CoverageCell[]
+  blind_spots: CoverageCell[]
+  tested: number
+  untested: number
+  hosts: CoverageHostSummary[]
+  next_cursor?: string
+  has_more: boolean
+  note: string
 }
 
 export interface FrontierItem {

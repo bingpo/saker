@@ -438,7 +438,7 @@ func TestGoalReceiptCountsAcceptanceAndStampsTheRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.PinGoalByRun(g.ID, e.ID, "证据足以证明目标达成", []string{f.ID}, run.ID); err != nil {
+	if _, err := st.PinGoalByRun(g.ID, e.ID, "证据足以证明目标达成", []string{f.ID}, run.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	obs, err := st.ObserveDecisionRound(6)

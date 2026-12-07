@@ -114,12 +114,61 @@ func TestClaimHashCoversTheAssertionNotTheBookkeeping(t *testing.T) {
 		func(f *model.Fact) { f.EntityRef = "host:10.0.0.6" },
 		func(f *model.Fact) { f.ExecutionContextRef = "browser:ac_1" },
 		func(f *model.Fact) { f.DeclaredConfidence = "inferred" },
+		func(f *model.Fact) { f.AppliesTo = &model.FactScope{Kind: model.ScopeEndpoint, Value: "/api/x"} },
+		func(f *model.Fact) { f.ClaimForm = model.ClaimFormGeneralization },
 	} {
 		edited := base
 		edit(&edited)
 		if claimHash(edited) == h {
 			t.Fatalf("assertion edit did not change the claim fingerprint: %+v", edited)
 		}
+	}
+}
+
+// The claim form is part of the assertion, not a display label: "this identity
+// was refused" (observation) and "this route is inaccessible" (generalization)
+// must not share a fingerprint, or a review of the witness would silently bless
+// the generalization. Empty stays legacy observation and keeps the old hash.
+func TestClaimHashSeparatesClaimForms(t *testing.T) {
+	base := model.Fact{Kind: "note", Summary: "GET /admin 返回 403", EntityRef: "host:10.0.0.5"}
+	generalized := base
+	generalized.ClaimForm = model.ClaimFormGeneralization
+	if claimHash(base) == claimHash(generalized) {
+		t.Fatal("observation and generalization hashed the same claim")
+	}
+	if claimHash(base) != claimHash(func() model.Fact { f := base; f.ClaimForm = ""; return f }()) {
+		t.Fatal("empty claim form changed the legacy fingerprint")
+	}
+}
+
+// Two observations with the same wording but different tested scopes are
+// different claims. Before the scope existed, a route-level "no token → 163396"
+// hashed exactly like its prefix-wide generalisation, so a mount could not tell
+// them apart and the narrow observation became a host-wide premise
+// (f_hmt5k3s). The empty-scope rows keep the legacy hash: the scope is appended
+// with omitempty so an existing ledger does not silently lose its reviews.
+func TestClaimHashSeparatesScopes(t *testing.T) {
+	base := model.Fact{Kind: "note", Summary: "无 token 返回 163396", EntityRef: "host:10.0.0.5"}
+	endpoint := base
+	endpoint.AppliesTo = &model.FactScope{Kind: model.ScopeEndpoint, Value: "/web/pw/base/x"}
+	prefix := base
+	prefix.AppliesTo = &model.FactScope{Kind: model.ScopePrefix, Value: "/web/pw/"}
+	if claimHash(endpoint) == claimHash(prefix) {
+		t.Fatal("endpoint scope and prefix scope hashed the same claim")
+	}
+	if claimHash(base) == claimHash(endpoint) {
+		t.Fatal("a scoped assertion hashed like the unscoped one")
+	}
+	// Re-normalising the same declared scope is the same claim.
+	same := endpoint
+	same.AppliesTo = &model.FactScope{Kind: " endpoint ", Value: " /web/pw/base/x "}
+	normalized, reason := model.NormalizeScope(same.AppliesTo)
+	if reason != "" {
+		t.Fatalf("declared scope rejected: %s", reason)
+	}
+	same.AppliesTo = normalized
+	if claimHash(same) != claimHash(endpoint) {
+		t.Fatal("scope whitespace changed the claim fingerprint")
 	}
 }
 

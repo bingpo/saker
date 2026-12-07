@@ -802,6 +802,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("POST /api/runs/{id}/warnings/dismiss", s.dismissRunWarnings)
 	mux.HandleFunc("GET /api/board", s.getBoardWithOperatorScope)
+	mux.HandleFunc("GET /api/coverage", s.coverageList)
+	mux.HandleFunc("PUT /api/goals/{id}/coverage", s.setGoalCoverage)
 	mux.HandleFunc("GET /api/tools", s.listTools)
 	mux.HandleFunc("GET /api/tools/runtime", s.listRuntimeTools)
 	// Read-only isolation boundary: what this deployment does not enforce
@@ -3922,10 +3924,11 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Statement         string `json:"statement"`
-		Start             string `json:"start"`
-		QuantifiedTarget  string `json:"quantified_target"`
-		OperatorMessageID string `json:"operator_message_id"`
+		Statement         string              `json:"statement"`
+		Start             string              `json:"start"`
+		QuantifiedTarget  string              `json:"quantified_target"`
+		CoverageScope     *model.GoalCoverage `json:"coverage_scope"`
+		OperatorMessageID string              `json:"operator_message_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "invalid json: "+err.Error())
@@ -3946,9 +3949,15 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	coverage, err := store.NormalizeGoalCoverage(req.CoverageScope)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	g, err := s.Store.AddGoal(model.Goal{
 		Statement:      req.Statement,
 		Start:          req.Start,
+		CoverageScope:  coverage,
 		InstructionRef: ref, CreatedByRun: runID,
 		// The first revision is signed like every later one: the operator's own
 		// endpoint, or the commander run that acted for them on an instruction.
@@ -4010,7 +4019,7 @@ func (s *Server) pinGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "支持证据未通过校验，请先检查："+problem)
 		return
 	}
-	g, err := s.Store.PinGoalByRun(id, req.EvidenceID, req.Note, req.From, "")
+	g, err := s.Store.PinGoalByRun(id, req.EvidenceID, req.Note, req.From, "", s.coverageReceipt(id, req.From))
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

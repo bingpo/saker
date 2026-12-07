@@ -22,5 +22,8 @@ test('the split is read only after the disclosure opens', () => {
 })
 
 test('the summary states the scope, so the numbers are not read as this run\'s', () => {
-  assert.match(runs, /Token 分账 · 本项目累计（指挥官 \/ 执行者 \/ 裁判）/)
+  // P0-2：旧标题「Token 分账 · 本项目累计」在单 run 详情里仍读作这次 run 的账；
+  // 新标题把「与所选 run 无关」写在主标题，并在展开体里重复一次项目范围。
+  assert.match(runs, /本项目 Token 记账（与所选 run 无关）/)
+  assert.match(runs, /本项目累计，与所选 run 无关/)
 })

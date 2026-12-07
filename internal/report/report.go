@@ -562,12 +562,22 @@ type factView struct {
 	Kind string `json:"kind"`
 	// ClaimVersion is the assertion the report writer saw. The finding row must
 	// copy it so the citation stays bound to the content it described.
-	ClaimVersion uint64   `json:"claim_version"`
-	Title        string   `json:"title"`
-	Summary      string   `json:"summary"`
-	Doc          string   `json:"doc,omitempty"`
-	EntityRef    string   `json:"entity_ref,omitempty"`
-	Evidence     []string `json:"evidence"`
+	ClaimVersion uint64 `json:"claim_version"`
+	Title        string `json:"title"`
+	Summary      string `json:"summary"`
+	Doc          string `json:"doc,omitempty"`
+	EntityRef    string `json:"entity_ref,omitempty"`
+	// AppliesTo/ObservedAt are the claim's tested scope and when it was seen.
+	// A report that drops them turns "this identity, this request, this time"
+	// into an unattributed statement about the asset.
+	AppliesTo  *model.FactScope `json:"applies_to,omitempty"`
+	ObservedAt *time.Time       `json:"observed_at,omitempty"`
+	Evidence   []string         `json:"evidence"`
+	// EvidenceConditions maps each copied evidence path to the recorded
+	// condition vector (auth/principal/request). It is the same vector the
+	// evidence row carries; the writer states what was recorded and says
+	// "无记录" when the vector is absent.
+	EvidenceConditions map[string]*model.EvidenceConditions `json:"evidence_conditions,omitempty"`
 	// Review is the review record bound to the current assertion. The report
 	// attaches it as-is; it is not a ledger state.
 	Review *ReviewRecord `json:"review,omitempty"`
@@ -608,10 +618,25 @@ func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope 
 			ID: in.ID, Version: in.Version, IntentID: in.IntentID, Text: in.Text,
 		})
 	}
+	byEvidence := make(map[string]model.Evidence, len(db.Evidence))
+	for _, e := range db.Evidence {
+		byEvidence[e.ID] = e
+	}
 	for _, f := range reportable(db.Facts) {
 		v := factView{
 			ID: f.ID, ClaimVersion: f.ClaimVersion, Kind: f.Kind, Title: f.Title, Summary: f.Summary,
-			Doc: f.Doc, EntityRef: f.EntityRef, Evidence: evidence[f.ID], Refs: f.Refs,
+			Doc: f.Doc, EntityRef: f.EntityRef, AppliesTo: f.AppliesTo, ObservedAt: f.ObservedAt,
+			Evidence: evidence[f.ID], Refs: f.Refs,
+		}
+		for _, eid := range f.EvidenceIDs {
+			e, ok := byEvidence[eid]
+			if !ok || e.Conditions == nil {
+				continue
+			}
+			if v.EvidenceConditions == nil {
+				v.EvidenceConditions = map[string]*model.EvidenceConditions{}
+			}
+			v.EvidenceConditions[EvidenceDir+"/"+eid+"-"+evidenceCopyName(e)] = e.Conditions
 		}
 		if r, ok := model.LatestReviewForClaim(f, reviews[f.ID]); ok {
 			v.Review = viewOf(r)

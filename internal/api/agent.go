@@ -730,26 +730,30 @@ func (s *Server) postPeerMessage(ctx context.Context, id collab.Identity, req se
 // row has no verification status; withdrawn is derived from the retraction
 // fields and is the only state it carries.
 type factView struct {
-	EntityRef          string      `json:"entity_ref,omitempty"`
-	SourceRunID        string      `json:"source_run_id,omitempty"`
-	DeclarationRef     string      `json:"declaration_ref,omitempty"`
-	DeclarationID      string      `json:"declaration_id,omitempty"`
-	ClaimVersion       uint64      `json:"claim_version"`
-	ObservedAt         *time.Time  `json:"observed_at,omitempty"`
-	ContextRef         string      `json:"execution_context_ref,omitempty"`
-	ID                 string      `json:"id"`
-	IntentID           string      `json:"intent_id"`
-	Kind               string      `json:"kind"`
-	Title              string      `json:"title"`
-	Summary            string      `json:"summary,omitempty"`
-	DeclaredConfidence string      `json:"declared_confidence,omitempty"`
-	Origin             string      `json:"origin,omitempty"`
-	Proof              string      `json:"proof,omitempty"`
-	Withdrawn          bool        `json:"withdrawn"`
-	EvidenceIDs        []string    `json:"evidence_ids,omitempty"`
-	Tags               []string    `json:"tags,omitempty"`
-	Refs               []model.Ref `json:"refs,omitempty"`
-	CreatedAt          time.Time   `json:"created_at"`
+	EntityRef string `json:"entity_ref,omitempty"`
+	// AppliesTo is the claim's tested scope (endpoint|prefix|host). A reader
+	// of the participant fact list needs it for the same reason the task book
+	// prints it: a route-level observation is not a host-wide premise.
+	AppliesTo          *model.FactScope `json:"applies_to,omitempty"`
+	SourceRunID        string           `json:"source_run_id,omitempty"`
+	DeclarationRef     string           `json:"declaration_ref,omitempty"`
+	DeclarationID      string           `json:"declaration_id,omitempty"`
+	ClaimVersion       uint64           `json:"claim_version"`
+	ObservedAt         *time.Time       `json:"observed_at,omitempty"`
+	ContextRef         string           `json:"execution_context_ref,omitempty"`
+	ID                 string           `json:"id"`
+	IntentID           string           `json:"intent_id"`
+	Kind               string           `json:"kind"`
+	Title              string           `json:"title"`
+	Summary            string           `json:"summary,omitempty"`
+	DeclaredConfidence string           `json:"declared_confidence,omitempty"`
+	Origin             string           `json:"origin,omitempty"`
+	Proof              string           `json:"proof,omitempty"`
+	Withdrawn          bool             `json:"withdrawn"`
+	EvidenceIDs        []string         `json:"evidence_ids,omitempty"`
+	Tags               []string         `json:"tags,omitempty"`
+	Refs               []model.Ref      `json:"refs,omitempty"`
+	CreatedAt          time.Time        `json:"created_at"`
 }
 
 // factJSON is one ledger row as the HTTP read views show it: the stored fact
@@ -788,6 +792,7 @@ func (s *Server) agentFacts(w http.ResponseWriter, r *http.Request) {
 func toFactView(f model.Fact) factView {
 	return factView{
 		EntityRef: f.EntityRef,
+		AppliesTo: f.AppliesTo,
 		ID:        f.ID, IntentID: f.IntentID, Kind: f.Kind, Title: f.Title, SourceRunID: f.SourceRunID, DeclarationRef: f.DeclarationRef,
 		DeclarationID: f.DeclarationID, ClaimVersion: f.ClaimVersion, ObservedAt: f.ObservedAt, ContextRef: f.ExecutionContextRef,
 		Summary: f.Summary, DeclaredConfidence: f.DeclaredConfidence, Origin: f.Origin,

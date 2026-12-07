@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  ChevronDown,
   Power,
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldCheck,
   Trash2,
   Users,
 } from 'lucide-react'
@@ -149,15 +149,27 @@ export function Workers({
       }
       scroll={false}
     >
-      <div className="grid h-full min-h-0 grid-cols-1 gap-4 overflow-y-auto p-4 sm:p-5 xl:grid-cols-[minmax(0,1fr)_360px] xl:overflow-hidden xl:p-6">
-        <WorkerRoster
-          workers={workers}
-          onOpenGraphIntent={onOpenGraphIntent}
-          onOpenRun={onOpenRun}
-        />
-        <div className="flex min-h-0 flex-col gap-4 xl:overflow-y-auto xl:pr-1">
-          <PeerPolicyPanel />
+      <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4 sm:p-5 xl:overflow-hidden xl:p-6">
+        <div className="min-h-0 flex-1">
+          <WorkerRoster
+            workers={workers}
+            onOpenGraphIntent={onOpenGraphIntent}
+            onOpenRun={onOpenRun}
+          />
         </div>
+        {/* Policy configuration is not the live roster: it stays at the bottom,
+            collapsed by default, so the page opens on the workers themselves.
+            The panel keeps its own read/save state when expanded. */}
+        <details className="saker-panel group shrink-0 overflow-hidden rounded-xl">
+          <summary className="flex cursor-pointer select-none items-center gap-2 px-4 py-3 text-[12px] text-ink-2 transition-colors hover:bg-surface-2/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+            <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 text-ink-3 transition-transform group-open:rotate-180" />
+            <span className="font-medium text-ink">协作策略</span>
+            <span className="text-[11px] text-ink-3">消息授权（peer 策略）</span>
+          </summary>
+          <div className="border-t border-hairline p-3">
+            <PeerPolicyPanel />
+          </div>
+        </details>
       </div>
     </Page>
   )
@@ -631,15 +643,11 @@ function PeerPolicyPanel() {
   }
 
   return (
-    <Panel
-      title="消息授权（peer 策略）"
-      extra={<ShieldCheck className="h-3.5 w-3.5 text-ink-3" />}
-    >
-      <div className="space-y-3">
-        <Field
-          label="模式"
-          hint="open：同项目任意参与者可互发；allowlist：只允许下面列出的有向 from→to（commander 与发给自己除外）"
-        >
+    <div className="space-y-3">
+      <Field
+        label="模式"
+        hint="open：同项目任意参与者可互发；allowlist：只允许下面列出的有向 from→to（commander 与发给自己除外）"
+      >
           <Select value={mode} onValueChange={(v) => setMode(v as typeof mode)}>
             <SelectTrigger className="h-9 text-[12px]">
               <SelectValue />
@@ -736,7 +744,6 @@ function PeerPolicyPanel() {
           {notice && <span className="text-[11px] text-success">{notice}</span>}
         </div>
         <ErrorLine error={fail} />
-      </div>
-    </Panel>
+    </div>
   )
 }
