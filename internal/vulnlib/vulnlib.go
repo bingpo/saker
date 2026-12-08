@@ -23,7 +23,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -78,8 +77,17 @@ type Entry struct {
 	// Proof says how the conclusion is reproduced: dynamic|static (D35).
 	Proof string `json:"proof,omitempty"`
 	// Withdrawn copies the only state the fact records: the author or operator
-	// withdrew the record. There is no verified/unverified/rejected state.
+	// withdrew the record. There is no verified/unverified/rejected state; Label
+	// below is an operator classification, not a fact state.
 	Withdrawn bool `json:"withdrawn,omitempty"`
+	// Label is the operator's classification of this entry (one of Labels). It is
+	// not a state of the fact and not a review verdict: nothing in a project
+	// reads it, and it gates nothing. It is the one field a re-declaration does
+	// not carry, so Upsert keeps it across mirror writes.
+	Label string `json:"label"`
+	// LabeledAt is when the current label was set; zero while the entry has
+	// never been labelled.
+	LabeledAt time.Time `json:"labeled_at,omitzero"`
 	// Review is the latest independent review record copied from the project
 	// ledger, so the library can still say what was judged after the project is
 	// deleted (D105). It is a record, not the entry's state.
@@ -107,6 +115,7 @@ type Library struct {
 
 	mu    sync.Mutex
 	byKey map[string]*Entry
+	byID  map[string]string
 	order []string
 }
 
@@ -123,7 +132,12 @@ func Open(dir string) (*Library, error) {
 	if err := os.MkdirAll(filepath.Join(dir, EvidenceDir), 0o755); err != nil {
 		return nil, err
 	}
-	l := &Library{root: dir, path: filepath.Join(dir, FileName), byKey: map[string]*Entry{}}
+	l := &Library{
+		root:  dir,
+		path:  filepath.Join(dir, FileName),
+		byKey: map[string]*Entry{},
+		byID:  map[string]string{},
+	}
 	b, err := os.ReadFile(l.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -144,10 +158,24 @@ func Open(dir string) (*Library, error) {
 	if f.Version < 1 {
 		return nil, fmt.Errorf("%w: %s 不是有效索引（version=%d；应为 {\"version\":1,\"vulns\":[...]}）", ErrCorrupt, l.path, f.Version)
 	}
+	dupID := map[string]bool{}
 	for i := range f.Vulns {
 		e := f.Vulns[i]
+		if e.Label == "" {
+			e.Label = LabelPending
+		}
 		key := keyOf(e.ProjectID, e.SourceID)
 		l.byKey[key] = &e
+		if e.ID != "" && !dupID[e.ID] {
+			if _, exists := l.byID[e.ID]; exists {
+				// Colliding ids are omitted from byID so SetLabels cannot
+				// silently pick one of the rows.
+				delete(l.byID, e.ID)
+				dupID[e.ID] = true
+			} else {
+				l.byID[e.ID] = key
+			}
+		}
 		l.order = append(l.order, key)
 	}
 	return l, nil
@@ -203,17 +231,22 @@ func (l *Library) Upsert(e Entry) (Entry, error) {
 		e.ID = old.ID
 		e.CreatedAt = old.CreatedAt
 		e.Orphaned = old.Orphaned
+		e.Label = old.Label
+		e.LabeledAt = old.LabeledAt
 		if e.CreatedAt.IsZero() {
 			e.CreatedAt = now
 		}
 		*old = e
 	} else {
 		e.ID = newID()
+		e.Label = LabelPending
+		e.LabeledAt = time.Time{}
 		if e.CreatedAt.IsZero() {
 			e.CreatedAt = now
 		}
 		cp := e
 		l.byKey[key] = &cp
+		l.byID[e.ID] = key
 		l.order = append(l.order, key)
 	}
 	if err := l.flush(); err != nil {
@@ -306,18 +339,7 @@ func (l *Library) MarkOrphaned(projectID string) (int, error) {
 // List returns entries newest first, optionally filtered by project and by a
 // case-insensitive substring of the title, summary and doc.
 func (l *Library) List(projectID, q string, limit int) []Entry {
-	l.mu.Lock()
-	out := make([]Entry, 0, len(l.order))
-	for _, key := range l.order {
-		e := *l.byKey[key]
-		if !keep(e, projectID, q) {
-			continue
-		}
-		out = append(out, e)
-	}
-	l.mu.Unlock()
-
-	sort.SliceStable(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	_, _, _, out := l.matchAll(Filter{Project: projectID, Q: q, Sort: SortTime})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -328,20 +350,12 @@ func (l *Library) List(projectID, q string, limit int) []Entry {
 // the limit. The console reports "matched" next to a paged list, so deriving
 // the number from a limited page would undercount on every page but a full one.
 func (l *Library) Count(projectID, q string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	n := 0
-	for _, key := range l.order {
-		if keep(*l.byKey[key], projectID, q) {
-			n++
-		}
-	}
-	return n
+	_, _, _, out := l.matchAll(Filter{Project: projectID, Q: q, Sort: SortTime})
+	return len(out)
 }
 
-// keep is the single filter predicate shared by List and Count. If the two had
-// their own copies, a filter change to one would silently make the displayed
-// count disagree with the rows.
+// keep is the scope filter predicate (project + text) used by matchAll so
+// Query, Export, List, and Count always agree on the scope set.
 func keep(e Entry, projectID, q string) bool {
 	if projectID != "" && e.ProjectID != projectID {
 		return false
@@ -397,7 +411,7 @@ func (l *Library) flush() error {
 }
 
 func newID() string {
-	var b [4]byte
+	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return "gv_" + hex.EncodeToString(b[:])
 }

@@ -97,6 +97,15 @@ func TestHandoffContractIsTheSingleDeclarationSchema(t *testing.T) {
 		`"applies_to":{"kind":"endpoint|prefix|host"`,
 		`"auth":"anonymous|token|role"`,
 		`"claim_form":"observation|generalization|hypothesis"`,
+		// Attribution contract: coverage and receipts tie one result to the
+		// original that supports it. A fact citing several originals cannot
+		// say which original backs which condition, so the condition-level
+		// result stays unknown and cross-condition conclusions are split into
+		// one fact per condition.
+		"覆盖与回执按『一条结果观察引用支持它的原件』归属",
+		"一条事实只引用一份原件时，该原件的条件就是这条结果的条件",
+		"一条事实引用多份原件时无法判断哪份原件支持哪个条件，条件级结果记为未知（不计已测），原件保留可查",
+		"跨条件的结论按条件拆成多条事实",
 	} {
 		if !strings.Contains(handoff, want) {
 			t.Errorf("mandatory handoff schema missing %q:\n%s", want, handoff)
@@ -418,6 +427,27 @@ func TestBattlefieldReadDetailsLiveInTheSkill(t *testing.T) {
 	for _, want := range []string{`"$SAKER_BIN" board`, "truncated/dropped/has_more/next_cursor", "不要再拿 python 解析"} {
 		if !strings.Contains(skill, want) {
 			t.Errorf("collaborate skill lost the moved read detail %q", want)
+		}
+	}
+}
+
+// The reading contract is stated once in the round prompt's input-file
+// section: truncation and an empty page are scoped statements about the page,
+// never about the ledger. These are the exact sentences the contract is
+// written in — asserted verbatim so a reword cannot silently drop one half of
+// the rule ("本页未列出" vs "该快照无匹配" must stay distinguishable, and
+// queries must not merge).
+func TestPromptStatesTheReadingContractVerbatim(t *testing.T) {
+	p := BuildPrompt(testDB(), testDB().Intents[0], "", "", "", 0, false)
+
+	for _, want := range []string{
+		"截断或未列出不表示不存在",
+		"只能说「本页未列出」",
+		"同一 `snapshot_version` 下该查询 `has_more=false` 且 `total=0`",
+		"不同查询、筛选或快照不能合并成一个否定结论",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt is missing the reading-contract sentence %q:\n%s", want, p)
 		}
 	}
 }

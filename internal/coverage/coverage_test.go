@@ -1,7 +1,9 @@
 package coverage_test
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -249,10 +251,12 @@ func TestWithdrawnFactExcluded(t *testing.T) {
 	}
 }
 
-// TestSameCellFactsMergeOnce reproduces duplicate counting: two facts on the
-// same host x selector x condition are one cell, their evidence is the sorted
-// union, and the newest tested fact supplies Fact/Result/LastSeen. A per-fact
-// count would report Tested=2 for one tested route.
+// TestSameCellFactsMergeOnce pins the one-cell-per-surface aggregation: two
+// facts on the same host x selector x condition stay one cell, and each fact
+// keeps its own Observation naming the single original that supports its
+// result. The display fields copy the newest observation; Cell.EvidenceIDs is
+// that observation's one original, never a union across facts. The old union
+// behaviour silently attributed both originals to one result.
 func TestSameCellFactsMergeOnce(t *testing.T) {
 	t1 := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
@@ -263,20 +267,22 @@ func TestSameCellFactsMergeOnce(t *testing.T) {
 		},
 		Facts: []model.Fact{
 			{
-				ID:          "f-1",
-				EntityRef:   "host:10.0.0.2",
-				AppliesTo:   endpoint("/same"),
-				Tags:        []string{model.ResultDenied},
-				EvidenceIDs: []string{"e-1"},
-				ObservedAt:  ptrTime(t1),
+				ID:           "f-1",
+				EntityRef:    "host:10.0.0.2",
+				AppliesTo:    endpoint("/same"),
+				ClaimVersion: 1,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-1"},
+				ObservedAt:   ptrTime(t1),
 			},
 			{
-				ID:          "f-2",
-				EntityRef:   "host:10.0.0.2",
-				AppliesTo:   endpoint("/same"),
-				Tags:        []string{"result:blocked"},
-				EvidenceIDs: []string{"e-2", "e-1"},
-				ObservedAt:  ptrTime(t2),
+				ID:           "f-2",
+				EntityRef:    "host:10.0.0.2",
+				AppliesTo:    endpoint("/same"),
+				ClaimVersion: 2,
+				Tags:         []string{"result:blocked"},
+				EvidenceIDs:  []string{"e-2"},
+				ObservedAt:   ptrTime(t2),
 			},
 		},
 	}
@@ -288,18 +294,32 @@ func TestSameCellFactsMergeOnce(t *testing.T) {
 			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
 	}
 	c := cov.Cells[0]
-	if c.Fact != "f-2" || c.Result != "blocked" || !c.LastSeen.Equal(t2) {
-		t.Fatalf("merged cell = %+v, want newest tested fact f-2 / blocked", c)
+	if c.Fact != "f-2" || c.Result != "blocked" || c.ClaimVersion != 2 || !c.LastSeen.Equal(t2) {
+		t.Fatalf("merged cell = %+v, want the newest observation f-2 / blocked / v2", c)
 	}
-	if want := []string{"e-1", "e-2"}; !reflect.DeepEqual(c.EvidenceIDs, want) {
-		t.Fatalf("EvidenceIDs = %v, want sorted union %v", c.EvidenceIDs, want)
+	if want := []string{"e-2"}; !reflect.DeepEqual(c.EvidenceIDs, want) {
+		t.Fatalf("EvidenceIDs = %v, want the display observation's own original %v", c.EvidenceIDs, want)
+	}
+	// Observations sort by (fact, claim version), so f-1 comes first even
+	// though f-2 supplies the display row.
+	want := []coverage.Observation{
+		{Result: "denied", Fact: "f-1", ClaimVersion: 1, EvidenceIDs: []string{"e-1"}},
+		{Result: "blocked", Fact: "f-2", ClaimVersion: 2, EvidenceIDs: []string{"e-2"}},
+	}
+	if !reflect.DeepEqual(c.Observations, want) {
+		t.Fatalf("Observations = %+v, want %+v", c.Observations, want)
+	}
+	if len(cov.Unattributed) != 0 {
+		t.Fatalf("single-original facts must not be unattributed: %+v", cov.Unattributed)
 	}
 }
 
-// TestTestedFactWinsOverNewerUntestedFact pins the merge precedence: an older
-// fact that actually has a result and evidence must not be replaced by a newer
-// observation of the same cell that has no result (which would turn a tested
-// cell into a blind spot). Evidence still unions from both.
+// TestTestedFactWinsOverNewerUntestedFact pins the display precedence: an older
+// observation that actually has a result and evidence must not be replaced by a
+// newer observation of the same cell that has no result (which would turn a
+// tested cell into a blind spot). Cell.EvidenceIDs is that observation's own
+// original — the old union with the newer fact's evidence attributed an
+// original to a result it never supported.
 func TestTestedFactWinsOverNewerUntestedFact(t *testing.T) {
 	older := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	newer := older.Add(time.Hour)
@@ -336,8 +356,11 @@ func TestTestedFactWinsOverNewerUntestedFact(t *testing.T) {
 	if !c.Tested || c.Fact != "f-tested" || c.Result != "denied" || !c.LastSeen.Equal(older) {
 		t.Fatalf("cell = %+v, want tested older fact f-tested", c)
 	}
-	if want := []string{"e-new", "e-old"}; !reflect.DeepEqual(c.EvidenceIDs, want) {
-		t.Fatalf("EvidenceIDs = %v, want sorted union %v", c.EvidenceIDs, want)
+	if len(c.Observations) != 1 {
+		t.Fatalf("Observations = %+v, want only the tested fact's observation", c.Observations)
+	}
+	if want := []string{"e-old"}; !reflect.DeepEqual(c.EvidenceIDs, want) {
+		t.Fatalf("EvidenceIDs = %v, want the tested observation's own original %v", c.EvidenceIDs, want)
 	}
 }
 
@@ -386,9 +409,10 @@ func TestBlindSpotsSortedAcrossHosts(t *testing.T) {
 	}
 }
 
-// TestSameFactMultipleConditionsEachCell pins rule 3: distinct evidence
-// conditions on one fact are separate cells, not one merged condition. Dropping
-// the second label would make the token path disappear from the cell set.
+// TestSameFactMultipleConditionsEachCell pins that distinct evidence conditions
+// on one fact are separate cells. The current fact-level Result cannot say
+// which original supports which condition, so neither cell may carry the
+// result: both stay untested and the originals stay queryable as unattributed.
 func TestSameFactMultipleConditionsEachCell(t *testing.T) {
 	seen := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
 	db := store.DB{
@@ -398,36 +422,52 @@ func TestSameFactMultipleConditionsEachCell(t *testing.T) {
 		},
 		Facts: []model.Fact{
 			{
-				ID:          "f-both",
-				EntityRef:   "host:10.0.0.4",
-				AppliesTo:   endpoint("/multi"),
-				Tags:        []string{model.ResultDenied},
-				EvidenceIDs: []string{"e-anon", "e-role"},
-				CreatedAt:   seen,
+				ID:           "f-both",
+				EntityRef:    "host:10.0.0.4",
+				AppliesTo:    endpoint("/multi"),
+				ClaimVersion: 4,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-anon", "e-role"},
+				CreatedAt:    seen,
 			},
 		},
 	}
 
 	cov := coverage.Build(db)
 
-	if len(cov.Cells) != 2 || cov.Tested != 2 || cov.Untested != 0 {
-		t.Fatalf("cells/tested/untested = %d/%d/%d, want 2/2/0: %+v",
+	if len(cov.Cells) != 2 || cov.Tested != 0 || cov.Untested != 2 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 2/0/2: %+v",
 			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
 	}
 	for _, cond := range []string{"auth=anonymous", "auth=role principal=admin"} {
 		c := cellWithCondition(t, cov, cond)
-		if !c.Tested || c.Fact != "f-both" || c.Result != "denied" {
-			t.Fatalf("condition %q cell = %+v, want tested denied from f-both", cond, c)
+		if c.Tested || c.Result != "" || len(c.Observations) != 0 || len(c.EvidenceIDs) != 0 {
+			t.Fatalf("condition %q cell = %+v, want untested with no copied result", cond, c)
 		}
-		if want := []string{"e-anon", "e-role"}; !reflect.DeepEqual(c.EvidenceIDs, want) {
-			t.Fatalf("condition %q EvidenceIDs = %v, want %v", cond, c.EvidenceIDs, want)
+		if c.Fact != "f-both" {
+			t.Fatalf("condition %q Fact = %q, want the contributing-fact pointer f-both", cond, c.Fact)
 		}
+	}
+	if len(cov.Unattributed) != 1 {
+		t.Fatalf("Unattributed = %+v, want one entry for f-both", cov.Unattributed)
+	}
+	u := cov.Unattributed[0]
+	if u.Fact != "f-both" || u.ClaimVersion != 4 || u.Host != "10.0.0.4" ||
+		u.SelectorKind != model.ScopeEndpoint || u.Selector != "/multi" {
+		t.Fatalf("unattributed entry = %+v, want f-both v4 on 10.0.0.4 /multi", u)
+	}
+	if want := []string{"e-anon", "e-role"}; !reflect.DeepEqual(u.EvidenceIDs, want) {
+		t.Fatalf("unattributed EvidenceIDs = %v, want both originals %v", u.EvidenceIDs, want)
+	}
+	if want := []string{"auth=anonymous", "auth=role principal=admin"}; !reflect.DeepEqual(u.Conditions, want) {
+		t.Fatalf("unattributed Conditions = %v, want %v", u.Conditions, want)
 	}
 }
 
-// TestResultWithoutEvidenceIsUntested pins rule 4: a result tag alone is not a
-// tested cell. Without at least one evidence row, the result cannot be checked
-// and the cell stays a blind spot instead of inflating Tested.
+// TestResultWithoutEvidenceIsUntested pins rule 4: a fact-level result tag
+// alone is not a tested cell and must not appear as a cell result. Without a
+// cited original in the ledger there is no attributable observation, so the
+// cell stays a blind spot instead of inflating Tested.
 func TestResultWithoutEvidenceIsUntested(t *testing.T) {
 	db := store.DB{
 		Facts: []model.Fact{
@@ -448,15 +488,20 @@ func TestResultWithoutEvidenceIsUntested(t *testing.T) {
 			len(cov.Cells), cov.Tested, cov.Untested, len(cov.BlindSpots))
 	}
 	c := cov.Cells[0]
-	if c.Tested || c.Result != "denied" || c.ConditionKnown {
-		t.Fatalf("cell = %+v, want untested with recorded result but no condition/evidence", c)
+	if c.Tested || c.Result != "" || c.ConditionKnown {
+		t.Fatalf("cell = %+v, want untested without the unbacked fact-level result", c)
+	}
+	if c.Fact != "f-result-only" {
+		t.Fatalf("Fact = %q, want the contributing-fact pointer f-result-only", c.Fact)
 	}
 }
 
-// A generalization is only a test when its evidence enumerates more than one
-// condition. "This route is inaccessible" from one anonymous 403 is exactly
-// the distortion the article names: it must stay a blind spot (and be rendered
-// 泛化（未枚举）), not become a covered cell. A hypothesis never counts.
+// A generalization is only a test when the same selector enumerates at least
+// two distinct conditions each carrying an attributable observation. A
+// single-condition generalization stays a blind spot (rendered 泛化（未枚举）)
+// with its observation kept; a fact citing two originals cannot attribute its
+// result to either condition and lands in Unattributed. A hypothesis never
+// counts.
 func TestGeneralizationCountsOnlyWhenEnumerated(t *testing.T) {
 	seen := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	db := store.DB{
@@ -470,10 +515,25 @@ func TestGeneralizationCountsOnlyWhenEnumerated(t *testing.T) {
 				ClaimForm: model.ClaimFormGeneralization, Tags: []string{model.ResultDenied},
 				EvidenceIDs: []string{"e-anon"}, CreatedAt: seen,
 			},
+			// The old "enumerated" case cited both originals on one fact: a
+			// fact-level result cannot say which original supports which
+			// condition, so it is now unattributed and stays untested.
 			{
 				ID: "f-two", EntityRef: "host:10.0.0.5", AppliesTo: endpoint("/two"),
 				ClaimForm: model.ClaimFormGeneralization, Tags: []string{model.ResultDenied},
 				EvidenceIDs: []string{"e-anon", "e-token"}, CreatedAt: seen,
+			},
+			// Enumerated: two facts on the same selector, each citing one
+			// original on a different condition.
+			{
+				ID: "f-enum-a", EntityRef: "host:10.0.0.5", AppliesTo: endpoint("/enum"),
+				ClaimForm: model.ClaimFormGeneralization, Tags: []string{model.ResultDenied},
+				EvidenceIDs: []string{"e-anon"}, CreatedAt: seen,
+			},
+			{
+				ID: "f-enum-b", EntityRef: "host:10.0.0.5", AppliesTo: endpoint("/enum"),
+				ClaimForm: model.ClaimFormGeneralization, Tags: []string{model.ResultDenied},
+				EvidenceIDs: []string{"e-token"}, CreatedAt: seen,
 			},
 			{
 				ID: "f-hyp", EntityRef: "host:10.0.0.5", AppliesTo: endpoint("/hyp"),
@@ -489,17 +549,534 @@ func TestGeneralizationCountsOnlyWhenEnumerated(t *testing.T) {
 	}
 	if c := bySelector["/one|auth=anonymous"]; c.Tested {
 		t.Fatalf("one-condition generalization counted as tested: %+v", c)
+	} else if len(c.Observations) != 1 {
+		t.Fatalf("unenumerated generalization lost its observation: %+v", c.Observations)
 	}
-	if c := bySelector["/two|auth=anonymous"]; !c.Tested {
-		t.Fatalf("enumerated generalization lost its anonymous cell: %+v", c)
+	for _, cond := range []string{"auth=anonymous", "auth=token principal=user:1"} {
+		if c := bySelector["/two|"+cond]; c.Tested {
+			t.Fatalf("multi-original generalization counted %q as tested: %+v", cond, c)
+		}
 	}
-	if c := bySelector["/two|auth=token principal=user:1"]; !c.Tested {
-		t.Fatalf("enumerated generalization lost its token cell: %+v", c)
+	for _, cond := range []string{"auth=anonymous", "auth=token principal=user:1"} {
+		if c := bySelector["/enum|"+cond]; !c.Tested {
+			t.Fatalf("enumerated generalization lost its %q cell: %+v", cond, c)
+		}
 	}
 	if c := bySelector["/hyp|auth=anonymous"]; c.Tested {
 		t.Fatalf("hypothesis counted as tested: %+v", c)
 	}
-	if cov.Tested != 2 || cov.Untested != 2 {
-		t.Fatalf("Tested/Untested = %d/%d, want 2/2", cov.Tested, cov.Untested)
+	if cov.Tested != 2 || cov.Untested != 4 {
+		t.Fatalf("Tested/Untested = %d/%d, want 2/4", cov.Tested, cov.Untested)
+	}
+	found := false
+	for _, u := range cov.Unattributed {
+		if u.Fact == "f-two" {
+			found = true
+			if want := []string{"e-anon", "e-token"}; !reflect.DeepEqual(u.EvidenceIDs, want) {
+				t.Fatalf("f-two unattributed originals = %v, want %v", u.EvidenceIDs, want)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("f-two missing from Unattributed: %+v", cov.Unattributed)
+	}
+}
+
+// TestSameConditionTwoOriginalsTwoResults is the key counter-example: two
+// independent facts on the same condition, each citing its own original, may
+// carry different results. Both observations survive pointing at their own
+// original; neither the results nor the originals may merge into one.
+func TestSameConditionTwoOriginalsTwoResults(t *testing.T) {
+	seen := time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-a", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-b", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-a",
+				EntityRef:    "host:10.0.0.7",
+				AppliesTo:    endpoint("/dup"),
+				ClaimVersion: 1,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-a"},
+				CreatedAt:    seen,
+			},
+			{
+				ID:           "f-b",
+				EntityRef:    "host:10.0.0.7",
+				AppliesTo:    endpoint("/dup"),
+				ClaimVersion: 1,
+				Tags:         []string{"result:blocked"},
+				EvidenceIDs:  []string{"e-b"},
+				CreatedAt:    seen.Add(time.Minute),
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 1 || cov.Untested != 0 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/1/0: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	want := []coverage.Observation{
+		{Result: "denied", Fact: "f-a", ClaimVersion: 1, EvidenceIDs: []string{"e-a"}},
+		{Result: "blocked", Fact: "f-b", ClaimVersion: 1, EvidenceIDs: []string{"e-b"}},
+	}
+	if !reflect.DeepEqual(c.Observations, want) {
+		t.Fatalf("Observations = %+v, want %+v", c.Observations, want)
+	}
+	if c.Result != "blocked" || c.Fact != "f-b" {
+		t.Fatalf("display = %s/%s, want the newest observation f-b / blocked", c.Fact, c.Result)
+	}
+	if len(cov.Unattributed) != 0 {
+		t.Fatalf("each fact cites one original, Unattributed must stay empty: %+v", cov.Unattributed)
+	}
+}
+
+// TestOneFactTwoOriginalsIsUnattributed: one fact with a result citing two
+// originals on the same condition cannot say which original supports the
+// result, so no observation is generated, both originals stay queryable under
+// Unattributed with the claim version, and the condition cell stays untested.
+func TestOneFactTwoOriginalsIsUnattributed(t *testing.T) {
+	seen := time.Date(2026, 12, 7, 19, 0, 0, 0, time.UTC)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-a", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-b", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-two-orig",
+				EntityRef:    "host:10.0.0.8",
+				AppliesTo:    endpoint("/same-cond"),
+				ClaimVersion: 3,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-a", "e-b"},
+				CreatedAt:    seen,
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 0 || cov.Untested != 1 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/0/1: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if c.Tested || c.Result != "" || len(c.Observations) != 0 {
+		t.Fatalf("cell = %+v, want untested without an observation", c)
+	}
+	if len(cov.Unattributed) != 1 {
+		t.Fatalf("Unattributed = %+v, want one entry for f-two-orig", cov.Unattributed)
+	}
+	u := cov.Unattributed[0]
+	if u.Fact != "f-two-orig" || u.ClaimVersion != 3 {
+		t.Fatalf("unattributed entry = %+v, want f-two-orig v3", u)
+	}
+	if want := []string{"e-a", "e-b"}; !reflect.DeepEqual(u.EvidenceIDs, want) {
+		t.Fatalf("unattributed EvidenceIDs = %v, want both originals %v", u.EvidenceIDs, want)
+	}
+	if want := []string{"auth=anonymous"}; !reflect.DeepEqual(u.Conditions, want) {
+		t.Fatalf("unattributed Conditions = %v, want %v", u.Conditions, want)
+	}
+}
+
+// TestLegacyMultiOriginalFactKeepsUnknownResult covers rows written before
+// claim_form existed: a legacy fact with a result tag and several originals is
+// still unattributable, so the condition-level result stays unknown, the
+// originals stay queryable and nothing counts as tested.
+func TestLegacyMultiOriginalFactKeepsUnknownResult(t *testing.T) {
+	seen := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-a", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-b", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-legacy",
+				EntityRef:    "host:10.0.0.9",
+				AppliesTo:    endpoint("/legacy"),
+				ClaimVersion: 2,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-b", "e-a"},
+				CreatedAt:    seen,
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if cov.Tested != 0 || cov.Untested != 1 || len(cov.Cells) != 1 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/0/1: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if c.Tested || c.Result != "" || len(c.Observations) != 0 {
+		t.Fatalf("legacy cell = %+v, want an unknown condition-level result", c)
+	}
+	if len(cov.Unattributed) != 1 || cov.Unattributed[0].Fact != "f-legacy" || cov.Unattributed[0].ClaimVersion != 2 {
+		t.Fatalf("Unattributed = %+v, want f-legacy v2", cov.Unattributed)
+	}
+	// Sorted originals: the fact cited them out of order on purpose.
+	if want := []string{"e-a", "e-b"}; !reflect.DeepEqual(cov.Unattributed[0].EvidenceIDs, want) {
+		t.Fatalf("unattributed EvidenceIDs = %v, want sorted %v", cov.Unattributed[0].EvidenceIDs, want)
+	}
+}
+
+// TestGeneralizationNeedsTwoAttributableConditions pins the selector-level
+// enumeration rule: two generalization facts on the same selector, each citing
+// one original on a different condition, make both cells tested; with only one
+// attributable condition the cell stays untested while keeping its observation.
+func TestGeneralizationNeedsTwoAttributableConditions(t *testing.T) {
+	seen := time.Date(2026, 12, 7, 21, 0, 0, 0, time.UTC)
+	evidence := []model.Evidence{
+		{ID: "e-anon", Conditions: conditions(model.AuthAnonymous, "")},
+		{ID: "e-token", Conditions: conditions(model.AuthToken, "user:1")},
+	}
+	gen := func(id, path, ev string) model.Fact {
+		return model.Fact{
+			ID: id, EntityRef: "host:10.0.1.1", AppliesTo: endpoint(path),
+			ClaimForm: model.ClaimFormGeneralization, Tags: []string{model.ResultDenied},
+			EvidenceIDs: []string{ev}, CreatedAt: seen,
+		}
+	}
+
+	// Two distinct conditions on the selector: both generalizations count.
+	cov := coverage.Build(store.DB{
+		Evidence: evidence,
+		Facts: []model.Fact{
+			gen("f-gen-anon", "/gate", "e-anon"),
+			gen("f-gen-token", "/gate", "e-token"),
+		},
+	})
+	if cov.Tested != 2 || cov.Untested != 0 {
+		t.Fatalf("enumerated selector = %d/%d, want 2/0: %+v", cov.Tested, cov.Untested, cov.Cells)
+	}
+
+	// One condition only: the generalization stays untested but keeps its
+	// observation, so the existing 泛化（未枚举） display still has material.
+	cov = coverage.Build(store.DB{
+		Evidence: evidence,
+		Facts:    []model.Fact{gen("f-gen-anon", "/gate", "e-anon")},
+	})
+	if cov.Tested != 0 || cov.Untested != 1 {
+		t.Fatalf("single-condition selector = %d/%d, want 0/1: %+v", cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if len(c.Observations) != 1 || c.Observations[0].Fact != "f-gen-anon" {
+		t.Fatalf("cell = %+v, want the generalization observation kept", c)
+	}
+}
+
+// TestCoverageJSONKeepsOldKeysAndAddsNewOnes pins wire compatibility: the new
+// observation fields ride along on the existing cell/coverage shapes so an old
+// consumer reading the old keys keeps working, and an empty ledger gains
+// neither observations nor an unattributed list.
+func TestCoverageJSONKeepsOldKeysAndAddsNewOnes(t *testing.T) {
+	seen := time.Date(2026, 12, 7, 22, 0, 0, 0, time.UTC)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-ok", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-x", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-y", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-ok",
+				EntityRef:    "host:10.0.2.1",
+				AppliesTo:    endpoint("/tested"),
+				ClaimVersion: 5,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-ok"},
+				CreatedAt:    seen,
+			},
+			{
+				ID:           "f-multi",
+				EntityRef:    "host:10.0.2.1",
+				AppliesTo:    endpoint("/multi"),
+				ClaimVersion: 6,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-y", "e-x"},
+				CreatedAt:    seen,
+			},
+		},
+	}
+	cov := coverage.Build(db)
+	if cov.Tested != 1 || len(cov.Unattributed) != 1 {
+		t.Fatalf("fixture = tested %d unattributed %d, want 1/1: %+v", cov.Tested, len(cov.Unattributed), cov)
+	}
+	b, err := json.Marshal(cov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	oldKeys := []string{
+		`"key"`, `"host"`, `"selector_kind"`, `"selector"`, `"condition"`,
+		`"condition_known"`, `"result"`, `"tested"`, `"fact"`, `"evidence_ids"`, `"last_seen"`,
+	}
+	for _, key := range oldKeys {
+		if !strings.Contains(js, key) {
+			t.Fatalf("marshalled coverage lost old key %s: %s", key, js)
+		}
+	}
+	newKeys := []string{`"observations"`, `"claim_version"`, `"unattributed"`}
+	for _, key := range newKeys {
+		if !strings.Contains(js, key) {
+			t.Fatalf("marshalled coverage is missing new key %s: %s", key, js)
+		}
+	}
+
+	empty, err := json.Marshal(coverage.Build(store.DB{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"observations", "unattributed"} {
+		if strings.Contains(string(empty), key) {
+			t.Fatalf("empty ledger JSON gained %q: %s", key, empty)
+		}
+	}
+}
+
+// TestMissingEvidenceRowIsUntested pins rule 4: a result citing exactly one
+// original whose row the ledger does not have cannot be attributed. The
+// condition is unknown, the cell stays untested, and the fact-level result
+// must not leak onto it. A citation without a row is not unattributed
+// material either: there is no original left to keep queryable.
+func TestMissingEvidenceRowIsUntested(t *testing.T) {
+	db := store.DB{
+		Facts: []model.Fact{
+			{
+				ID:           "f-gone",
+				EntityRef:    "host:10.0.3.1",
+				AppliesTo:    endpoint("/ghost"),
+				ClaimVersion: 1,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-missing"},
+				CreatedAt:    time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC),
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 0 || cov.Untested != 1 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/0/1: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if c.Tested || c.Result != "" || len(c.Observations) != 0 || c.ConditionKnown {
+		t.Fatalf("cell = %+v, want an untested unknown-condition cell without an observation", c)
+	}
+	if len(cov.Unattributed) != 0 {
+		t.Fatalf("Unattributed = %+v, want none", cov.Unattributed)
+	}
+}
+
+// TestSingleOriginalHypothesisIsNotAnObservation: a hypothesis never becomes
+// an observation even with one in-ledger original and a result — the cell
+// stays untested without a copied result, and the row is not unattributed
+// material either.
+func TestSingleOriginalHypothesisIsNotAnObservation(t *testing.T) {
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-anon", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-hyp",
+				EntityRef:    "host:10.0.3.2",
+				AppliesTo:    endpoint("/guess"),
+				ClaimForm:    model.ClaimFormHypothesis,
+				ClaimVersion: 2,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-anon"},
+				CreatedAt:    time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC),
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 0 || cov.Untested != 1 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/0/1: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if c.Tested || c.Result != "" || len(c.Observations) != 0 {
+		t.Fatalf("cell = %+v, want untested without an observation", c)
+	}
+	if len(cov.Unattributed) != 0 {
+		t.Fatalf("Unattributed = %+v, want none", cov.Unattributed)
+	}
+}
+
+// TestEvidenceWithoutConditionsAttributesToUnknownCondition: an in-ledger
+// original whose conditions were never recorded is still attributable, its
+// observation lands on the unknown-condition cell. A repeated citation id
+// deduplicates to the same single original and stays attributable.
+func TestEvidenceWithoutConditionsAttributesToUnknownCondition(t *testing.T) {
+	seen := time.Date(2026, 12, 8, 8, 30, 0, 0, time.UTC)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			// The row exists but records no condition vector.
+			{ID: "e-x"},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-cond",
+				EntityRef:    "host:10.0.3.3",
+				AppliesTo:    endpoint("/raw"),
+				ClaimVersion: 1,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-x"},
+				CreatedAt:    seen,
+			},
+			{
+				ID:           "f-dup",
+				EntityRef:    "host:10.0.3.3",
+				AppliesTo:    endpoint("/raw"),
+				ClaimVersion: 1,
+				Tags:         []string{"result:blocked"},
+				EvidenceIDs:  []string{"e-x", "e-x"},
+				CreatedAt:    seen.Add(time.Minute),
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 1 || cov.Untested != 0 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/1/0: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if !c.Tested || c.Condition != "" || c.ConditionKnown {
+		t.Fatalf("cell = %+v, want a tested unknown-condition cell", c)
+	}
+	if len(c.Observations) != 2 {
+		t.Fatalf("Observations = %+v, want one per fact", c.Observations)
+	}
+	want := []coverage.Observation{
+		{Result: "denied", Fact: "f-cond", ClaimVersion: 1, EvidenceIDs: []string{"e-x"}},
+		{Result: "blocked", Fact: "f-dup", ClaimVersion: 1, EvidenceIDs: []string{"e-x"}},
+	}
+	if !reflect.DeepEqual(c.Observations, want) {
+		t.Fatalf("Observations = %+v, want %+v", c.Observations, want)
+	}
+	if len(cov.Unattributed) != 0 {
+		t.Fatalf("Unattributed = %+v, want none", cov.Unattributed)
+	}
+}
+
+// TestObservationBeatsNewerUnenumeratedGeneralization pins the display pick:
+// a satisfying observation wins over a newer generalization that does not
+// enumerate two conditions, so the cell keeps tested with the older row's
+// fields while both observations stay listed with their own originals.
+func TestObservationBeatsNewerUnenumeratedGeneralization(t *testing.T) {
+	t1 := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-obs", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-gen", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		Facts: []model.Fact{
+			{
+				ID:           "f-obs",
+				EntityRef:    "host:10.0.3.4",
+				AppliesTo:    endpoint("/mix"),
+				ClaimVersion: 1,
+				Tags:         []string{model.ResultDenied},
+				EvidenceIDs:  []string{"e-obs"},
+				ObservedAt:   ptrTime(t1),
+				// ClaimForm empty is a legacy observation.
+			},
+			{
+				ID:           "f-gen",
+				EntityRef:    "host:10.0.3.4",
+				AppliesTo:    endpoint("/mix"),
+				ClaimForm:    model.ClaimFormGeneralization,
+				ClaimVersion: 2,
+				Tags:         []string{"result:blocked"},
+				EvidenceIDs:  []string{"e-gen"},
+				ObservedAt:   ptrTime(t2),
+			},
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Cells) != 1 || cov.Tested != 1 || cov.Untested != 0 {
+		t.Fatalf("cells/tested/untested = %d/%d/%d, want 1/1/0: %+v",
+			len(cov.Cells), cov.Tested, cov.Untested, cov.Cells)
+	}
+	c := cov.Cells[0]
+	if c.Fact != "f-obs" || c.Result != "denied" || c.ClaimVersion != 1 || !reflect.DeepEqual(c.EvidenceIDs, []string{"e-obs"}) {
+		t.Fatalf("display = %+v, want the satisfying older observation f-obs", c)
+	}
+	if !c.LastSeen.Equal(t1) {
+		t.Fatalf("LastSeen = %v, want the display observation's time %v", c.LastSeen, t1)
+	}
+	// Observations sort by (fact, claim version): f-gen comes before f-obs
+	// even though f-obs supplies the display row.
+	want := []coverage.Observation{
+		{Result: "blocked", Fact: "f-gen", ClaimVersion: 2, EvidenceIDs: []string{"e-gen"}},
+		{Result: "denied", Fact: "f-obs", ClaimVersion: 1, EvidenceIDs: []string{"e-obs"}},
+	}
+	if !reflect.DeepEqual(c.Observations, want) {
+		t.Fatalf("Observations = %+v, want %+v", c.Observations, want)
+	}
+}
+
+// TestUnattributedSortedStably pins the unattributed list order: host, then
+// selector kind, selector and fact, whatever order the facts arrived in.
+func TestUnattributedSortedStably(t *testing.T) {
+	seen := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	multi := func(id, host, path string) model.Fact {
+		return model.Fact{
+			ID:           id,
+			EntityRef:    "host:" + host,
+			AppliesTo:    endpoint(path),
+			ClaimVersion: 1,
+			Tags:         []string{model.ResultDenied},
+			EvidenceIDs:  []string{"e-2", "e-1"},
+			CreatedAt:    seen,
+		}
+	}
+	db := store.DB{
+		Evidence: []model.Evidence{
+			{ID: "e-1", Conditions: conditions(model.AuthAnonymous, "")},
+			{ID: "e-2", Conditions: conditions(model.AuthAnonymous, "")},
+		},
+		// Deliberately out of the expected order.
+		Facts: []model.Fact{
+			multi("f-b", "10.0.3.6", "/z"),
+			multi("f-c", "10.0.3.7", "/a"),
+			multi("f-a", "10.0.3.5", "/same"),
+		},
+	}
+
+	cov := coverage.Build(db)
+
+	if len(cov.Unattributed) != 3 {
+		t.Fatalf("Unattributed = %+v, want three entries", cov.Unattributed)
+	}
+	want := []struct{ host, kind, selector, fact string }{
+		{"10.0.3.5", model.ScopeEndpoint, "/same", "f-a"},
+		{"10.0.3.6", model.ScopeEndpoint, "/z", "f-b"},
+		{"10.0.3.7", model.ScopeEndpoint, "/a", "f-c"},
+	}
+	for i, w := range want {
+		u := cov.Unattributed[i]
+		if u.Host != w.host || u.SelectorKind != w.kind || u.Selector != w.selector || u.Fact != w.fact {
+			t.Fatalf("Unattributed[%d] = %s/%s/%s/%s, want %s/%s/%s/%s",
+				i, u.Host, u.SelectorKind, u.Selector, u.Fact, w.host, w.kind, w.selector, w.fact)
+		}
 	}
 }

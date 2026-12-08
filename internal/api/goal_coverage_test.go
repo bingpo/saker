@@ -57,3 +57,41 @@ func TestSetGoalCoverageEndpointValidatesAndStores(t *testing.T) {
 		t.Fatalf("empty scope did not clear: %+v", got.CoverageScope)
 	}
 }
+
+// The coverage endpoint owns the scope only. A coverage_manifest sent here is
+// refused with 400 — the manifest belongs to the goal definition and would be
+// silently dropped if this endpoint accepted the key — and the stored scope is
+// left exactly as it was.
+func TestSetGoalCoverageRejectsManifestKey(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := st.AddGoal(model.Goal{Statement: "覆盖清单目标"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Store: st}
+	call := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/goals/"+g.ID+"/coverage", strings.NewReader(body))
+		req.SetPathValue("id", g.ID)
+		rec := httptest.NewRecorder()
+		s.setGoalCoverage(rec, req)
+		return rec
+	}
+	if rec := call(`{"hosts":["host:10.0.0.5"]}`); rec.Code != http.StatusOK {
+		t.Fatalf("plain scope = %d %s", rec.Code, rec.Body.String())
+	}
+	for _, body := range []string{
+		`{"coverage_manifest":{"mode":"all","source":"x","members":[{"key":"h|endpoint|/a"}]}}`,
+		`{"coverage_manifest":null}`,
+	} {
+		if rec := call(body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("coverage_manifest on scope endpoint = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	got := st.Goals()[0]
+	if got.CoverageScope == nil || len(got.CoverageScope.Hosts) != 1 {
+		t.Fatalf("rejected writes changed the stored scope: %+v", got.CoverageScope)
+	}
+}

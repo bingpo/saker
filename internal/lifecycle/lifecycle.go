@@ -469,6 +469,19 @@ func (s *Service) WaitIdle(d time.Duration) bool {
 	}
 }
 
+// RegistryEmpty reports whether no goroutine the service launched is still
+// running: no cancel handles, no purpose or review trackers. It is the pure
+// registry read WaitIdle builds on, without the run-table and browser signals
+// a real instance adds on purpose — a test fixture may hold hand-built run
+// rows that have no goroutine behind them, so a teardown that waited on the
+// table would sit out its whole timeout on its own fixture data and then
+// report not idle.
+func (s *Service) RegistryEmpty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cancels) == 0 && len(s.purposeRuns) == 0 && len(s.reviewRuns) == 0
+}
+
 // hasPurposeRun reports a live verifier/report run. It is a read of the run
 // table, not a registry: those runs have no cancel func to consult.
 func (s *Service) hasPurposeRun() bool {

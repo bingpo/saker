@@ -155,4 +155,43 @@ func TestSurveyFactsStayInTheSummaryLayer(t *testing.T) {
 	if len(raw) > 4096 {
 		t.Fatalf("one summary fact produced %d bytes; the survey is not a body", len(raw))
 	}
+
+	// Re-reading the same unacknowledged delivery must not restore the body:
+	// projectSessionDelivery replaces survey rows with live ledger rows, and
+	// the pending branch used to return without clipping again. The first read
+	// was 0 bytes, the second 8192 (the audit case), while the delivery ID and
+	// cursor stayed the same.
+	again, err := WorkingContext(s, "commander")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.DeliveryID != ctx.DeliveryID || again.Survey.NextCursor != ctx.Survey.NextCursor {
+		t.Fatalf("pending replay moved the delivery: %+v -> %+v", ctx.DeliveryID, again.DeliveryID)
+	}
+	var replay *model.Fact
+	for i := range again.Survey.Facts {
+		if again.Survey.Facts[i].ID == f.ID {
+			replay = &again.Survey.Facts[i]
+			break
+		}
+	}
+	if replay == nil {
+		t.Fatalf("pending replay lost %s: %+v", f.ID, again.Survey.Facts)
+	}
+	if replay.Doc != "" {
+		t.Fatalf("pending replay restored the doc body (%d runes)", len([]rune(replay.Doc)))
+	}
+	if replay.Invocation != nil || replay.DeclarationRef != "" {
+		t.Fatalf("pending replay kept provenance fields: %+v", replay)
+	}
+	if replay.ClaimHash != got.ClaimHash || replay.ClaimVersion != got.ClaimVersion {
+		t.Fatalf("pending replay changed the claim identity: %+v vs %+v", got, replay)
+	}
+	rawAgain, err := json.Marshal(again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawAgain) > 4096 {
+		t.Fatalf("pending replay produced %d bytes; the survey is not a body", len(rawAgain))
+	}
 }

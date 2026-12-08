@@ -10,8 +10,9 @@ import {
   goalCoverageSaveError,
   type GoalCoverageDraft,
 } from '@/lib/goal-coverage'
-import type { Goal } from '@/lib/types'
+import type { CoverageManifest, Goal } from '@/lib/types'
 import { GoalPresets } from './GoalPresets'
+import { GoalManifestSection } from './GoalManifestSection'
 
 /**
  * The fields the editor actually reads. The goals card on the graph page shows
@@ -19,7 +20,7 @@ import { GoalPresets } from './GoalPresets'
  * inventing the ledger-only fields; a full `Goal` satisfies this shape.
  */
 export type EditableGoal = Pick<Goal, 'id' | 'statement'>
-  & Partial<Pick<Goal, 'start' | 'closed' | 'closed_reason' | 'instruction_ref' | 'revision' | 'coverage_scope'>>
+  & Partial<Pick<Goal, 'start' | 'closed' | 'closed_reason' | 'instruction_ref' | 'revision' | 'coverage_scope' | 'coverage_manifest'>>
 
 export function GoalEditorDialog({ goal, onClose, onSaved }: {goal: EditableGoal | null; onClose: () => void; onSaved: () => void}) {
   if (!goal) return null
@@ -44,6 +45,11 @@ function Editor({goal,onClose,onSaved}:{goal:EditableGoal;onClose:()=>void;onSav
   const [coverageDraft,setCoverageDraft]=useState<GoalCoverageDraft>(()=>goalCoverageDraft(goal.coverage_scope))
   const [coverageError,setCoverageError]=useState('')
   const [coverageBusy,setCoverageBusy]=useState(false)
+  // The acceptance manifest rides on the same save as the statement: the
+  // section reports its three-state patch here, and undefined means the field
+  // is omitted (nothing changed, or the baseline could not be read — the
+  // server then keeps the saved list).
+  const manifestPatchRef=useRef<CoverageManifest|null|undefined>(undefined)
   const statementRef=useRef<HTMLTextAreaElement>(null)
   useEffect(()=>{
     if(goal.revision!==undefined) return
@@ -63,7 +69,11 @@ function Editor({goal,onClose,onSaved}:{goal:EditableGoal;onClose:()=>void;onSav
       return
     }
     setBusy(true);setError('')
-    try { if(close) await api.closeGoal(goal.id,reason);else await api.updateGoal(goal.id,statement,start,revision as number);onSaved();onClose() }
+    try {
+      if(close) await api.closeGoal(goal.id,reason)
+      else await api.updateGoal(goal.id,statement,start,revision as number,...(manifestPatchRef.current!==undefined?[manifestPatchRef.current]:[]))
+      onSaved();onClose()
+    }
     catch(e){setError(documentSaveError(e))} finally {setBusy(false)}
   }
   const coverageScope=goalCoverageFromDraft(coverageDraft)
@@ -126,6 +136,7 @@ function Editor({goal,onClose,onSaved}:{goal:EditableGoal;onClose:()=>void;onSav
           <p className="text-[11px] leading-4 text-ink-3">只记录声明，不判定目标是否达成；保存不会改动目标正文及其修订号。</p>
         </div>}
       </div>
+      <GoalManifestSection goal={goal} busy={busy} onPatchChange={patch=>{manifestPatchRef.current=patch}} />
     </>}
   </DialogContent></Dialog>
 }

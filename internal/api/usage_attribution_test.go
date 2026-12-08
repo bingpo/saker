@@ -87,7 +87,7 @@ func TestUsageBreakdownCountsLateTurnTerminalOnce(t *testing.T) {
 			{cursor: "c2", event: observationJSON(t, childSessionEnd(t, "ev-end", "child-1"))},
 		},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 	run := f.waitObservation(t)
 
 	got := f.server.projectUsageBreakdown()
@@ -108,7 +108,7 @@ func TestUsageBreakdownCountsLateTurnTerminalOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		replayed, ok := f.server.Store.GetRun(f.run.ID)

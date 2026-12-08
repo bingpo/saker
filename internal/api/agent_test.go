@@ -416,6 +416,7 @@ func TestAgentFactsSummaryAndDetail(t *testing.T) {
 	fact, err := f.p.Store.AddFact(model.Fact{
 		IntentID: f.src.ID, Kind: "vuln", Title: "测试结论", Summary: "摘要",
 		Doc: "完整正文", DeclaredConfidence: "observed", Origin: "declared",
+		ClaimForm:   model.ClaimFormGeneralization,
 		EvidenceIDs: []string{ev.ID},
 	})
 	if err != nil {
@@ -424,6 +425,11 @@ func TestAgentFactsSummaryAndDetail(t *testing.T) {
 	rec := f.call(t, f.srcID, http.MethodGet, "/api/facts?intent="+f.src.ID, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fact.ID) || !strings.Contains(rec.Body.String(), "测试结论") {
 		t.Fatalf("facts: %d %s", rec.Code, rec.Body.String())
+	}
+	// The declared claim form rides along on the participant list: the same
+	// assertion shape the task book and the report snapshot show.
+	if !strings.Contains(rec.Body.String(), `"claim_form":"`+model.ClaimFormGeneralization+`"`) {
+		t.Fatalf("fact list lost the declared claim_form: %s", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "完整正文") {
 		t.Fatal("list leaked the fact body")

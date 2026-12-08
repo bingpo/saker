@@ -1157,30 +1157,106 @@ type Evidence struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// Receipt item statuses for acceptance-manifest rows. A row is observed when
+// an attributable observation points at its original, missing when the ledger
+// has nothing for it, unattributed when material exists but no condition-level
+// result can be tied to an original, and excluded when the manifest itself
+// excuses the member.
+const (
+	ReceiptObserved     = "observed"
+	ReceiptMissing      = "missing"
+	ReceiptUnattributed = "unattributed"
+	ReceiptExcluded     = "excluded"
+)
+
+// Coverage modes of an acceptance manifest. "all" walks every member one by
+// one; "any" only asks whether at least one member has a result and defines no
+// total.
+const (
+	CoverageModeAny = "any"
+	CoverageModeAll = "all"
+)
+
+// CoverageMember is one entry of an acceptance manifest. Key is stable and
+// joinable with the coverage projection: host|selector_kind|selector. Label is
+// display only and never matches; Condition optionally narrows the member to
+// one recorded condition label.
+type CoverageMember struct {
+	Key       string `json:"key"`
+	Label     string `json:"label,omitempty"`
+	Condition string `json:"condition,omitempty"`
+}
+
+// CoverageExclusion excuses one manifest member with a written reason.
+type CoverageExclusion struct {
+	Key    string `json:"key"`
+	Reason string `json:"reason"`
+}
+
+// CoverageManifest is the acceptance list saved with a goal definition: an
+// enumeration of the acceptance scope, not a gate. Revision is server-owned
+// and increments only when the normalized manifest changes; statement and
+// coverage-scope edits do not move it. Source is a reference the writer gave
+// ("goal-document@v3"); the prose is never parsed.
+type CoverageManifest struct {
+	Revision uint64              `json:"revision,omitempty"`
+	Mode     string              `json:"mode"`
+	Source   string              `json:"source"`
+	Members  []CoverageMember    `json:"members,omitempty"`
+	Excluded []CoverageExclusion `json:"excluded,omitempty"`
+}
+
+// ManifestReceipt is the per-member answer of one stamp for the goal's
+// manifest. Observed+Missing+Unattributed+Excluded equals Total for mode=all;
+// mode=any only reports Observed with Satisfied and defines no total
+// (Total stays 0).
+type ManifestReceipt struct {
+	Mode         string `json:"mode"`
+	Source       string `json:"source,omitempty"`
+	Revision     uint64 `json:"revision,omitempty"`
+	Total        int    `json:"total"`
+	Observed     int    `json:"observed"`
+	Missing      int    `json:"missing"`
+	Unattributed int    `json:"unattributed,omitempty"`
+	Excluded     int    `json:"excluded,omitempty"`
+	// Satisfied is only meaningful for mode=any: at least one member has an
+	// attributable result.
+	Satisfied  bool          `json:"satisfied,omitempty"`
+	Items      []ReceiptItem `json:"items,omitempty"`
+	Exclusions []ReceiptItem `json:"exclusions,omitempty"`
+}
+
 // CoverageReceipt is the material census written with a goal stamp. It answers
 // the question a boolean "met" hides: which items rest on a verified original,
 // which only have partial material, which the operator explicitly removed, and
 // whether the acceptance scope can be enumerated at all.
 //
 // It is a receipt, not a gate: the stamp still belongs to the operator or the
-// commander. When the scope is prose (the common case) TotalKnown is false and
-// Total is 0 — "total unknown" is the honest value, not a guessed percentage.
+// commander. The scope question has three honest answers: a goal with a
+// manifest gets the per-member ManifestReceipt (TotalKnown=true for mode=all);
+// a goal with only a declared CoverageScope gets the discovered-surface counts
+// plus ObservedCells with TotalKnown=false ("observed N cells, acceptance
+// total unknown"); a goal with prose scope only keeps TotalKnown=false and
+// Total=0 — "total unknown" is the honest value, not a guessed percentage.
 // The receipt never rewrites itself; it records the revisions it was computed
 // against so a later reader can tell what was actually accepted.
 type CoverageReceipt struct {
 	At            time.Time `json:"at"`
 	GoalRevision  uint64    `json:"goal_revision,omitempty"`
 	ScopeRevision uint64    `json:"scope_revision,omitempty"`
-	// TotalKnown false means the acceptance scope is not an enumerable list;
-	// Total is then 0 and the lists below are material, not a coverage ratio.
+	// TotalKnown is true only when the goal carries a mode=all manifest: the
+	// member list is the denominator. Scope-only and prose goals keep it false.
 	TotalKnown bool `json:"total_known"`
 	Total      int  `json:"total,omitempty"`
-	// Covered/Untested are surface-cell counts. They are kept apart from the
-	// Full/Partial material lists on purpose: a list of preserved originals is
-	// not a coverage ratio, and counting material rows as if they were cells
-	// overstates how much of the declared surface was actually exercised.
+	// Covered/Untested are surface-cell counts for a declared scope, or the
+	// manifest counters for a mode=all manifest. With a scope they are the
+	// discovered surface, never an acceptance ratio and never the whole site.
 	Covered  int `json:"covered,omitempty"`
 	Untested int `json:"untested,omitempty"`
+	// ObservedCells is the scope-only "observed N cells" glance: all cells the
+	// projection discovered inside the declared range, tested or not. Without a
+	// declared scope it stays 0.
+	ObservedCells int `json:"observed_cells,omitempty"`
 	// Full are facts whose originals are present and verifiable.
 	Full []ReceiptItem `json:"full_evidence,omitempty"`
 	// Partial are facts whose support is not a verified original: a citation
@@ -1195,7 +1271,10 @@ type CoverageReceipt struct {
 	// or directions from the work. They are listed with their reason, never
 	// silently subtracted from a total.
 	Excluded []ReceiptExclusion `json:"excluded,omitempty"`
-	Note     string             `json:"note,omitempty"`
+	// Manifest is the per-member answer when the goal saved an acceptance
+	// manifest with its definition; nil means the goal has none.
+	Manifest *ManifestReceipt `json:"manifest,omitempty"`
+	Note     string           `json:"note,omitempty"`
 }
 
 // ReceiptItem is one material row in a coverage receipt. Fact is empty for a
@@ -1204,10 +1283,17 @@ type ReceiptItem struct {
 	// Key is the stable cell identity this row belongs to, when the row names
 	// one (host/path/condition). Waivers reference these keys and de-duplication
 	// uses them; it is not derived from the title.
-	Key    string `json:"key,omitempty"`
+	Key string `json:"key,omitempty"`
+	// Status is the manifest row's answer: observed|missing|unattributed|
+	// excluded. Plain material rows leave it empty.
+	Status string `json:"status,omitempty"`
 	Fact   string `json:"fact,omitempty"`
 	Title  string `json:"title,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	// FactClaimVersion is the assertion version the observed row rests on;
+	// EvidenceIDs are that one observation's own originals, never a union.
+	FactClaimVersion uint64   `json:"fact_claim_version,omitempty"`
+	EvidenceIDs      []string `json:"evidence_ids,omitempty"`
 }
 
 // GoalCoverage is the declared acceptance surface of a goal: which hosts, path
@@ -1287,14 +1373,20 @@ type Goal struct {
 	ReceiptStale   bool     `json:"receipt_stale,omitempty"`
 	ReceiptChanged []string `json:"receipt_changed,omitempty"`
 	// Coverage is the material census written with this stamp. Nil on goals
-	// stamped before receipts existed and on a reopened goal (the receipt
-	// describes a decision that no longer stands). It is never recomputed on
-	// read.
+	// stamped before receipts existed, on a reopened goal, and on a goal whose
+	// definition or manifest was edited after the stamp (the edit withdraws the
+	// stamp, because the receipt describes a decision that no longer stands).
+	// It is never recomputed on read.
 	Coverage *CoverageReceipt `json:"coverage_receipt,omitempty"`
 	// CoverageScope is the acceptance surface the operator declared for this
 	// goal. Nil means none was declared; it is an input to the work, not a
 	// verdict, and no read path computes coverage from it here.
 	CoverageScope *GoalCoverage `json:"coverage_scope,omitempty"`
+	// CoverageManifest is the acceptance list saved with the goal definition:
+	// an enumeration of the acceptance scope, not a gate. Revision is
+	// server-owned and increments only when the normalized manifest changes;
+	// statement and scope edits do not move it.
+	CoverageManifest *CoverageManifest `json:"coverage_manifest,omitempty"`
 	// IdempotencyKey makes an explicit "append a goal and continue" retry-safe:
 	// a repeated request with the same key returns the goal it already created
 	// instead of appending a second one. Empty on goals created by the commander

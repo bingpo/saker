@@ -107,6 +107,15 @@ func clip(s string, n int) string {
 	return s
 }
 
+// projectAndClipSurvey is the one place a survey is both projected and
+// clipped. projectSessionDelivery replaces survey rows with their live ledger
+// row, which restores Doc and the provenance fields; clipping must follow it
+// on every read path, so the two calls are never written separately.
+func projectAndClipSurvey(s *store.Store, out *Context) {
+	projectSessionDelivery(s, out)
+	clipSurveyFacts(out.Survey.Facts)
+}
+
 // A delivery preserves its ID and cursors until explicitly acknowledged. Its
 // fact body visibility is checked again on each presentation.
 func WorkingContext(s *store.Store, name string) (Context, error) {
@@ -115,7 +124,10 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 		var out Context
 		e := json.Unmarshal(pending.Payload, &out)
 		if e == nil {
-			projectSessionDelivery(s, &out)
+			// The saved payload is already clipped, but projecting it again
+			// replaces the survey rows with their live ledger row, so the clip
+			// must run again on this replay path too.
+			projectAndClipSurvey(s, &out)
 		}
 		return out, e
 	}
@@ -142,8 +154,7 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 		}
 	}
 	out := Context{DeliveryID: store.NewID("delivery"), Changes: deliveryChanges(changes), Survey: survey, Impacts: Impacts(db, factIDs), Acknowledge: "POST /api/context/ack with delivery_id after processing or explicitly retaining the references in state"}
-	projectSessionDelivery(s, &out)
-	clipSurveyFacts(out.Survey.Facts)
+	projectAndClipSurvey(s, &out)
 	for i := range out.Impacts {
 		v := &out.Impacts[i]
 		v.IntentsTotal = len(v.Intents)
@@ -166,8 +177,7 @@ func WorkingContext(s *store.Store, name string) (Context, error) {
 	}
 	e = json.Unmarshal(saved.Payload, &out)
 	if e == nil {
-		projectSessionDelivery(s, &out)
-		clipSurveyFacts(out.Survey.Facts)
+		projectAndClipSurvey(s, &out)
 	}
 	return out, e
 }

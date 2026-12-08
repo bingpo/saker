@@ -751,6 +751,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/evidence/{id}", s.serveEvidence)
 	mux.HandleFunc("GET /api/goals", s.listGoals)
 	mux.HandleFunc("POST /api/goals", s.createGoal)
+	mux.HandleFunc("GET /api/goals/{id}/revisions", s.goalRevisions)
 	mux.HandleFunc("POST /api/goals/{id}/update", s.updateGoal)
 	mux.HandleFunc("POST /api/goals/{id}/close", s.closeGoal)
 	mux.HandleFunc("POST /api/goals/{id}/met", s.pinGoal)
@@ -3924,11 +3925,12 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Statement         string              `json:"statement"`
-		Start             string              `json:"start"`
-		QuantifiedTarget  string              `json:"quantified_target"`
-		CoverageScope     *model.GoalCoverage `json:"coverage_scope"`
-		OperatorMessageID string              `json:"operator_message_id"`
+		Statement         string                  `json:"statement"`
+		Start             string                  `json:"start"`
+		QuantifiedTarget  string                  `json:"quantified_target"`
+		CoverageScope     *model.GoalCoverage     `json:"coverage_scope"`
+		CoverageManifest  *model.CoverageManifest `json:"coverage_manifest"`
+		OperatorMessageID string                  `json:"operator_message_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "invalid json: "+err.Error())
@@ -3954,11 +3956,22 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// An explicit null and an omitted field both decode to nil: no manifest.
+	// The first manifest revision is 1; later ones move through the goal editor.
+	manifest, err := store.NormalizeCoverageManifest(req.CoverageManifest)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if manifest != nil {
+		manifest.Revision = 1
+	}
 	g, err := s.Store.AddGoal(model.Goal{
-		Statement:      req.Statement,
-		Start:          req.Start,
-		CoverageScope:  coverage,
-		InstructionRef: ref, CreatedByRun: runID,
+		Statement:        req.Statement,
+		Start:            req.Start,
+		CoverageScope:    coverage,
+		CoverageManifest: manifest,
+		InstructionRef:   ref, CreatedByRun: runID,
 		// The first revision is signed like every later one: the operator's own
 		// endpoint, or the commander run that acted for them on an instruction.
 		UpdatedBy: documentAuthor(r),

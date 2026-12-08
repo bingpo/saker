@@ -1,6 +1,7 @@
 package board
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -480,6 +481,33 @@ func TestBuildSeparatesRefsFromEvidence(t *testing.T) {
 	}
 	if got := byTitle["什么都没有"]; got.Evidence != 0 || got.Refs != 0 {
 		t.Fatalf("bare fact = %+v", got)
+	}
+}
+
+// The board fact row states the declared claim form the same way the task
+// book and the report snapshot do: one assertion shape across all entries.
+func TestFactItemCarriesClaimForm(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ledger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddFact(model.Fact{
+		Kind: "vuln", Title: "泛化结论",
+		ClaimForm: model.ClaimFormGeneralization,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	v := Build(st, 20)
+	if len(v.RecentFacts) != 1 {
+		t.Fatalf("recent facts = %+v, want the declared row", v.RecentFacts)
+	}
+	raw, err := json.Marshal(v.RecentFacts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"claim_form":"`+model.ClaimFormGeneralization+`"`) {
+		t.Fatalf("fact item JSON lost the claim_form key: %s", raw)
 	}
 }
 

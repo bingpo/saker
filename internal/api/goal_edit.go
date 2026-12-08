@@ -3,8 +3,11 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/kksty/saker/internal/collab"
 	"github.com/kksty/saker/internal/model"
@@ -74,13 +77,17 @@ func (s *Server) authorizeGoalWithdrawal(w http.ResponseWriter, r *http.Request,
 // updateGoal edits a goal definition. It requires the revision the caller read:
 // the goal statement is the goal document, and two editors (this dialog and the
 // documents page) must not overwrite each other silently. The revision check and
-// the edit happen in one store transaction.
+// the edit happen in one store transaction. coverage_manifest carries the
+// three-state field semantics: an omitted key keeps the saved manifest, an
+// explicit null clears it, an object replaces it after normalization — and a
+// manifest change moves the goal revision exactly like a statement edit.
 func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Statement         string  `json:"statement"`
-		Start             string  `json:"start"`
-		OperatorMessageID string  `json:"operator_message_id"`
-		Revision          *uint64 `json:"revision"`
+		Statement         string          `json:"statement"`
+		Start             string          `json:"start"`
+		CoverageManifest  json.RawMessage `json:"coverage_manifest"`
+		OperatorMessageID string          `json:"operator_message_id"`
+		Revision          *uint64         `json:"revision"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "invalid json")
@@ -100,7 +107,12 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	doc, err := s.Store.SaveGoalDocument(*req.Revision, id, req.Statement, req.Start, ref, run, documentAuthor(r))
+	manifest, manifestSet, err := decodeCoverageManifest(req.CoverageManifest)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	doc, err := s.Store.SaveGoalDocumentWithManifest(*req.Revision, id, req.Statement, req.Start, ref, run, documentAuthor(r), manifest, manifestSet)
 	if err != nil {
 		if errors.Is(err, store.ErrDocumentConflict) {
 			current := s.documentsView()[store.DocumentGoal]
@@ -115,12 +127,95 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A save that did not move the revision changed nothing: it must not buy
-	// a round any more than a duplicate append does.
+	// a round any more than a duplicate append does. A manifest change moves
+	// the revision, so it wakes the commander through this same check.
 	if doc.Revision != *req.Revision {
 		s.wakeAfterOperatorWrite(r, "goal")
 	}
 	s.recordAction("goal_update", id, req.Statement)
 	writeJSON(w, 200, s.goalByID(id))
+}
+
+// decodeCoverageManifest decodes the editor's three-state coverage_manifest
+// field: an absent key (len 0) keeps the saved manifest, the literal null
+// clears it, and anything else must decode to a valid manifest (normalized
+// here so a bad list is a 400 before the store transaction runs). The store
+// validates again under the lock — the handler check is for the status code,
+// the store check is the invariant.
+func decodeCoverageManifest(raw json.RawMessage) (*model.CoverageManifest, bool, error) {
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	if strings.TrimSpace(string(raw)) == "null" {
+		return nil, true, nil
+	}
+	var m model.CoverageManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, false, fmt.Errorf("coverage_manifest 解析失败：%v", err)
+	}
+	clean, err := store.NormalizeCoverageManifest(&m)
+	if err != nil {
+		return nil, false, err
+	}
+	return clean, true, nil
+}
+
+// goalRevisions serves GET /api/goals/{id}/revisions: the goal row's own
+// version journal with each revision's statement, manifest and stamped
+// receipt, newest first. Every row replays what was saved at that revision —
+// an old receipt is never recomputed against the current manifest or the
+// current facts. updated_by names the author of that revision: on a stamped
+// revision that is the stamping run (the operator's manual pin reads
+// "operator"), everywhere else it is whoever wrote the definition text.
+func (s *Server) goalRevisions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	known := false
+	for _, g := range s.Store.Goals() {
+		if g.ID == id {
+			known = true
+			break
+		}
+	}
+	if !known {
+		writeErr(w, http.StatusNotFound, "goal not found")
+		return
+	}
+	rows := []goalRevisionRow{}
+	for _, c := range s.Store.History("goal", id) {
+		var g model.Goal
+		if err := json.Unmarshal(c.Value, &g); err != nil {
+			continue
+		}
+		author := g.UpdatedBy
+		if g.Met {
+			// The stamp is this revision's event: name the round that made it
+			// (a manual pin has no run, and reads as the operator's).
+			author = g.MetByRun
+			if author == "" {
+				author = "operator"
+			}
+		}
+		rows = append(rows, goalRevisionRow{
+			Revision:         c.Version,
+			Statement:        g.Statement,
+			UpdatedAt:        c.At,
+			UpdatedBy:        author,
+			CoverageManifest: g.CoverageManifest,
+			CoverageReceipt:  g.Coverage,
+		})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Revision > rows[j].Revision })
+	writeJSON(w, http.StatusOK, map[string]any{"revisions": rows})
+}
+
+// goalRevisionRow is one entry of the goal's revision journal.
+type goalRevisionRow struct {
+	Revision         uint64                  `json:"revision"`
+	Statement        string                  `json:"statement"`
+	UpdatedAt        time.Time               `json:"updated_at"`
+	UpdatedBy        string                  `json:"updated_by,omitempty"`
+	CoverageManifest *model.CoverageManifest `json:"coverage_manifest,omitempty"`
+	CoverageReceipt  *model.CoverageReceipt  `json:"coverage_receipt,omitempty"`
 }
 
 func (s *Server) closeGoal(w http.ResponseWriter, r *http.Request) {

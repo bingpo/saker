@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -277,6 +278,33 @@ func openChildObservation() *model.RunObservation {
 	}
 }
 
+// TestStartObservationRegistersBeforeReturning reproduces the window
+// launchObservation closes: the consumer used to register itself inside its own
+// goroutine, so between startObservation returning and the goroutine's first
+// instruction the run was not in the registry — a cancellation sweep in that
+// window missed it, the consumer opened the run journal afterwards and held
+// the handle past the caller's cleanup (the temp-dir race). GOMAXPROCS(1)
+// makes the window deterministic: the launched goroutine cannot run before
+// the assertion below, so on the old shape the registry is empty here and the
+// test fails; with registration in the launcher it passes.
+func TestStartObservationRegistersBeforeReturning(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+
+	f := newObservationFixture(t, openChildObservation(), 5720, model.Usage{TotalTokens: 5720, Requests: 1, Known: true})
+	f.server.startObservation(f.run.ID, executor.Result{})
+
+	f.server.obsMu.Lock()
+	_, registered := f.server.observations[f.run.ID]
+	f.server.obsMu.Unlock()
+	if !registered {
+		t.Fatalf("startObservation returned without registering the consumer; a cancellation sweep in that window would miss it")
+	}
+	// The registered consumer holds the run journal open until it is canceled:
+	// the same teardown the fixtures register must clear it.
+	teardownRuns(t, f.server)
+}
+
 func TestObservationBackfillsLateChildTerminal(t *testing.T) {
 	obs := openChildObservation()
 	f := newObservationFixture(t, obs, 5720, model.Usage{TotalTokens: 5720, Requests: 1, Known: true})
@@ -289,7 +317,7 @@ func TestObservationBackfillsLateChildTerminal(t *testing.T) {
 			{cursor: "c2", event: observationJSON(t, end)},
 		},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.Tokens != 5726 {
@@ -351,7 +379,7 @@ func TestObservationReplayDoesNotDoubleCount(t *testing.T) {
 			{cursor: "c2", event: observationJSON(t, end)},
 		},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.Tokens != 5726 || run.ChildUsage == nil || run.ChildUsage.Tokens != 11 {
@@ -390,7 +418,7 @@ func TestObservationRebuildsUncommittedJournalLine(t *testing.T) {
 		after:  "c1",
 		events: []observationDelivery{{cursor: "c2", event: observationJSON(t, childSessionEnd(t, "ev-end", "child-1"))}},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.Tokens != 5726 || run.ChildUsage == nil || run.ChildUsage.Tokens != 11 {
@@ -427,7 +455,7 @@ func TestObservationKeepsReusedTurnAsNewGeneration(t *testing.T) {
 			{cursor: "c4", event: observationJSON(t, childSessionEnd(t, "ev-close", "child-1"))},
 		},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.ChildUsage == nil || run.ChildUsage.Tokens != 12 {
@@ -535,7 +563,7 @@ func TestObservationRecordsGapWhenHostIsUnavailable(t *testing.T) {
 	f := newObservationFixture(t, obs, 5720, model.Usage{TotalTokens: 5720, Requests: 1, Known: true})
 	// The fixture's hub is not used: this endpoint refuses connections.
 	f.server.Exec = &sessionExec{endpoint: "http://127.0.0.1:1"}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.Observation.Complete {
@@ -574,7 +602,7 @@ func TestObservationAcceptsLateChildStartOnlyForKnownToolCall(t *testing.T) {
 			{cursor: "c3", event: observationJSON(t, childSessionEnd(t, "ev-e", "child-2"))},
 		},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 
 	run := f.waitObservation(t)
 	if run.Tokens != 5719 {
@@ -603,7 +631,7 @@ func TestObservationAcceptsLateChildStartOnlyForKnownToolCall(t *testing.T) {
 			{cursor: "c2", event: observationJSON(t, childUsageEvent(t, "ev-u9", "child-9", "ct", 99))},
 		},
 	}}
-	go f2.server.observeRun(f2.run.ID)
+	f2.server.launchObservation(f2.run.ID)
 	run2 := f2.waitObservation(t)
 	if run2.Tokens != 5715 || len(run2.Observation.Children) != 0 {
 		t.Fatalf("unowned child entered the run: tokens=%d children=%+v", run2.Tokens, run2.Observation.Children)
@@ -647,7 +675,7 @@ func TestObservationAppendsAfterATornJournalLine(t *testing.T) {
 		after:  "c0",
 		events: []observationDelivery{{cursor: "c1", event: observationJSON(t, childSessionEnd(t, "ev-end", "child-1"))}},
 	}}
-	go f.server.observeRun(f.run.ID)
+	f.server.launchObservation(f.run.ID)
 	run := f.waitObservation(t)
 	if !run.Observation.Complete {
 		t.Fatalf("observation = %+v", run.Observation)

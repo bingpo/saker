@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/kksty/saker/internal/model"
@@ -90,4 +91,91 @@ func cleanCoverageList(in []string) []string {
 		return nil
 	}
 	return out
+}
+
+// NormalizeCoverageManifest is the exported write-time normaliser for an
+// acceptance manifest saved with a goal definition. The returned copy is the
+// stored shape: keys cut into host|selector_kind|selector with a lowercase
+// kind, members and exclusions sorted by key, blank members dropped, trimmed
+// labels/reasons, and Revision zeroed — the revision is server-owned and only
+// SaveGoalDocumentWithManifest sets it. A nil input means "no manifest" and
+// returns nil, nil; what that means at the call site is the caller's decision
+// (create: no list; update with manifestSet: clear the list).
+func NormalizeCoverageManifest(m *model.CoverageManifest) (*model.CoverageManifest, error) {
+	if m == nil {
+		return nil, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(m.Mode))
+	switch mode {
+	case model.CoverageModeAny, model.CoverageModeAll:
+	default:
+		return nil, fmt.Errorf("coverage_manifest 的 mode 只能是 any|all（得到 %q）", m.Mode)
+	}
+	source := strings.TrimSpace(m.Source)
+	if source == "" {
+		return nil, fmt.Errorf("coverage_manifest 的 source 不能为空：写清清单来自哪里")
+	}
+	var members []model.CoverageMember
+	seen := make(map[string]bool)
+	for _, mem := range m.Members {
+		key := strings.TrimSpace(mem.Key)
+		if key == "" {
+			continue
+		}
+		parts := strings.Split(key, "|")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("member key 必须是 host|endpoint|/path、host|prefix|/path 或 host|host|host-id 形式（得到 %q）", key)
+		}
+		host := strings.TrimSpace(parts[0])
+		kind := strings.ToLower(strings.TrimSpace(parts[1]))
+		selector := strings.TrimSpace(parts[2])
+		if host == "" || kind == "" || selector == "" {
+			return nil, fmt.Errorf("member key 的三段都不能为空（得到 %q）", key)
+		}
+		switch kind {
+		case model.ScopeEndpoint, model.ScopePrefix:
+			if !strings.HasPrefix(selector, "/") {
+				return nil, fmt.Errorf("member %s 的 selector 必须以 / 开头（得到 %q）", kind, selector)
+			}
+		case model.ScopeHost:
+		default:
+			return nil, fmt.Errorf("member key 的第 2 段只能是 endpoint|prefix|host（得到 %q）", parts[1])
+		}
+		norm := host + "|" + kind + "|" + selector
+		if seen[norm] {
+			return nil, fmt.Errorf("member key 重复：%s", norm)
+		}
+		seen[norm] = true
+		members = append(members, model.CoverageMember{
+			Key: norm, Label: strings.TrimSpace(mem.Label), Condition: strings.TrimSpace(mem.Condition),
+		})
+	}
+	if mode == model.CoverageModeAny && len(members) > 0 {
+		return nil, fmt.Errorf("mode=any 的清单不带 members：存在性目标不伪装成清单")
+	}
+	if mode == model.CoverageModeAll && len(members) == 0 {
+		return nil, fmt.Errorf("mode=all 的清单至少要有一个 member")
+	}
+	var excluded []model.CoverageExclusion
+	seenEx := make(map[string]bool)
+	for _, ex := range m.Excluded {
+		key := strings.TrimSpace(ex.Key)
+		if !seen[key] {
+			return nil, fmt.Errorf("排除项的 key 不在清单成员里：%s", key)
+		}
+		reason := strings.TrimSpace(ex.Reason)
+		if reason == "" {
+			return nil, fmt.Errorf("排除项 %s 必须写 reason", key)
+		}
+		if seenEx[key] {
+			return nil, fmt.Errorf("排除项 key 重复：%s", key)
+		}
+		seenEx[key] = true
+		excluded = append(excluded, model.CoverageExclusion{Key: key, Reason: reason})
+	}
+	sort.SliceStable(members, func(i, j int) bool { return members[i].Key < members[j].Key })
+	sort.SliceStable(excluded, func(i, j int) bool { return excluded[i].Key < excluded[j].Key })
+	return &model.CoverageManifest{
+		Mode: mode, Source: source, Members: members, Excluded: excluded,
+	}, nil
 }

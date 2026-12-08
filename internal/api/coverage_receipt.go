@@ -12,20 +12,26 @@ package api
 //     digest no longer matches, or a clue with evidence);
 //   - excluded: operator-scope stop entries that explicitly removed entities.
 //
-// It deliberately does not invent a denominator. The acceptance scope is prose
-// in the project documents; unless someone enumerates it, the honest total is
-// "unknown", and the receipt says so instead of turning the discovered subset
-// into 100%. The goal's document revision and the scope document revision are
-// recorded so a later reader can tell which text was accepted.
+// It deliberately does not invent a denominator. The acceptance question has
+// three honest answers, and the receipt picks the one the goal allows:
 //
-// When the goal itself declares a CoverageScope (hosts/prefixes/conditions), the
-// receipt also carries the surface counters: Covered/Untested/Total over the
-// cells the coverage projection discovered inside that range, plus the untested
-// cells as BlindSpots. The denominator is still "discovered inside the declared
-// range", not the whole site, and the material lists stay in place beside it.
+//   - a goal with a mode=all manifest gets the per-member ManifestReceipt:
+//     observed / missing / unattributed / excluded over the member list, and
+//     TotalKnown=true with the members as the only denominator;
+//   - a goal with a mode=any manifest gets "found N cells with a result;
+//     no total is defined" — satisfied is an existence answer, not a ratio;
+//   - a goal with only a declared CoverageScope keeps TotalKnown=false and
+//     gets the discovered-surface counters (covered/untested/total) plus
+//     ObservedCells — counts of what was found, never an acceptance ratio;
+//   - a goal with prose scope only stays the material census: TotalKnown=false,
+//     Total=0, and no surface counters are invented.
+//
+// The goal's document revision and the scope document revision are recorded so
+// a later reader can tell which text was accepted.
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,17 +44,31 @@ import (
 // a truncated list says how many were left out and stays queryable by fact id.
 const maxReceiptItems = 30
 
+// manifestMaterialNote is the material explanation appended to every manifest
+// note: the buckets below the counters stay material, not verdicts.
+const manifestMaterialNote = "充分证据是本次盖章引用的事实；部分材料是账本中不足以支撑结论的记录；操作员排除来自 operator-scope 停止条目。"
+
 // materialReceiptNote is the honest baseline for a goal whose acceptance range
 // is prose: the receipt can list material, but it cannot name a denominator.
-const materialReceiptNote = "充分证据是本次盖章引用的事实；部分材料是账本中不足以支撑结论的记录；操作员排除来自 operator-scope 停止条目。验收范围是项目文档里的散文，无法枚举总量：没有数字不表示已覆盖。"
+const materialReceiptNote = manifestMaterialNote + "验收范围是项目文档里的散文，无法枚举总量：没有数字不表示已覆盖。"
 
-// declaredScopeReceiptNote is used iff the goal declared a CoverageScope. The
-// denominator is the discovered surface inside that declared range — not every
-// endpoint on the target, and not an inferred site map.
-const declaredScopeReceiptNote = "充分证据是本次盖章引用的事实；部分材料是账本中不足以支撑结论的记录；操作员排除来自 operator-scope 停止条目。目标声明了覆盖范围：分母是声明范围内已发现的 surface（host × selector × 条件），不是整站全部端点；盲区是其中未测的 surface，豁免的 Key 不改变计数。"
+// declaredScopeReceiptNote is used iff the goal declared a CoverageScope and
+// saved no manifest. The denominator stays unknown; the counters describe the
+// discovered surface inside that declared range — not every endpoint on the
+// target, not an acceptance ratio.
+const declaredScopeReceiptNote = manifestMaterialNote + "目标声明了覆盖范围：已观察 %d 项，验收总量未知；covered/untested/total 只是声明范围内已发现的 surface（host × selector × 条件）计数，不是验收比例，也不是整站全部端点；盲区是其中未测的 surface，豁免的 Key 不改变计数。"
 
-// coverageReceipt snapshots the material buckets for one goal stamp, plus the
-// surface-cell counters when the goal declared a CoverageScope.
+// declaredScopeEmptyNote is the declared range with no derivable surface: an
+// empty projection must not pass as complete.
+const declaredScopeEmptyNote = "已观察 0 项，验收总量未知。目标声明了覆盖范围，但账本里还没有可派生的 surface（host × selector × 条件）；总量未知，先产生带作用域的事实再收口。"
+
+// manifestAnyNote is the existence answer: found N, no total defined.
+const manifestAnyNote = manifestMaterialNote + "存在性目标：已找到 %d 项有结果；不定义总量。"
+
+// coverageReceipt snapshots the material buckets for one goal stamp, the
+// per-member manifest answer when the goal saved an acceptance manifest, and
+// the surface-cell counters when the goal declared a CoverageScope. The
+// projection is built once and handed to both.
 func (s *Server) coverageReceipt(goalID string, from []string) *model.CoverageReceipt {
 	r := &model.CoverageReceipt{
 		At:         time.Now(),
@@ -81,7 +101,7 @@ func (s *Server) coverageReceipt(goalID string, from []string) *model.CoverageRe
 			continue
 		}
 		if len(r.Full) < maxReceiptItems {
-			r.Full = append(r.Full, model.ReceiptItem{Fact: f.ID, Title: f.Title, Reason: "原件校验通过"})
+			r.Full = append(r.Full, model.ReceiptItem{Fact: f.ID, Title: f.Title, Reason: "原件完整（摘要校验通过）"})
 		}
 	}
 
@@ -113,31 +133,54 @@ func (s *Server) coverageReceipt(goalID string, from []string) *model.CoverageRe
 			})
 		}
 	}
-	applyDeclaredCoverage(r, db, goalID)
+	scope, manifest := declaredGoalAcceptance(db.Goals, goalID)
+	applyDeclaredCoverage(r, coverage.Build(db), scope, manifest)
 	return r
 }
 
-// applyDeclaredCoverage fills Covered/Untested/Total/BlindSpots when the goal
-// declared a CoverageScope. With no scope the receipt stays the material census
-// it was: TotalKnown=false, Total=0, and no surface counters are invented.
-//
-// The cells come from coverage.Build, so duplicate facts for one
-// host/selector/condition are already merged into one cell: a re-observed
-// endpoint does not inflate the denominator.
-func applyDeclaredCoverage(r *model.CoverageReceipt, db store.DB, goalID string) {
-	scope := declaredCoverageScope(db.Goals, goalID)
-	if scope == nil {
+// applyDeclaredCoverage fills the scope counters and/or the manifest answer
+// from one coverage projection. A declared scope always fills its section
+// first — its blind spots feed the universal stop line whether or not the
+// goal also carries a manifest — and the manifest answer then overrides the
+// top-level counters and note per its mode. No manifest and no scope leaves
+// the receipt the material census it already is.
+func applyDeclaredCoverage(r *model.CoverageReceipt, cov coverage.Coverage, scope *model.GoalCoverage, manifest *model.CoverageManifest) {
+	var scopeCells []coverage.Cell
+	if scope != nil {
+		scopeCells = applyDeclaredScope(r, cov, scope)
+	}
+	if manifest == nil {
 		return
 	}
-	cells := filterCoverageCells(coverage.Build(db).Cells, scope)
+	switch manifest.Mode {
+	case model.CoverageModeAll:
+		applyManifestAll(r, cov, manifest)
+	case model.CoverageModeAny:
+		cells := scopeCells
+		if scope == nil {
+			cells = cov.Cells
+		}
+		applyManifestAny(r, manifest, cells)
+	}
+}
+
+// applyDeclaredScope fills the discovered-surface counters and blind spots for
+// a declared range, and returns the cells inside that range for reuse. The
+// range is prose-adjacent operator input, not an enumerable list, so
+// TotalKnown stays false even when cells were found: covered/untested/total
+// are counts of what the ledger discovered, never an acceptance ratio, and
+// ObservedCells is the "已观察 N 项" glance.
+func applyDeclaredScope(r *model.CoverageReceipt, cov coverage.Coverage, scope *model.GoalCoverage) []coverage.Cell {
+	cells := filterCoverageCells(cov.Cells, scope)
+	r.ObservedCells = len(cells)
 	if len(cells) == 0 {
 		// A declared range with no derivable surface is not "0/0 covered":
 		// the ledger has not discovered an endpoint in that range yet, so the
 		// honest answer stays total-unknown and the stop line has nothing to
 		// judge. It must not silently pass as a fully covered scope.
 		r.TotalKnown = false
-		r.Note = "目标声明了覆盖范围，但账本里还没有可派生的 surface（host × selector × 条件）；总量未知，先产生带作用域的事实再收口。"
-		return
+		r.Note = declaredScopeEmptyNote
+		return cells
 	}
 	tested, blind := 0, make([]coverage.Cell, 0, len(cells))
 	for _, c := range cells {
@@ -147,11 +190,11 @@ func applyDeclaredCoverage(r *model.CoverageReceipt, db store.DB, goalID string)
 		}
 		blind = append(blind, c)
 	}
-	r.TotalKnown = true
+	r.TotalKnown = false
 	r.Covered = tested
 	r.Untested = len(blind)
-	r.Total = tested + len(blind)
-	r.Note = declaredScopeReceiptNote
+	r.Total = len(cells)
+	r.Note = fmt.Sprintf(declaredScopeReceiptNote, len(cells))
 	for i, c := range blind {
 		if i >= maxReceiptItems {
 			r.BlindSpots = append(r.BlindSpots, model.ReceiptItem{
@@ -165,17 +208,212 @@ func applyDeclaredCoverage(r *model.CoverageReceipt, db store.DB, goalID string)
 			Reason: "未测",
 		})
 	}
+	return cells
 }
 
-// declaredCoverageScope returns the scope of one goal, or nil when that goal
-// declared none.
-func declaredCoverageScope(goals []model.Goal, goalID string) *model.GoalCoverage {
-	for i := range goals {
-		if goals[i].ID == goalID {
-			return goals[i].CoverageScope
+// applyManifestAll answers the manifest member by member. A member is observed
+// only through an attributable observation — one result pointing at the
+// original that supports it; material without such an observation is
+// unattributed; nothing recorded is missing; a manifest exclusion keeps its
+// place with its reason. Zero-record members keep their slots: the list is the
+// denominator, not a summary of what happened to be found. The scope section's
+// ObservedCells and blind spots (filled earlier by applyDeclaredScope) are
+// left untouched — the manifest overrides only the top-level counters and
+// note.
+func applyManifestAll(r *model.CoverageReceipt, cov coverage.Coverage, manifest *model.CoverageManifest) {
+	m := &model.ManifestReceipt{
+		Mode:     model.CoverageModeAll,
+		Source:   manifest.Source,
+		Revision: manifest.Revision,
+		Total:    len(manifest.Members),
+	}
+	for _, mem := range manifest.Members {
+		if exc := manifestExclusion(manifest, mem.Key); exc != nil {
+			m.Exclusions = append(m.Exclusions, model.ReceiptItem{
+				Key: mem.Key, Title: memberTitle(mem), Status: model.ReceiptExcluded, Reason: exc.Reason,
+			})
+			m.Excluded++
+			continue
+		}
+		if it, ok := observedMemberRow(cov, mem); ok {
+			m.Items = append(m.Items, it)
+			m.Observed++
+			continue
+		}
+		if it, ok := unattributedMemberRow(cov, mem); ok {
+			m.Items = append(m.Items, it)
+			m.Unattributed++
+			continue
+		}
+		m.Items = append(m.Items, model.ReceiptItem{
+			Key: mem.Key, Title: memberTitle(mem), Status: model.ReceiptMissing, Reason: "缺证据",
+		})
+		m.Missing++
+	}
+	r.Manifest = m
+	// The member list is the acceptance denominator; the excluded members are
+	// excused, not untested.
+	r.TotalKnown = true
+	r.Total = m.Total
+	r.Covered = m.Observed
+	r.Untested = m.Missing + m.Unattributed
+	r.Note = manifestAllNote(m)
+}
+
+// applyManifestAny answers the existence question: did the work find any cell
+// with an attributable result. cells is the search range — the scope-filtered
+// cells when a scope was declared (already computed by applyDeclaredScope),
+// otherwise every discovered cell. No total is defined either way: the scope
+// section's discovered counters and blind spots stay, and the top-level
+// TotalKnown/Total say "unknown" rather than inventing 1/N.
+func applyManifestAny(r *model.CoverageReceipt, manifest *model.CoverageManifest, cells []coverage.Cell) {
+	m := &model.ManifestReceipt{
+		Mode:     model.CoverageModeAny,
+		Source:   manifest.Source,
+		Revision: manifest.Revision,
+	}
+	for _, c := range cells {
+		if !c.Tested || len(c.Observations) == 0 {
+			continue
+		}
+		m.Observed++
+		if len(m.Items) >= maxReceiptItems {
+			continue
+		}
+		m.Items = append(m.Items, model.ReceiptItem{
+			Key:              c.Key,
+			Title:            strings.TrimSpace(c.Host + " " + c.Selector + " " + c.Condition),
+			Status:           model.ReceiptObserved,
+			Fact:             c.Fact,
+			FactClaimVersion: c.ClaimVersion,
+			EvidenceIDs:      append([]string(nil), c.EvidenceIDs...),
+			Reason:           "有结果",
+		})
+	}
+	m.Satisfied = m.Observed > 0
+	r.Manifest = m
+	// An existence goal defines no total: no 1/N is invented from the cells
+	// that happened to be discovered.
+	r.TotalKnown = false
+	r.Total = 0
+	r.Note = fmt.Sprintf(manifestAnyNote, m.Observed)
+}
+
+// memberTitle is the display name of one manifest member: the writer's label
+// when given, otherwise the key itself.
+func memberTitle(mem model.CoverageMember) string {
+	if t := strings.TrimSpace(mem.Label); t != "" {
+		return t
+	}
+	return mem.Key
+}
+
+// manifestExclusion returns the manifest's own exclusion for one key.
+func manifestExclusion(manifest *model.CoverageManifest, key string) *model.CoverageExclusion {
+	for i := range manifest.Excluded {
+		if manifest.Excluded[i].Key == key {
+			return &manifest.Excluded[i]
 		}
 	}
 	return nil
+}
+
+// observedMemberRow turns a member's best tested cell into its receipt row.
+// Only cells carrying an attributable observation count; the newest one wins
+// (cell key breaks exact ties), and the row's EvidenceIDs are that single
+// observation's own originals — never a union across observations.
+func observedMemberRow(cov coverage.Coverage, mem model.CoverageMember) (model.ReceiptItem, bool) {
+	var best *coverage.Cell
+	for i := range cov.Cells {
+		c := cov.Cells[i]
+		if !c.Tested || len(c.Observations) == 0 {
+			continue
+		}
+		if c.Host+"|"+c.SelectorKind+"|"+c.Selector != mem.Key {
+			continue
+		}
+		if mem.Condition != "" && c.Condition != mem.Condition {
+			continue
+		}
+		if best == nil || c.LastSeen.After(best.LastSeen) || (c.LastSeen.Equal(best.LastSeen) && c.Key < best.Key) {
+			best = &cov.Cells[i]
+		}
+	}
+	if best == nil {
+		return model.ReceiptItem{}, false
+	}
+	return model.ReceiptItem{
+		Key:              mem.Key,
+		Title:            memberTitle(mem),
+		Status:           model.ReceiptObserved,
+		Fact:             best.Fact,
+		FactClaimVersion: best.ClaimVersion,
+		EvidenceIDs:      append([]string(nil), best.EvidenceIDs...),
+		Reason:           "有结果",
+	}, true
+}
+
+// unattributedMemberRow matches a member against the projection's
+// unattributed material: originals exist but no condition-level result can be
+// tied to one of them. The projection list is already sorted, so the first
+// match is the stable one.
+func unattributedMemberRow(cov coverage.Coverage, mem model.CoverageMember) (model.ReceiptItem, bool) {
+	for _, u := range cov.Unattributed {
+		if u.Host+"|"+u.SelectorKind+"|"+u.Selector != mem.Key {
+			continue
+		}
+		if mem.Condition != "" && !conditionLabelListed(u.Conditions, mem.Condition) {
+			continue
+		}
+		return model.ReceiptItem{
+			Key:              mem.Key,
+			Title:            memberTitle(mem),
+			Status:           model.ReceiptUnattributed,
+			Fact:             u.Fact,
+			FactClaimVersion: u.ClaimVersion,
+			EvidenceIDs:      append([]string(nil), u.EvidenceIDs...),
+			Reason:           "缺可归属证据",
+		}, true
+	}
+	return model.ReceiptItem{}, false
+}
+
+// conditionLabelListed reports whether one recorded condition label appears in
+// an unattributed entry's condition list.
+func conditionLabelListed(conditions []string, wanted string) bool {
+	for _, c := range conditions {
+		if c == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+// manifestAllNote states the member counters in one line; zero-count clauses
+// are left out rather than reported as 0.
+func manifestAllNote(m *model.ManifestReceipt) string {
+	note := "清单验收：有结果 " + strconv.Itoa(m.Observed) + " / 共 " + strconv.Itoa(m.Total) + " 项"
+	if m.Missing > 0 {
+		note += "；缺证据 " + strconv.Itoa(m.Missing)
+	}
+	if m.Unattributed > 0 {
+		note += "；缺可归属证据 " + strconv.Itoa(m.Unattributed)
+	}
+	if m.Excluded > 0 {
+		note += "；已排除 " + strconv.Itoa(m.Excluded)
+	}
+	return note + "。" + manifestMaterialNote
+}
+
+// declaredGoalAcceptance returns the declared scope and saved manifest of one
+// goal, either of which may be nil.
+func declaredGoalAcceptance(goals []model.Goal, goalID string) (*model.GoalCoverage, *model.CoverageManifest) {
+	for i := range goals {
+		if goals[i].ID == goalID {
+			return goals[i].CoverageScope, goals[i].CoverageManifest
+		}
+	}
+	return nil, nil
 }
 
 // filterCoverageCells keeps the cells inside the declared surface. Every list is

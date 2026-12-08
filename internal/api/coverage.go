@@ -4,9 +4,10 @@ package api
 //
 // This is a read over recorded facts and evidence, not a scan and not a target
 // list: a cell exists only because the ledger recorded a scope (endpoint,
-// prefix or host) on a fact, and it is "tested" only when that cell has both a
-// result and evidence. Endpoints nobody recorded remain unknown, which is why
-// the response carries a note instead of implying a whole-site enumeration.
+// prefix or host) on a fact, and it is "tested" only when that cell carries an
+// attributable observation whose claim form counts as a test. Endpoints nobody
+// recorded remain unknown, which is why the response carries a note instead of
+// implying a whole-site enumeration.
 
 import (
 	"net/http"
@@ -32,16 +33,19 @@ const (
 
 // coverageListResponse is the public shape of GET /api/coverage. Counts are
 // whole-scope (the intent filter, when present), not page counts. Cells is the
-// requested layer page; BlindSpots is the bounded glance independent of the page.
+// requested layer page; BlindSpots is the bounded glance independent of the
+// page. Unattributed lists the originals no condition-level result can be tied
+// to; it is always a JSON array, like BlindSpots.
 type coverageListResponse struct {
-	Cells      []coverage.Cell         `json:"cells"`
-	BlindSpots []coverage.Cell         `json:"blind_spots"`
-	Tested     int                     `json:"tested"`
-	Untested   int                     `json:"untested"`
-	Hosts      []coverage.HostCoverage `json:"hosts"`
-	NextCursor string                  `json:"next_cursor,omitempty"`
-	HasMore    bool                    `json:"has_more"`
-	Note       string                  `json:"note"`
+	Cells        []coverage.Cell                 `json:"cells"`
+	BlindSpots   []coverage.Cell                 `json:"blind_spots"`
+	Unattributed []coverage.UnattributedEvidence `json:"unattributed"`
+	Tested       int                             `json:"tested"`
+	Untested     int                             `json:"untested"`
+	Hosts        []coverage.HostCoverage         `json:"hosts"`
+	NextCursor   string                          `json:"next_cursor,omitempty"`
+	HasMore      bool                            `json:"has_more"`
+	Note         string                          `json:"note"`
 }
 
 // coverageList serves GET /api/coverage?intent=&layer=blind|tested|all&limit=&cursor=.
@@ -121,20 +125,25 @@ func (s *Server) coverageList(w http.ResponseWriter, r *http.Request) {
 	if blind == nil {
 		blind = []coverage.Cell{}
 	}
+	unattributed := cov.Unattributed
+	if unattributed == nil {
+		unattributed = []coverage.UnattributedEvidence{}
+	}
 	hosts := cov.Hosts
 	if hosts == nil {
 		hosts = []coverage.HostCoverage{}
 	}
 
 	writeJSON(w, http.StatusOK, coverageListResponse{
-		Cells:      page,
-		BlindSpots: blind,
-		Tested:     cov.Tested,
-		Untested:   cov.Untested,
-		Hosts:      hosts,
-		NextCursor: next,
-		HasMore:    hasMore,
-		Note:       coverageNote,
+		Cells:        page,
+		BlindSpots:   blind,
+		Unattributed: unattributed,
+		Tested:       cov.Tested,
+		Untested:     cov.Untested,
+		Hosts:        hosts,
+		NextCursor:   next,
+		HasMore:      hasMore,
+		Note:         coverageNote,
 	})
 }
 

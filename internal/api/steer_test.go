@@ -72,10 +72,10 @@ func newSteerServer(t *testing.T) (*Server, *blockingExec, model.Intent) {
 	waitFor(t, 5*time.Second, func() bool {
 		return len(ex.requests()) == 1
 	})
-	t.Cleanup(func() {
-		s.CancelAll()
-		s.WaitIdle(5 * time.Second)
-	})
+	// The full sequence, not CancelAll+WaitIdle alone: a settled run still
+	// launches its observation consumer, which holds the run journal open
+	// until it is canceled and deregistered.
+	t.Cleanup(func() { teardownRuns(t, s) })
 	return s, ex, in
 }
 

@@ -73,7 +73,6 @@ import type { RuntimeTab } from '@/views/ExecutionEnv'
 import type { RunTab } from '@/views/RunCenter'
 import type { StateTab } from '@/views/StateCenter'
 import { api, gotoProject } from '@/lib/api'
-import { pauseKindLabel } from '@/lib/append-goal'
 import { projectCloseoutGoal, projectPauseState } from '@/lib/project-controls'
 import { inboxBadge } from '@/lib/inbox-summary'
 import { useGraphSnapshot } from '@/lib/graph-data'
@@ -825,26 +824,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
     : false
   // A closeout in flight is not "parked": resume resumes the closeout's outcome.
   const resumeBlocked = paused && resumeAction ? !resumeAction.enabled : false
-  // The shared header now carries the pause cause, not just the button's hover
-  // title: one line says why the project is parked and what the visible resume
-  // control will do. It is built only from the values the control already uses
-  // (pause reason + kind, and the backend action contract), so the sentence and
-  // the button cannot disagree, and the line never blocks the button.
   const resumeLabel = commanderStoodBy ? '继续当前目标' : '继续项目'
-  const pauseCause = pauseReason.trim()
-  const pauseKindText = pauseKind ? pauseKindLabel(pauseKind) : ''
-  const pauseNote = paused
-    ? [
-        pauseCause
-          ? `暂停原因：${pauseCause}${pauseKindText ? `（${pauseKindText}）` : ''}`
-          : `暂停原因：${pauseKindText || '后端未提供暂停原因'}`,
-        resumeAction
-          ? `「${resumeLabel}」${resumeAction.enabled ? '可用' : '不可用'}：${
-              resumeAction.reason || '后端未说明原因'
-            }`
-          : `「${resumeLabel}」可用：点击后恢复决策并重新派发待办意图`,
-      ].join('；')
-    : ''
 
   // The board counters are a quiet meta line, not chips: label at 11px ink-3,
   // the number mono/tabular at ink-2, groups separated by a hairline. They sit
@@ -884,7 +864,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
           size="sm"
           variant={completionParked ? 'ghost' : 'outline'}
           className="gap-1.5 px-3"
-          aria-label={paused ? (commanderStoodBy ? '继续当前目标' : '继续项目') : '暂停项目'}
+          aria-label={paused ? resumeLabel : '暂停项目'}
           onClick={() => toggleProject(commanderStoodBy ? currentGoal?.id : undefined)}
           disabled={pausing || resumeBlocked || (!paused && pauseAction?.enabled === false)}
           title={
@@ -897,7 +877,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         >
           {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
           <span className="whitespace-nowrap">
-            {paused ? (commanderStoodBy ? '继续当前目标' : '继续项目') : '暂停项目'}
+            {paused ? resumeLabel : '暂停项目'}
           </span>
         </Button>
       )}
@@ -1034,7 +1014,6 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
             stats,
             controls,
             projectName,
-            pauseNote: pauseNote || undefined,
             error: actionError || loadError || (view !== 'overview' ? boardState.error : undefined) || (graphActive ? graph.error || runsError : undefined),
           }}
         >

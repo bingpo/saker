@@ -160,7 +160,12 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 		{http.MethodPost, "/api/spawn"},
 		{http.MethodGet, "/api/workers"},
 		{http.MethodPost, "/api/workers/w_1/kill"},
+		// The vulnerability library and its labels are operator-only; project
+		// sessions (commander or executor) must not see any of these routes.
 		{http.MethodGet, "/api/vulns"},
+		{http.MethodGet, "/api/vulns/export"},
+		{http.MethodPost, "/api/vulns/label"},
+		{http.MethodGet, "/api/vulns/evidence/x"},
 		{http.MethodPost, "/api/traffic/import"},
 		{http.MethodPost, "/api/assets/import"},
 		{http.MethodPost, "/api/pocs/import"},
@@ -187,6 +192,27 @@ func TestAgentTokenSeesOnlyTheBattlefield(t *testing.T) {
 		}
 		if got := do(console, tc.method, tc.path); got != http.StatusNoContent {
 			t.Errorf("operator %s %s = %d, want the handler", tc.method, tc.path, got)
+		}
+	}
+
+	// Executors must also get 404 on every vulnerability library route.
+	executor, err := registry.Issue(collab.Identity{
+		ProjectID:     "p1",
+		ParticipantID: "pt_in_x",
+		IntentID:      "in_x",
+		RunID:         "r_exec",
+	})
+	if err != nil {
+		t.Fatalf("issue executor credential: %v", err)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/vulns"},
+		{http.MethodGet, "/api/vulns/export"},
+		{http.MethodPost, "/api/vulns/label"},
+		{http.MethodGet, "/api/vulns/evidence/x"},
+	} {
+		if got := do(executor.Token, tc.method, tc.path); got != http.StatusNotFound {
+			t.Errorf("executor %s %s = %d, want 404", tc.method, tc.path, got)
 		}
 	}
 

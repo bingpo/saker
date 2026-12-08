@@ -71,6 +71,7 @@ func newPauseServer(t *testing.T) (*Server, *drainExec, model.Intent) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor never started")
 	}
+	t.Cleanup(func() { teardownRuns(t, s) })
 	return s, ex, in
 }
 

@@ -155,6 +155,8 @@ const PAGES = {
   // Same fact, answered without its evidence list (--partial-fact): the panel
   // must say 没读全 instead of crashing on an undefined list.
   'fact-partial': { route: '/p/fixture/?view=graph&fact=f_a', expected: '没读全', name: 'fact-partial.png', height: 900 },
+  vulns: { route: '/g/?view=vulns', expected: '漏洞库', name: 'vulns.png', height: 900 },
+  'graph-showcase': { route: '/p/fixture/?view=graph', expected: '快照已载', name: 'graph-showcase.png', height: 900 },
 };
 const selectedPages = pagesArg ? pagesArg.split(',').map((s) => s.trim()).filter(Boolean) : ['settings', 'workers', 'projects'];
 const failureScenario = selectedPages.includes('run-failures');
@@ -473,6 +475,115 @@ const fixtureHubGraph = {
   facts_total: hubFacts.length, intents_total: hubIntents.length, goals_total: 0, edges_total: 1, boundary_total: 0,
 };
 
+// Rich multi-hop synthetic graph for documentation showcase (offline sample data only).
+const showcaseFact = (id, kind, title, severity, minute, intentId, evidenceCount = 1) => ({
+  id, intent_id: intentId || '', kind, title,
+  summary: '示例：离线合成数据，不含真实项目。',
+  confidence: 'observed', status: kind === 'note' ? 'unverified' : 'verified',
+  ...(severity ? { severity } : {}),
+  proof: 'dynamic', claim_version: 1,
+  created_at: `2026-11-16T${String(9 + Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}:00+08:00`,
+  evidence_ids: Array.from({ length: evidenceCount }, (_, i) => `ev_${id}_${i}`),
+  refs: [], tags: kind === 'note' ? ['attempt', 'result:blocked'] : [],
+});
+const showcaseIntents = [
+  { id: 'in_recon_web', title: '测绘主站与网关路由', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:02:00+08:00', updated_at: '2026-11-16T09:10:00+08:00', node: 'local', notes: [] },
+  { id: 'in_recon_api', title: '梳理开放 API 与鉴权', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:03:00+08:00', updated_at: '2026-11-16T09:12:00+08:00', node: 'local', notes: [] },
+  { id: 'in_recon_oss', title: '核查对象存储与回调', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:05:00+08:00', updated_at: '2026-11-16T09:14:00+08:00', node: 'local', notes: [] },
+  { id: 'in_gateway', title: '验证网关路径规范化绕过', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:13:00+08:00', updated_at: '2026-11-16T09:24:00+08:00', node: 'local', notes: [] },
+  { id: 'in_idor', title: '验证管理端租户导出越权', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:14:00+08:00', updated_at: '2026-11-16T09:26:00+08:00', node: 'local', notes: [] },
+  { id: 'in_reset', title: '验证密码重置令牌绑定', status: 'running', attempts: 1,
+    created_at: '2026-11-16T09:16:00+08:00', updated_at: '2026-11-16T09:30:00+08:00', node: 'local', notes: [] },
+  { id: 'in_oss', title: '测试预签名链接路径穿越', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:17:00+08:00', updated_at: '2026-11-16T09:27:00+08:00', node: 'local', notes: [] },
+  { id: 'in_lateral', title: '探测内部诊断端点可达服务', status: 'running', attempts: 1,
+    created_at: '2026-11-16T09:27:00+08:00', updated_at: '2026-11-16T09:35:00+08:00', node: 'local', notes: [] },
+  { id: 'in_chain', title: '验证越权导出至管理员接管链', status: 'done', attempts: 1,
+    created_at: '2026-11-16T09:28:00+08:00', updated_at: '2026-11-16T09:42:00+08:00', node: 'local', notes: [] },
+  { id: 'in_parked', title: '复测对象存储写操作边界', status: 'parked', attempts: 1,
+    created_at: '2026-11-16T09:29:00+08:00', updated_at: '2026-11-16T09:38:00+08:00', node: 'local', notes: [] },
+];
+const showcaseFacts = [
+  showcaseFact('f_r1', 'asset', '主站入口与反代规则清单', '', 6, 'in_recon_web', 1),
+  showcaseFact('f_r2', 'endpoint', '管理端导出端点 /admin/export', '', 8, 'in_recon_web', 1),
+  showcaseFact('f_r3', 'endpoint', '内部诊断路由 /internal/metrics', '', 9, 'in_recon_web', 1),
+  showcaseFact('f_r4', 'observation', '会话采用无状态签名令牌', '', 10, 'in_recon_api', 1),
+  showcaseFact('f_r5', 'endpoint', '租户隔离参数 tenant_id 可控', '', 11, 'in_recon_api', 1),
+  showcaseFact('f_r6', 'endpoint', '密码重置回调接收 uid 参数', '', 12, 'in_recon_api', 1),
+  showcaseFact('f_r7', 'endpoint', '对象存储预签名下载回调', '', 13, 'in_recon_oss', 1),
+  showcaseFact('f_r8', 'vuln', '错误页调试头回显构建版本', 'low', 14, 'in_recon_oss', 1),
+  showcaseFact('f_v2', 'vuln', '网关双斜杠规范化绕过前置鉴权', 'high', 22, 'in_gateway', 2),
+  showcaseFact('f_n1', 'observation', '诊断端点暴露上游服务端口清单', '', 24, 'in_gateway', 1),
+  showcaseFact('f_v1', 'vuln', '管理端导出接口越权读取任意租户', 'critical', 25, 'in_idor', 2),
+  showcaseFact('f_c1', 'credential', '导出明细含示例管理员会话标识', '', 26, 'in_idor', 1),
+  showcaseFact('f_v3', 'vuln', '密码重置令牌未绑定当前账户', 'high', 28, 'in_reset', 1),
+  showcaseFact('f_n2', 'note', '重置接口频控阈值核对中', '', 29, 'in_reset', 1),
+  showcaseFact('f_v4', 'vuln', '预签名下载链接支持目录穿越读配置', 'medium', 26, 'in_oss', 1),
+  showcaseFact('f_dead', 'note', '死路：对象存储写操作被桶策略拒绝', '', 27, 'in_oss', 1),
+  showcaseFact('f_l1', 'observation', '内网调度服务管理端口响应就绪', '', 33, 'in_lateral', 1),
+  showcaseFact('f_v5', 'vuln', '组合越权与会话标识接管管理员面板', 'critical', 40, 'in_chain', 3),
+  showcaseFact('f_ev', 'observation', '管理员接管最小复现证据链完整', '', 41, 'in_chain', 2),
+];
+const showcaseEdges = [
+  { id: 'se_1', source: 's:in_recon_web', target: 'f:f_r1', kind: 'intent' },
+  { id: 'se_2', source: 's:in_recon_web', target: 'f:f_r2', kind: 'intent' },
+  { id: 'se_3', source: 's:in_recon_web', target: 'f:f_r3', kind: 'intent' },
+  { id: 'se_4', source: 's:in_recon_api', target: 'f:f_r4', kind: 'intent' },
+  { id: 'se_5', source: 's:in_recon_api', target: 'f:f_r5', kind: 'intent' },
+  { id: 'se_6', source: 's:in_recon_api', target: 'f:f_r6', kind: 'intent' },
+  { id: 'se_7', source: 's:in_recon_oss', target: 'f:f_r7', kind: 'intent' },
+  { id: 'se_8', source: 's:in_recon_oss', target: 'f:f_r8', kind: 'intent' },
+  { id: 'se_p1', source: 'f:f_r1', target: 's:in_gateway', kind: 'premise' },
+  { id: 'se_p2', source: 'f:f_r3', target: 's:in_gateway', kind: 'premise' },
+  { id: 'se_p3', source: 'f:f_r2', target: 's:in_idor', kind: 'premise' },
+  { id: 'se_p4', source: 'f:f_r5', target: 's:in_idor', kind: 'premise' },
+  { id: 'se_p5', source: 'f:f_r4', target: 's:in_reset', kind: 'premise' },
+  { id: 'se_p6', source: 'f:f_r6', target: 's:in_reset', kind: 'premise' },
+  { id: 'se_p7', source: 'f:f_r7', target: 's:in_oss', kind: 'premise' },
+  { id: 'se_9', source: 's:in_gateway', target: 'f:f_v2', kind: 'intent' },
+  { id: 'se_10', source: 's:in_gateway', target: 'f:f_n1', kind: 'intent' },
+  { id: 'se_11', source: 's:in_idor', target: 'f:f_v1', kind: 'intent' },
+  { id: 'se_12', source: 's:in_idor', target: 'f:f_c1', kind: 'intent' },
+  { id: 'se_13', source: 's:in_reset', target: 'f:f_v3', kind: 'intent' },
+  { id: 'se_14', source: 's:in_reset', target: 'f:f_n2', kind: 'intent' },
+  { id: 'se_15', source: 's:in_oss', target: 'f:f_v4', kind: 'intent' },
+  { id: 'se_16', source: 's:in_oss', target: 'f:f_dead', kind: 'intent' },
+  { id: 'se_p8', source: 'f:f_v2', target: 's:in_lateral', kind: 'premise' },
+  { id: 'se_p9', source: 'f:f_n1', target: 's:in_lateral', kind: 'premise' },
+  { id: 'se_p10', source: 'f:f_v1', target: 's:in_chain', kind: 'premise' },
+  { id: 'se_p11', source: 'f:f_c1', target: 's:in_chain', kind: 'premise' },
+  { id: 'se_p12', source: 'f:f_dead', target: 's:in_parked', kind: 'premise' },
+  { id: 'se_17', source: 's:in_lateral', target: 'f:f_l1', kind: 'intent' },
+  { id: 'se_18', source: 's:in_chain', target: 'f:f_v5', kind: 'intent' },
+  { id: 'se_19', source: 's:in_chain', target: 'f:f_ev', kind: 'intent' },
+  { id: 'se_ref1', source: 'f:f_v4', target: 'f:f_r1', kind: 'reference' },
+  { id: 'se_ref2', source: 'f:f_v5', target: 'f:f_v2', kind: 'reference' },
+];
+const fixtureShowcaseGraph = {
+  version: 1, generated_at: at,
+  snapshot_version: { epoch: 'e_fixture', seq: 1 },
+  total: showcaseFacts.length + showcaseIntents.length + 1,
+  has_more: false, next_cursor: '',
+  facts: showcaseFacts,
+  goals: [
+    { id: 'g_access', statement: '验证管理端越权与鉴权边界并留存原件', met: true, created_at: at, completed_at: at, from: ['f_v1', 'f_v5'] },
+  ],
+  intents: showcaseIntents,
+  edges: showcaseEdges,
+  boundary: [],
+  fact_meta: showcaseFacts.map((f) => ({
+    id: f.id, needs_review: false, reviewed_claim_version: 1,
+    evidence_count: f.evidence_ids.length, ref_count: 0,
+  })),
+  facts_total: showcaseFacts.length, intents_total: showcaseIntents.length,
+  goals_total: 1, edges_total: showcaseEdges.length, boundary_total: 0,
+};
+
 // Tool page fixtures: twelve rows so the visible cap is exercised, with rates
 // and durations spanning "good", "flaky", "slow" and "no result yet". All offline.
 const fixtureToolRanks = [
@@ -701,7 +812,64 @@ function api(url) {
       { id: 'pt_long', title: longTitle, intent_id: 'in_access' },
     ] };
     case 'messages': return { messages: fixtureMessages };
-    case 'graph': return hubArg ? fixtureHubGraph : fixtureGraph;
+    case 'vulns': {
+      const entries = [
+        {
+          id: 'gv_01', project_id: 'fixture', project: '应用安全评估示例', source_id: 'f_v1',
+          intent_id: 'in_access', intent: '验证管理端导出权限',
+          title: '管理端订单导出接口越权读取任意租户明细',
+          summary: '普通只读会话修改 tenant_id 参数后直接返回相邻租户 CSV，响应含完整订单记录。',
+          severity: 'critical', proof: 'dynamic', declared_confidence: 'observed',
+          label: 'confirmed', labeled_at: at,
+          evidence: ['export-idor-resp.http', 'export-diff.txt'],
+          created_at: '2026-11-16T09:28:00+08:00', updated_at: at,
+        },
+        {
+          id: 'gv_02', project_id: 'fixture', project: '应用安全评估示例', source_id: 'f_v2',
+          intent_id: 'in_gateway', intent: '核对网关路由与鉴权',
+          title: '网关内部诊断端点 /internal/metrics 绕过前置鉴权',
+          summary: '携带双重斜杠路径规范化后直达上游管理端口，暴露内部服务清单与指标。',
+          severity: 'high', proof: 'dynamic', declared_confidence: 'observed',
+          label: 'in_progress', labeled_at: at,
+          evidence: ['gateway-bypass.http'],
+          created_at: '2026-11-16T09:20:00+08:00', updated_at: at,
+        },
+        {
+          id: 'gv_03', project_id: 'fixture', project: '应用安全评估示例', source_id: 'f_v3',
+          intent_id: 'in_access', intent: '核对账户访问边界',
+          title: '密码重置令牌未与当前账户绑定且缺少频控',
+          summary: '提交有效签名令牌并替换 uid 字段可覆盖示例测试账号密码，原件已记录完整往返。',
+          severity: 'high', proof: 'dynamic', declared_confidence: 'observed',
+          label: 'pending',
+          evidence: ['reset-token-replay.http'],
+          created_at: '2026-11-16T09:12:00+08:00', updated_at: at,
+        },
+        {
+          id: 'gv_04', project_id: 'fixture-archive', project: '交接归档示例', source_id: 'f_v4',
+          intent_id: 'in_entry', intent: '确认示例环境入口',
+          title: '对象存储预签名下载链接支持目录穿越读取同桶配置',
+          summary: '回调参数未过滤相对路径片段，已复现读取示例桶内非公开索引文件。',
+          severity: 'medium', proof: 'dynamic', declared_confidence: 'observed',
+          label: 'fixed', labeled_at: at,
+          evidence: ['presign-traversal.http'],
+          created_at: '2026-11-16T08:45:00+08:00', updated_at: at,
+        },
+        {
+          id: 'gv_05', project_id: 'fixture-archive', project: '交接归档示例', source_id: 'f_v5',
+          intent_id: 'in_entry', intent: '确认示例环境入口',
+          title: '错误页调试头回显上游网关构建版本号',
+          summary: '非 200 响应携带 X-Debug-Build 标头，便于辅助指纹识别。',
+          severity: 'low', proof: 'dynamic', declared_confidence: 'observed',
+          label: 'risk_accepted', labeled_at: at,
+          evidence: ['debug-header.http'],
+          created_at: '2026-11-16T08:15:00+08:00', updated_at: at,
+        },
+      ];
+      const by_label = { pending: 1, in_progress: 1, confirmed: 1, resolved: 0, fixed: 1, false_positive: 0, ignored: 0, duplicate: 0, risk_accepted: 1 };
+      const by_severity = { critical: 1, high: 2, medium: 1, low: 1, none: 0 };
+      return { vulns: entries, total: entries.length, matched: entries.length, by_label, by_severity, page: 1, page_size: 200 };
+    }
+    case 'graph': return selectedPages.includes('graph-showcase') ? fixtureShowcaseGraph : (hubArg ? fixtureHubGraph : fixtureGraph);
     case 'tools': return {
       leaderboard: fixtureToolRanks, runs_scanned: 42, arsenal: fixtureArsenal,
       arsenal_dirs: ['C:/example/arsenal', 'C:/Users/example/.arsenal'],

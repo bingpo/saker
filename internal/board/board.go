@@ -224,9 +224,11 @@ type CoverageItem struct {
 // commander prompt. The full enumeration stays behind /api/coverage.
 const CoverageBlindSpotLimit = 10
 
-// CoverageSummary is the ledger-derived cell count: "tested" means a fact for
-// the cell carries both a result and evidence. "hosts" counts the hosts that
-// appear in at least one cell.
+// CoverageSummary is the ledger-derived cell count: "tested" means the cell
+// carries an attributable observation whose claim form counts as a test —
+// one result pointing at the original that supports it. Unattributed originals
+// never count as support. "hosts" counts the hosts that appear in at least one
+// cell.
 type CoverageSummary struct {
 	Tested   int `json:"tested"`
 	Untested int `json:"untested"`
@@ -332,6 +334,10 @@ type Item struct {
 	// the result:* polarity on clue rows, so a dead end stays recognisable
 	// instead of collapsing into "线索" with no outcome.
 	Tags []string `json:"tags,omitempty"`
+	// ClaimForm is the declared reach of the assertion (observation,
+	// generalization, hypothesis), shown as declared; a legacy row without the
+	// field stays empty.
+	ClaimForm string `json:"claim_form,omitempty"`
 	// Refs is how many citations this fact made that have no bytes. It is not
 	// folded into Evidence: the two answer different questions (D44).
 	Refs      int       `json:"refs,omitempty"`
@@ -894,6 +900,7 @@ func BuildFromDB(db store.DB, limit int) View {
 				SourceRef: f.SourceRef,
 				AppliesTo: f.AppliesTo,
 				Tags:      append([]string(nil), f.Tags...),
+				ClaimForm: f.ClaimForm,
 				Evidence:  len(f.EvidenceIDs),
 				Refs:      len(f.Refs),
 				IntentID:  f.IntentID,

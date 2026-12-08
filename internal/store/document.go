@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -188,9 +189,22 @@ func (s *Store) GoalDocumentHistory(goalID string) []model.Document {
 // statement changed but the revision did not, and the console would then
 // overwrite a newer edit without a conflict.
 func (s *Store) SaveGoalDocument(expected uint64, goalID, statement, start, instructionRef, runID, by string) (model.Document, error) {
+	return s.SaveGoalDocumentWithManifest(expected, goalID, statement, start, instructionRef, runID, by, nil, false)
+}
+
+// SaveGoalDocumentWithManifest is SaveGoalDocument with the acceptance
+// manifest. manifestSet=false (the document editor, and every caller that does
+// not know about manifests) keeps the saved manifest as is; manifestSet=true
+// with a nil manifest clears it, and with a manifest replaces it after
+// normalization. A manifest whose normalized copy differs from the saved one
+// changes the goal like a statement edit does: revision +1 and the stamp
+// withdrawn with exactly the fields ReopenGoal clears (met, receipt object,
+// stamping run, citations) — while the manifest's own server-owned Revision
+// increments only then and never on statement or scope edits.
+func (s *Store) SaveGoalDocumentWithManifest(expected uint64, goalID, statement, start, instructionRef, runID, by string, manifest *model.CoverageManifest, manifestSet bool) (model.Document, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveGoalDocumentLocked(expected, goalID, statement, start, instructionRef, runID, by)
+	return s.saveGoalDocumentLocked(expected, goalID, statement, start, instructionRef, runID, by, manifest, manifestSet)
 }
 
 // SaveCurrentGoalStatement binds the draft to the current goal under the same
@@ -203,12 +217,26 @@ func (s *Store) SaveCurrentGoalStatement(expected uint64, goalID, statement, by 
 		return model.Document{}, ErrDocumentConflict
 	}
 	if strings.TrimSpace(statement) == goal.Statement {
-		return s.saveGoalDocumentLocked(expected, goalID, statement, goal.Start, goal.InstructionRef, goal.CreatedByRun, by)
+		return s.saveGoalDocumentLocked(expected, goalID, statement, goal.Start, goal.InstructionRef, goal.CreatedByRun, by, nil, false)
 	}
-	return s.saveGoalDocumentLocked(expected, goalID, statement, goal.Start, "", "", by)
+	return s.saveGoalDocumentLocked(expected, goalID, statement, goal.Start, "", "", by, nil, false)
 }
 
-func (s *Store) saveGoalDocumentLocked(expected uint64, goalID, statement, start, instructionRef, runID, by string) (model.Document, error) {
+// manifestsEqual compares two normalized manifests ignoring Revision (both
+// sides are normalized copies with Revision 0 by the time they are compared).
+func manifestsEqual(a, b *model.CoverageManifest) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	x, y := *a, *b
+	x.Revision, y.Revision = 0, 0
+	return reflect.DeepEqual(x, y)
+}
+
+func (s *Store) saveGoalDocumentLocked(expected uint64, goalID, statement, start, instructionRef, runID, by string, manifest *model.CoverageManifest, manifestSet bool) (model.Document, error) {
 	statement = strings.TrimSpace(statement)
 	if statement == "" {
 		return model.Document{}, fmt.Errorf("目标文档不能为空")
@@ -234,23 +262,65 @@ func (s *Store) saveGoalDocumentLocked(expected uint64, goalID, statement, start
 		if g.Closed {
 			return model.Document{}, fmt.Errorf("目标已关闭")
 		}
-		if g.Statement != statement || strings.TrimSpace(start) != g.Start || g.InstructionRef != instructionRef {
+		definitionChanged := g.Statement != statement || strings.TrimSpace(start) != g.Start || g.InstructionRef != instructionRef
+		// Resolve the manifest change against the saved row before mutating
+		// anything: a normalization failure returns here and writes nothing.
+		manifestChanged := false
+		var newManifest *model.CoverageManifest
+		if manifestSet {
+			if manifest == nil {
+				manifestChanged = g.CoverageManifest != nil
+			} else {
+				clean, err := NormalizeCoverageManifest(manifest)
+				if err != nil {
+					return model.Document{}, err
+				}
+				if !manifestsEqual(g.CoverageManifest, clean) {
+					manifestChanged = true
+					newManifest = clean
+					if g.CoverageManifest != nil {
+						newManifest.Revision = g.CoverageManifest.Revision + 1
+					} else {
+						newManifest.Revision = 1
+					}
+				}
+			}
+		}
+		if definitionChanged || manifestChanged {
 			if err := s.bindGoalInstructionLocked(instructionRef, runID); err != nil {
 				return model.Document{}, err
 			}
+		}
+		if definitionChanged {
 			g.Statement, g.Start, g.InstructionRef = statement, strings.TrimSpace(start), instructionRef
-			g.CreatedByRun = runID
 			// Who wrote these words, not only which run supplied the instruction:
 			// an operator edit clears the run attribution the same way it clears
 			// CreatedByRun, so the author of the words is never guessed later.
 			g.UpdatedBy = by
+			g.CreatedByRun = runID
 			changed = true
-			// Editing the definition withdraws the old completion receipt, exactly
-			// as EditGoal does: a stamp issued for other words is not evidence for
-			// these.
+		}
+		if manifestChanged {
+			// The manifest is part of the definition the revision guards: the
+			// editor signs it like a statement edit, and the receipt a stamp
+			// wrote against the older list is withdrawn with the stamp fields
+			// below.
+			g.CoverageManifest = newManifest
+			g.UpdatedBy = by
+			g.CreatedByRun = runID
+			changed = true
+		}
+		if changed {
+			// Editing the definition withdraws the stamp with exactly the fields
+			// ReopenGoal clears: a stamp issued for other words or an older list
+			// is not evidence for these, and a stale answer sitting next to
+			// "未达成" would read as if the goal were still met. The stamped
+			// answer stays on the stamped revision in the history.
 			g.Met, g.EvidenceID, g.Note = false, "", ""
 			g.From, g.FromClaimVersions, g.CompletedAt = nil, nil, nil
 			g.ReceiptStale, g.ReceiptChanged = false, nil
+			g.Coverage = nil
+			g.MetByRun = ""
 		}
 		updated = detachGoal(*g)
 		done = true

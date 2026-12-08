@@ -193,17 +193,14 @@ func TestResumeRedispatchesRestartCanceled(t *testing.T) {
 	stopRunning(t, s)
 }
 
-// stopRunning settles every live run before the test ends. t.TempDir's cleanup
-// runs after the test, and a journal writer that is still open makes Windows
-// refuse to delete the file (the same leak class as project_transfer_test.go).
+// stopRunning settles every live run before the test ends, with the full
+// teardown sequence from teardownRuns: waiting for RunningIntentCount (or any
+// other ledger status) is not enough, because dispatch's deferred teardown and
+// the observation consumer it launches are still writing after the status
+// lands — the exact race that made t.TempDir's cleanup fail intermittently.
 func stopRunning(t *testing.T, s *Server) {
 	t.Helper()
-	for _, r := range s.Store.Runs() {
-		if r.Status == model.RunRunning {
-			_ = s.CancelRun(r.ID)
-		}
-	}
-	waitFor(t, 5*time.Second, func() bool { return s.RunningIntentCount() == 0 })
+	teardownRuns(t, s)
 }
 
 // A crash after registering an external action leaves its result unknown.

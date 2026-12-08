@@ -563,10 +563,14 @@ type factView struct {
 	// ClaimVersion is the assertion the report writer saw. The finding row must
 	// copy it so the citation stays bound to the content it described.
 	ClaimVersion uint64 `json:"claim_version"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary"`
-	Doc          string `json:"doc,omitempty"`
-	EntityRef    string `json:"entity_ref,omitempty"`
+	// ClaimForm is the declared reach of the assertion (observation,
+	// generalization, hypothesis). The snapshot states what was declared; a
+	// legacy row without the field stays empty.
+	ClaimForm string `json:"claim_form,omitempty"`
+	Title     string `json:"title"`
+	Summary   string `json:"summary"`
+	Doc       string `json:"doc,omitempty"`
+	EntityRef string `json:"entity_ref,omitempty"`
 	// AppliesTo/ObservedAt are the claim's tested scope and when it was seen.
 	// A report that drops them turns "this identity, this request, this time"
 	// into an unattributed statement about the asset.
@@ -624,7 +628,7 @@ func writeSnapshot(dir string, db store.DB, evidence map[string][]string, scope 
 	}
 	for _, f := range reportable(db.Facts) {
 		v := factView{
-			ID: f.ID, ClaimVersion: f.ClaimVersion, Kind: f.Kind, Title: f.Title, Summary: f.Summary,
+			ID: f.ID, ClaimVersion: f.ClaimVersion, ClaimForm: f.ClaimForm, Kind: f.Kind, Title: f.Title, Summary: f.Summary,
 			Doc: f.Doc, EntityRef: f.EntityRef, AppliesTo: f.AppliesTo, ObservedAt: f.ObservedAt,
 			Evidence: evidence[f.ID], Refs: f.Refs,
 		}

@@ -76,7 +76,23 @@ func (s *Server) startObservation(runID string, res executor.Result) {
 	}); err != nil {
 		return
 	}
-	go s.observeRun(runID)
+	s.launchObservation(runID)
+}
+
+// launchObservation registers the run's one consumer and only then starts the
+// backfill goroutine. Registration must be synchronous with the launch: a
+// consumer that registered itself inside the goroutine left a window where the
+// launcher had returned but the registry did not list the run yet, so a
+// cancellation sweep such as the tests' teardownRuns would miss it — the
+// consumer then opened the run journal after the sweep and held the handle
+// long past the caller's cleanup. An existing registration (a retry racing a
+// restart) cancels the spare context and launches nothing, as before.
+func (s *Server) launchObservation(runID string) {
+	ctx, done, ok := s.beginObservation(runID)
+	if !ok {
+		return
+	}
+	go s.observeRun(ctx, done, runID)
 }
 
 // observationFromResult seeds the projection with what the settled turn saw.
@@ -196,13 +212,11 @@ func (s *Server) beginObservation(runID string) (context.Context, context.Cancel
 	}, true
 }
 
-// observeRun is the backfill consumer. It stops when every known child is
-// closed and the timeline is drained, or records why it had to stop early.
-func (s *Server) observeRun(runID string) {
-	ctx, done, ok := s.beginObservation(runID)
-	if !ok {
-		return
-	}
+// observeRun is the backfill consumer. Its registration came from the
+// launcher (launchObservation), so it is cancellable from the moment it
+// exists. It stops when every known child is closed and the timeline is
+// drained, or records why it had to stop early.
+func (s *Server) observeRun(ctx context.Context, done func(), runID string) {
 	defer done()
 
 	run, ok := s.Store.GetRun(runID)
@@ -823,7 +837,6 @@ func (s *Server) resumeObservations() {
 				}
 			})
 		}
-		runID := run.ID
-		go s.observeRun(runID)
+		s.launchObservation(run.ID)
 	}
 }

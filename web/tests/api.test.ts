@@ -241,3 +241,123 @@ test('project-scoped health and bundle download stay under the project base', as
     else Reflect.deleteProperty(globalThis, 'window')
   }
 })
+
+// coverage_manifest 三态：undefined=键不出现（服务端沿用），null=显式清除，
+// 对象=替换。createGoal 同理（省略/null 都等于"没有清单"）。revision 由服务端
+// 维护，客户端不发送。
+function withGoalFetch() {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const originalFetch = globalThis.fetch
+  let sent: { url?: string; method?: string; body?: unknown } = {}
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { pathname: '/p/fixture/' } } })
+  globalThis.fetch = async (url, init) => {
+    sent = { url: String(url), method: init?.method, body: JSON.parse(String(init?.body)) }
+    return new Response('{"id":"g_1","statement":"s","met":false,"created_at":"2026-12-08T00:00:00Z"}')
+  }
+  return {
+    sent: () => sent,
+    restore: () => {
+      globalThis.fetch = originalFetch
+      if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+      else Reflect.deleteProperty(globalThis, 'window')
+    },
+  }
+}
+
+test('updateGoal 的 coverage_manifest 三态按约定进请求体', async () => {
+  const f = withGoalFetch()
+  try {
+    const manifest = { mode: 'all' as const, source: 'goal-document@v1', members: [{ key: 'h|endpoint|/a' }] }
+    await api.updateGoal('g_1', '终点', '起点', 7)
+    assert.equal('coverage_manifest' in (f.sent().body as object), false, '省略时键不能出现')
+    assert.deepEqual(f.sent().body, { statement: '终点', start: '起点', revision: 7 })
+
+    await api.updateGoal('g_1', '终点', '起点', 8, null)
+    assert.equal(f.sent().url, '/p/fixture/api/goals/g_1/update')
+    assert.deepEqual(f.sent().body, { statement: '终点', start: '起点', revision: 8, coverage_manifest: null })
+
+    await api.updateGoal('g_1', '终点', '起点', 9, manifest)
+    assert.deepEqual(f.sent().body, { statement: '终点', start: '起点', revision: 9, coverage_manifest: manifest })
+  } finally {
+    f.restore()
+  }
+})
+
+test('createGoal 只在带清单时出现 coverage_manifest 键', async () => {
+  const f = withGoalFetch()
+  try {
+    const manifest = { mode: 'any' as const, source: 'operator:goal#coverage' }
+    await api.createGoal('终点', '起点')
+    assert.equal('coverage_manifest' in (f.sent().body as object), false)
+    assert.deepEqual(f.sent().body, { statement: '终点', start: '起点' })
+
+    await api.createGoal('终点', '起点', manifest)
+    assert.equal(f.sent().url, '/p/fixture/api/goals')
+    assert.deepEqual(f.sent().body, { statement: '终点', start: '起点', coverage_manifest: manifest })
+  } finally {
+    f.restore()
+  }
+})
+
+test('setGoalCoverage 的请求体只带 scope 四个键，永不带清单字段', async () => {
+  const f = withGoalFetch()
+  try {
+    await api.setGoalCoverage('g_1', { hosts: ['host:10.0.0.5'], path_prefixes: [], conditions: [], waivers: [] })
+    assert.equal(f.sent().url, '/p/fixture/api/goals/g_1/coverage')
+    assert.deepEqual(f.sent().body, { hosts: ['host:10.0.0.5'], path_prefixes: [], conditions: [], waivers: [] })
+    assert.equal('coverage_manifest' in (f.sent().body as object), false)
+  } finally {
+    f.restore()
+  }
+})
+
+test('vulns builds query string for label/severity/sort/page/page_size and omits unset pagination', async () => {
+  const originalFetch = globalThis.fetch
+  const calls: { url: string; method: string; body?: unknown }[] = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({
+      url: String(url),
+      method: init?.method ?? 'GET',
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    })
+    return new Response('{"vulns":[],"total":0,"matched":0,"by_label":{},"by_severity":{},"page":1,"page_size":50}')
+  }
+  try {
+    await api.vulns({ project: 'p1', q: 'sql', label: 'confirmed', severity: 'high', sort: 'severity', page: 2, pageSize: 100 })
+    const u1 = new URL(calls[0].url, 'http://localhost')
+    assert.equal(u1.pathname, '/api/vulns')
+    assert.equal(u1.searchParams.get('project'), 'p1')
+    assert.equal(u1.searchParams.get('q'), 'sql')
+    assert.equal(u1.searchParams.get('label'), 'confirmed')
+    assert.equal(u1.searchParams.get('severity'), 'high')
+    assert.equal(u1.searchParams.get('sort'), 'severity')
+    assert.equal(u1.searchParams.get('page'), '2')
+    assert.equal(u1.searchParams.get('page_size'), '100')
+
+    await api.vulns({ label: 'pending' })
+    const u2 = new URL(calls[1].url, 'http://localhost')
+    assert.equal(u2.searchParams.get('label'), 'pending')
+    assert.equal(u2.searchParams.has('page'), false)
+    assert.equal(u2.searchParams.has('page_size'), false)
+
+    await api.labelVulns(['gv_1', 'gv_2'], 'fixed')
+    assert.equal(calls[2].url, '/api/vulns/label')
+    assert.equal(calls[2].method, 'POST')
+    assert.deepEqual(calls[2].body, { ids: ['gv_1', 'gv_2'], label: 'fixed' })
+
+    const exportURL = new URL(
+      api.vulnExportURL({ project: 'p1', label: 'confirmed', severity: 'none', sort: 'severity' }, 'csv'),
+      'http://localhost',
+    )
+    assert.equal(exportURL.pathname, '/api/vulns/export')
+    assert.equal(exportURL.searchParams.get('format'), 'csv')
+    assert.equal(exportURL.searchParams.get('project'), 'p1')
+    assert.equal(exportURL.searchParams.get('label'), 'confirmed')
+    assert.equal(exportURL.searchParams.get('severity'), 'none')
+    assert.equal(exportURL.searchParams.get('sort'), 'severity')
+    assert.equal(exportURL.searchParams.has('page'), false)
+    assert.equal(exportURL.searchParams.has('page_size'), false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

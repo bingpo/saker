@@ -6,6 +6,36 @@ import (
 	"github.com/kksty/saker/internal/model"
 )
 
+// detachEvidence returns a value the caller may mutate without touching the
+// ledger's in-memory row. Conditions is the only nested pointer today, but the
+// request params slice inside it is shared too.
+func detachEvidence(e model.Evidence) model.Evidence {
+	if e.Conditions != nil {
+		conditions := *e.Conditions
+		if e.Conditions.Request != nil {
+			request := *e.Conditions.Request
+			request.Params = append([]string(nil), e.Conditions.Request.Params...)
+			conditions.Request = &request
+		}
+		e.Conditions = &conditions
+	}
+	return e
+}
+
+// detachReceiptItems copies a receipt row list including each row's
+// EvidenceIDs, so a caller mutating a returned row cannot reach the ledger's
+// slice memory.
+func detachReceiptItems(items []model.ReceiptItem) []model.ReceiptItem {
+	if items == nil {
+		return nil
+	}
+	out := append([]model.ReceiptItem(nil), items...)
+	for i := range out {
+		out[i].EvidenceIDs = append([]string(nil), items[i].EvidenceIDs...)
+	}
+	return out
+}
+
 func detachGoal(g model.Goal) model.Goal {
 	if g.ClosedAt != nil {
 		at := *g.ClosedAt
@@ -20,11 +50,23 @@ func detachGoal(g model.Goal) model.Goal {
 	}
 	if g.Coverage != nil {
 		c := *g.Coverage
-		c.Full = append([]model.ReceiptItem(nil), g.Coverage.Full...)
-		c.Partial = append([]model.ReceiptItem(nil), g.Coverage.Partial...)
-		c.BlindSpots = append([]model.ReceiptItem(nil), g.Coverage.BlindSpots...)
+		c.Full = detachReceiptItems(g.Coverage.Full)
+		c.Partial = detachReceiptItems(g.Coverage.Partial)
+		c.BlindSpots = detachReceiptItems(g.Coverage.BlindSpots)
 		c.Excluded = append([]model.ReceiptExclusion(nil), g.Coverage.Excluded...)
+		if g.Coverage.Manifest != nil {
+			m := *g.Coverage.Manifest
+			m.Items = detachReceiptItems(g.Coverage.Manifest.Items)
+			m.Exclusions = detachReceiptItems(g.Coverage.Manifest.Exclusions)
+			c.Manifest = &m
+		}
 		g.Coverage = &c
+	}
+	if g.CoverageManifest != nil {
+		m := *g.CoverageManifest
+		m.Members = append([]model.CoverageMember(nil), g.CoverageManifest.Members...)
+		m.Excluded = append([]model.CoverageExclusion(nil), g.CoverageManifest.Excluded...)
+		g.CoverageManifest = &m
 	}
 	if g.CoverageScope != nil {
 		scope := *g.CoverageScope

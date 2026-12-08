@@ -558,9 +558,16 @@ export interface PlaybooksResponse {
 export interface ReceiptItem {
   /** Coverage cell key, used for waivers; empty on a material row. */
   key?: string
+  /** Manifest row status: observed | missing | unattributed | excluded. Plain
+   *  material rows leave it empty. */
+  status?: 'observed' | 'missing' | 'unattributed' | 'excluded'
   fact?: string
   title?: string
   reason?: string
+  /** The assertion version an observed row rests on. */
+  fact_claim_version?: number
+  /** That one observation's own originals; never a union across rows. */
+  evidence_ids?: string[]
 }
 
 export interface ReceiptExclusion {
@@ -582,22 +589,76 @@ export interface GoalCoverage {
   waivers?: string[]
 }
 
-/** The material census written with a goal stamp. `total_known=false` means the
- *  acceptance scope is prose: the receipt lists material, it is not a ratio. */
+/** One entry of an acceptance manifest saved with a goal definition. Key is
+ *  stable and joinable with the coverage projection: host|selector_kind|selector.
+ *  Label is display only; Condition optionally narrows to one recorded label. */
+export interface CoverageMember {
+  key: string
+  label?: string
+  condition?: string
+}
+
+/** Excuses one manifest member with a written reason. */
+export interface CoverageExclusion {
+  key: string
+  reason: string
+}
+
+/** The acceptance list saved with a goal definition: an enumeration of the
+ *  acceptance scope, not a gate. Revision is server-owned and moves only when
+ *  the normalized list changes; statement/scope edits do not move it. */
+export interface CoverageManifest {
+  mode: 'any' | 'all'
+  source: string
+  revision?: number
+  members?: CoverageMember[]
+  excluded?: CoverageExclusion[]
+}
+
+/** The per-member answer of one stamp for the goal's manifest. mode=all walks
+ *  every member (observed/missing/unattributed/excluded, zero-record members
+ *  keep a missing slot); mode=any only reports observed+satisfied and defines
+ *  no total. */
+export interface ManifestReceipt {
+  mode: 'any' | 'all'
+  source?: string
+  revision?: number
+  total: number
+  observed: number
+  missing: number
+  unattributed?: number
+  excluded?: number
+  /** mode=any only: at least one member has an attributable result. */
+  satisfied?: boolean
+  items?: ReceiptItem[]
+  exclusions?: ReceiptItem[]
+}
+
+/** The material census written with a goal stamp. Three honest answers: a
+ *  mode=all manifest is the denominator (total_known=true, manifest fills the
+ *  per-member rows); a declared scope without a manifest keeps total_known=false
+ *  and reports observed_cells ("已观察 N 项，验收总量未知"); prose scope stays
+ *  total_unknown=false with material rows only — never a ratio. */
 export interface CoverageReceipt {
   at: string
   goal_revision?: number
   scope_revision?: number
   total_known: boolean
   total?: number
-  /** Surface cells inside a declared coverage scope (total_known=true). */
+  /** Discovered-surface counters (declared scope), or the manifest counters
+   *  for a mode=all manifest. Never an acceptance ratio by themselves. */
   covered?: number
   untested?: number
+  /** Scope-only glance: all cells discovered inside the declared range,
+   *  tested or not. Absent without a declared scope. */
+  observed_cells?: number
   /** Discovered cells nobody tested; carry the Key for waivers. */
   blind_spots?: ReceiptItem[]
   full_evidence?: ReceiptItem[]
   partial_material?: ReceiptItem[]
   excluded?: ReceiptExclusion[]
+  /** Per-member answer when the goal saved an acceptance manifest. */
+  manifest?: ManifestReceipt
   note?: string
 }
 
@@ -632,6 +693,10 @@ export interface Goal {
   /** Operator-declared acceptance surface. Absent means none was declared, and
    *  such a goal keeps its pre-scope behaviour. */
   coverage_scope?: GoalCoverage
+  /** The acceptance list saved with this goal's definition. Absent on goals
+   *  created without one (and on compact graph rows — read the full row via
+   *  GET /api/goals before editing). */
+  coverage_manifest?: CoverageManifest
   created_at: string
   /** Read-only: the revision an edit must carry back. Without it the server
    *  answers 409, so a save cannot silently overwrite someone else's edit. */
@@ -1808,6 +1873,20 @@ export interface VulnReview {
   created_at: string
 }
 
+/** Operator classification for a vulnerability library entry, matching
+ *  `internal/vulnlib/label.go`'s `Labels` 1-to-1. It is a classification rather
+ *  than a fact state: project agents cannot see it and never read it. */
+export type VulnLabel =
+  | 'pending'
+  | 'in_progress'
+  | 'confirmed'
+  | 'resolved'
+  | 'fixed'
+  | 'false_positive'
+  | 'ignored'
+  | 'duplicate'
+  | 'risk_accepted'
+
 export interface VulnEntry {
   id: string
   project_id: string
@@ -1833,12 +1912,56 @@ export interface VulnEntry {
   review?: VulnReview
   /** The source fact was withdrawn: kept for audit, not as a conclusion. */
   withdrawn?: boolean
+  /** Operator classification; always present on entries returned by the server. */
+  label: VulnLabel
+  /** When the current label was set; omitted while never labelled. */
+  labeled_at?: string
   evidence?: string[]
   evidence_dropped?: string[]
   created_at: string
   updated_at: string
   orphaned?: boolean
 }
+
+export interface VulnListParams {
+  project?: string
+  q?: string
+  /** One of VulnLabel; sent verbatim so the server reports invalid values as 400
+   *  rather than the frontend silently dropping them. */
+  label?: string
+  /** critical|high|medium|low|none (none = ungraded); sent verbatim so invalid
+   *  values surface as 400 from the server. */
+  severity?: string
+  /** time|severity; sent verbatim so invalid values surface as 400 from the server. */
+  sort?: string
+  page?: number
+  pageSize?: number
+}
+
+export interface VulnListPage {
+  vulns: VulnEntry[]
+  total: number
+  matched: number
+  by_label: Record<string, number>
+  by_severity: Record<string, number>
+  page: number
+  page_size: number
+}
+
+export interface VulnLabelState {
+  id: string
+  source_id: string
+  project_id: string
+  label: VulnLabel
+  labeled_at?: string
+}
+
+export interface VulnLabelResult {
+  changed: number
+  labeled: VulnLabelState[]
+}
+
+export type VulnExportFormat = 'md' | 'csv' | 'json'
 
 export interface ReportCheck {
   rule: string

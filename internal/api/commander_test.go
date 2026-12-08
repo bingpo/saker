@@ -52,6 +52,7 @@ func newCommanderServer(t *testing.T) (*Server, *commanderExec, *store.Store) {
 	s := New(st, ex, projectDir, filepath.Join(projectDir, "cases"))
 	s.Project = &project.Project{Dir: projectDir, Manifest: project.Manifest{ID: "default"}}
 	s.APIBase = "http://127.0.0.1:9000"
+	t.Cleanup(func() { teardownRuns(t, s) })
 	return s, ex, st
 }
 

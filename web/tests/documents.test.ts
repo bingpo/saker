@@ -120,14 +120,17 @@ test('an edit from the goal editor carries a revision, so a stale save is refuse
   const api = readFileSync(fileURLToPath(new URL('../src/lib/api.ts', import.meta.url)), 'utf8')
   assert.match(
     api,
-    /updateGoal: \(id: string, statement: string, start: string, revision: number\) =>[\s\S]{0,120}\{statement,start,revision\}/,
+    /updateGoal: \(id: string, statement: string, start: string, revision: number, coverageManifestPatch\?: CoverageManifest \| null\)/,
     'updateGoal must send the revision; without it the server answers 409',
   )
+  // The manifest patch is the optional fifth argument; without one the body
+  // stays exactly {statement,start,revision} and the saved list is kept.
+  assert.match(api, /coverageManifestPatch === undefined \? \{statement,start,revision\}/)
   const dialog = readFileSync(
     fileURLToPath(new URL('../src/components/GoalEditorDialog.tsx', import.meta.url)),
     'utf8',
   )
-  assert.match(dialog, /api\.updateGoal\(goal\.id,statement,start,revision as number\)/)
+  assert.match(dialog, /api\.updateGoal\(goal\.id,statement,start,revision as number/)
   // No revision means no save: never a silent overwrite.
   assert.match(dialog, /revision\s*===\s*undefined/)
 })

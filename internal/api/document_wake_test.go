@@ -263,3 +263,50 @@ func TestCommanderSessionGoalWriteDoesNotScheduleTheOperatorWake(t *testing.T) {
 		t.Fatal("the commander's goal edit left no journal demand for the next ordinary round")
 	}
 }
+
+// The manifest rides on the goal definition, so a manifest-only edit moves the
+// goal revision and buys the commander one round — while saving the identical
+// manifest again moves nothing and buys nothing.
+func TestGoalManifestEditSchedulesTheCommander(t *testing.T) {
+	s, _ := newBindingServer(t)
+	obs := startWakeObserver(t, s)
+
+	rec := call(t, s, http.MethodPost, "/api/goals", map[string]any{"statement": "覆盖清单目标"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create goal = %d %s", rec.Code, rec.Body.String())
+	}
+	var g model.Goal
+	if err := json.Unmarshal(rec.Body.Bytes(), &g); err != nil {
+		t.Fatal(err)
+	}
+	obs.round(t, "goal_changed", "goal")
+
+	manifest := map[string]any{
+		"mode": "all", "source": "goal-document@v1",
+		"members": []map[string]any{
+			{"key": "10.0.0.5|endpoint|/b"},
+			{"key": "10.0.0.5|endpoint|/a"},
+		},
+	}
+	edit := func(body map[string]any, wantRound bool) {
+		t.Helper()
+		rec := call(t, s, http.MethodPost, "/api/goals/"+g.ID+"/update", body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("manifest edit = %d %s", rec.Code, rec.Body.String())
+		}
+		if wantRound {
+			obs.round(t, "goal_changed", "goal")
+			return
+		}
+		obs.quiet(t)
+	}
+	edit(map[string]any{
+		"statement": "覆盖清单目标", "revision": s.Store.GoalRevision(g.ID),
+		"coverage_manifest": manifest,
+	}, true)
+
+	edit(map[string]any{
+		"statement": "覆盖清单目标", "revision": s.Store.GoalRevision(g.ID),
+		"coverage_manifest": manifest,
+	}, false)
+}

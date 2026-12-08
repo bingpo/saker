@@ -83,6 +83,10 @@ func newNativeFixture(t *testing.T, endpoint string) *nativeFixture {
 	if err := os.MkdirAll(filepath.Join(s.CaseRoot, in.ID), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The fallback run dispatched here settles into a backfill consumer that
+	// pages the reachable fake host on a 2s cadence; without this cleanup the
+	// consumer holds runs/<run id>.jsonl open past t.TempDir's cleanup.
+	t.Cleanup(func() { teardownRuns(t, f.server) })
 	f.intent, f.run = in, run
 	return f
 }

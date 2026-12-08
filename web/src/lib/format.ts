@@ -1,6 +1,6 @@
 import type { BadgeProps } from '@cyber/ui'
 import type { StatusKind } from '@cyber/ui'
-import type { FrontierItem, Intent, IntentWait, Run } from './types'
+import type { FrontierItem, Intent, IntentWait, Run, VulnLabel } from './types'
 
 type BadgeVariant = NonNullable<BadgeProps['variant']>
 
@@ -372,6 +372,74 @@ export function severityBucket(severity?: string): string {
  *  unlabelled. This is the order of the controls, not of the rows: row order is
  *  the server's. */
 export const SEVERITY_TIERS = ['critical', 'high', 'medium', 'low'] as const
+
+/** Closed operator classification keys in display order, matching
+ *  `internal/vulnlib/label.go`'s `Labels`. */
+export const VULN_LABELS = [
+  'pending',
+  'in_progress',
+  'confirmed',
+  'resolved',
+  'fixed',
+  'false_positive',
+  'ignored',
+  'duplicate',
+  'risk_accepted',
+] as const satisfies readonly VulnLabel[]
+
+const vulnLabelTexts: Record<VulnLabel, string> = {
+  pending: '未处理',
+  in_progress: '处理中',
+  confirmed: '已确认',
+  resolved: '已处理',
+  fixed: '已修复',
+  false_positive: '误报',
+  ignored: '忽略',
+  duplicate: '重复',
+  risk_accepted: '风险接受',
+}
+
+/** Chinese label text matching `internal/vulnlib/label.go`; unknown keys
+ *  (e.g. written by a newer build) pass through unchanged. */
+export function vulnLabelText(label?: string): string {
+  if (!label) return ''
+  return (vulnLabelTexts as Record<string, string>)[label] ?? label
+}
+
+export function vulnLabelVariant(label?: string): BadgeVariant {
+  switch (label) {
+    case 'pending':
+      return 'secondary'
+    case 'in_progress':
+      return 'info'
+    case 'confirmed':
+      return 'danger'
+    case 'resolved':
+    case 'fixed':
+      return 'success'
+    case 'false_positive':
+      return 'muted'
+    case 'ignored':
+    case 'duplicate':
+      return 'outline'
+    case 'risk_accepted':
+      return 'primary'
+    default:
+      return 'outline'
+  }
+}
+
+export const vulnLabelHints: Record<VulnLabel, string> = {
+  pending: '还没有归类；新入库条目的默认标签',
+  in_progress: '正在跟进：验证、复测或写报告',
+  confirmed: '漏洞成立；怎么处置待定',
+  resolved: '已经处置完（缓解、下线或另有安排）',
+  fixed: '已修复',
+  false_positive: '核实后不成立',
+  ignored: '知情，但选择不处理',
+  duplicate: '与另一条重复，以另一条为准',
+  risk_accepted: '风险已知，接受不处理',
+}
 
 // Pinned locale and `hourCycle: 'h23'` make the numeric fields independent of
 // the host's locale/ICU default: an unpinned locale may render non-Latin digits

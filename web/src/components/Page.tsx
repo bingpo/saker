@@ -24,10 +24,6 @@ export interface ProjectChrome {
   controls?: ReactNode
   error?: string
   projectName?: string
-  /** One line saying why the project is paused and what 继续项目 would do.
-   *  Shown under the subtitle as text, never as a card and never as a gate:
-   *  the controls keep working while it explains them. */
-  pauseNote?: ReactNode
 }
 
 export const ProjectChromeContext = createContext<ProjectChrome | null>(null)
@@ -99,20 +95,6 @@ export function Page({ title, status, subtitle, meta, actions, children, scroll 
           </div>
           {subtitle && (
             <div className="saker-subtitle mt-1 max-w-[760px]">{subtitle}</div>
-          )}
-          {/* The pause cause used to live only in the button's hover title and
-              one overview row, so touch and keyboard users could not read it.
-              It stays a line of text under the subtitle: a warning tint is the
-              whole treatment, because it explains the controls rather than
-              replacing them. */}
-          {chrome?.pauseNote && (
-            <p
-              data-testid="pause-reason"
-              role="status"
-              className="saker-break mt-1 max-w-[760px] border-l-2 border-warning/50 pl-2 text-[11.5px] leading-5 text-warning"
-            >
-              {chrome.pauseNote}
-            </p>
           )}
         </div>
         {(hasTopRow || hasMetaRow) && (

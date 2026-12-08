@@ -64,6 +64,12 @@ function button(label: string) {
   return renderer!.root.findAllByType('button').find((node) => node.children.join('') === label)!
 }
 
+// The fold buttons render an icon and a status span beside their label, so the
+// exact-children helper cannot find them; fold buttons match by inclusion.
+function foldButton(label: string) {
+  return renderer!.root.findAllByType('button').find((node) => node.children.join('').includes(label))!
+}
+
 test('saving an edit sends the operator-written start and statement through updateGoal', async () => {
   const updates: unknown[][] = []
   const events: string[] = []
@@ -158,4 +164,97 @@ test('a closed goal is read-only and shows why it was withdrawn', async () => {
   const text = JSON.stringify(renderer!.toJSON())
   assert.ok(text.includes('已关闭：'))
   assert.ok(text.includes('口径已被取代'))
+})
+
+// ---- 验收清单（coverage_manifest）----
+// 清单随目标定义保存：保存修改一次带走。契约是三态 patch——草稿没动就省略
+// 字段（4 个参数），显式清除发 null，改动发对象；紧凑行先按 id 读完整行。
+
+const savedManifest = {
+  revision: 2,
+  mode: 'all',
+  source: 'goal-document@v1',
+  members: [{ key: '10.0.0.5|endpoint|/a', label: '接口 A', condition: '' }],
+  excluded: [],
+}
+
+test('清单未改动时保存仍是四个参数：请求体不出现清单字段', async () => {
+  const updates: unknown[][] = []
+  api.updateGoal = async (...args: unknown[]) => { updates.push(args); return goal() }
+  api.goals = async () => { throw new Error('must not be read when the row carries the manifest') }
+  await act(async () => {
+    renderer = create(React.createElement(GoalEditorDialog, {
+      goal: goal({ coverage_manifest: savedManifest }), onClose: () => {}, onSaved: () => {},
+    }))
+  })
+  await act(async () => { button('保存修改').props.onClick() })
+  assert.deepEqual(updates, [['g_1', '拿到域管', '从 VPN 入口开始', 7]])
+})
+
+test('清除清单：第五个参数是 null（基线有清单、草稿置为不声明）', async () => {
+  const updates: unknown[][] = []
+  api.updateGoal = async (...args: unknown[]) => { updates.push(args); return goal() }
+  await act(async () => {
+    renderer = create(React.createElement(GoalEditorDialog, {
+      goal: goal({ coverage_manifest: savedManifest }), onClose: () => {}, onSaved: () => {},
+    }))
+  })
+  await act(async () => { foldButton('验收清单（可选）').props.onClick() })
+  await act(async () => { renderer!.root.findByProps({ 'aria-label': '清单模式' }).props.onChange({ target: { value: 'none' } }) })
+  await act(async () => { button('保存修改').props.onClick() })
+  assert.equal(updates[0].length, 5, 'the manifest patch rides on the same save')
+  assert.equal(updates[0][4], null)
+})
+
+test('改动清单：第五个参数是规范化前的草稿对象', async () => {
+  const updates: unknown[][] = []
+  api.updateGoal = async (...args: unknown[]) => { updates.push(args); return goal() }
+  await act(async () => {
+    renderer = create(React.createElement(GoalEditorDialog, {
+      goal: goal({ coverage_manifest: savedManifest }), onClose: () => {}, onSaved: () => {},
+    }))
+  })
+  await act(async () => { foldButton('验收清单（可选）').props.onClick() })
+  await act(async () => {
+    renderer!.root.findByProps({ value: 'goal-document@v1' }).props.onChange({ target: { value: 'goal-document@v2' } })
+  })
+  await act(async () => { button('保存修改').props.onClick() })
+  assert.equal(updates[0].length, 5)
+  const patch = updates[0][4] as Record<string, unknown>
+  assert.equal(patch.mode, 'all')
+  assert.equal(patch.source, 'goal-document@v2')
+  assert.deepEqual(patch.members, [{ key: '10.0.0.5|endpoint|/a', label: '接口 A' }])
+})
+
+test('紧凑行（没有 coverage_manifest）按 id 读完整行当基线', async () => {
+  const updates: unknown[][] = []
+  let goalsCalled = 0
+  api.updateGoal = async (...args: unknown[]) => { updates.push(args); return goal() }
+  api.goals = async () => { goalsCalled++; return [goal({ coverage_manifest: savedManifest })] }
+  await act(async () => {
+    renderer = create(React.createElement(GoalEditorDialog, {
+      goal: goal(), onClose: () => {}, onSaved: () => {},
+    }))
+  })
+  await act(async () => { foldButton('验收清单（可选）').props.onClick() })
+  assert.equal(goalsCalled, 1, 'one goals() read for the full row')
+  assert.ok(renderer!.root.findByProps({ value: 'goal-document@v1' }), 'the baseline manifest is loaded into the form')
+  await act(async () => { button('保存修改').props.onClick() })
+  assert.deepEqual(updates, [['g_1', '拿到域管', '从 VPN 入口开始', 7]], 'an untouched manifest stays omitted')
+})
+
+test('读不到当前清单：控件禁用、保存仍是四个参数（服务端沿用）', async () => {
+  const updates: unknown[][] = []
+  api.updateGoal = async (...args: unknown[]) => { updates.push(args); return goal() }
+  api.goals = async () => { throw new Error('goals unavailable') }
+  await act(async () => {
+    renderer = create(React.createElement(GoalEditorDialog, {
+      goal: goal(), onClose: () => {}, onSaved: () => {},
+    }))
+  })
+  await act(async () => { foldButton('验收清单（可选）').props.onClick() })
+  assert.ok(JSON.stringify(renderer!.toJSON()).includes('读不到当前清单'))
+  assert.equal(renderer!.root.findByProps({ 'aria-label': '清单模式' }).props.disabled, true)
+  await act(async () => { button('保存修改').props.onClick() })
+  assert.deepEqual(updates, [['g_1', '拿到域管', '从 VPN 入口开始', 7]])
 })

@@ -21,6 +21,10 @@ import {
   runMatchesFilter,
   secondsSince,
   stopActorLabel,
+  VULN_LABELS,
+  vulnLabelHints,
+  vulnLabelText,
+  vulnLabelVariant,
 } from '../src/lib/format.ts'
 import type { FrontierItem, Intent, Run } from '../src/lib/types.ts'
 
@@ -221,4 +225,36 @@ test('an unparseable timestamp falls back to unknown', () => {
   assert.equal(secondsSince('not-a-date', 1000), null)
   assert.equal(secondsSince(undefined, 1000), null)
   assert.equal(secondsSince('2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:00:05Z')), 5)
+})
+
+test('vuln labels preserve display order, Chinese texts, variants, hints, and pass unknown keys through', () => {
+  assert.deepEqual([...VULN_LABELS], [
+    'pending',
+    'in_progress',
+    'confirmed',
+    'resolved',
+    'fixed',
+    'false_positive',
+    'ignored',
+    'duplicate',
+    'risk_accepted',
+  ])
+  const expectedText: Record<string, string> = {
+    pending: '未处理',
+    in_progress: '处理中',
+    confirmed: '已确认',
+    resolved: '已处理',
+    fixed: '已修复',
+    false_positive: '误报',
+    ignored: '忽略',
+    duplicate: '重复',
+    risk_accepted: '风险接受',
+  }
+  for (const lbl of VULN_LABELS) {
+    assert.equal(vulnLabelText(lbl), expectedText[lbl])
+    assert.ok(vulnLabelVariant(lbl).length > 0)
+    assert.ok(vulnLabelHints[lbl].length > 0)
+  }
+  assert.equal(vulnLabelText('future_label'), 'future_label')
+  assert.equal(vulnLabelVariant('future_label'), 'outline')
 })

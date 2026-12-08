@@ -41,6 +41,7 @@ func TestVerifierReadAllowed(t *testing.T) {
 		// Only the project base is on the surface; instance and static paths are
 		// the operator's.
 		{http.MethodGet, "/api/facts", false},
+		{http.MethodGet, "/api/vulns", false},
 		{http.MethodGet, "/p/p1/static/index.js", false},
 	}
 	for _, c := range cases {

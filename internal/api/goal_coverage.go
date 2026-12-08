@@ -24,13 +24,21 @@ import (
 func (s *Server) setGoalCoverage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		model.GoalCoverage
-		OperatorMessageID string `json:"operator_message_id"`
+		// CoverageManifest is read only to refuse it: the manifest belongs to
+		// the goal definition (POST /api/goals/{id}/update), and silently
+		// dropping it here would make an editor believe a list was saved.
+		CoverageManifest  json.RawMessage `json:"coverage_manifest"`
+		OperatorMessageID string          `json:"operator_message_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
 	if _, _, ok := s.authorizeGoalDefinition(w, r, req.OperatorMessageID); !ok {
+		return
+	}
+	if len(req.CoverageManifest) > 0 {
+		writeErr(w, http.StatusBadRequest, "coverage_manifest 不在这里写：清单随目标定义保存，用 POST /api/goals/{id}/update 提交")
 		return
 	}
 	scope, err := store.NormalizeGoalCoverage(&req.GoalCoverage)

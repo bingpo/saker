@@ -173,7 +173,7 @@ func buildPrompt(db store.DB, in model.Intent, scope, pocDir, kbDir string, budg
 	} else {
 		b.WriteString("\n## 本轮可选摘要有界省略\n")
 		b.WriteString("上下文超限后的精简任务书：本轮不注入事实摘要、打法候选、跨意图简报、上一轮告警与笔记正文——它们都是索引/历史，不改变本轮指派。")
-		b.WriteString("事实按 ID 从 `GET /api/facts/<id>` 读取。可用的本轮输入清单列出完整的挂载事实目录，否则用 `GET /api/focus?intent=<id>` 的 `premises_query` 枚举挂载的事实。未列出或截断不表示不存在。\n")
+		b.WriteString("事实按 ID 从 `GET /api/facts/<id>` 读取。可用的本轮输入清单列出完整的挂载事实目录，否则用 `GET /api/focus?intent=<id>` 的 `premises_query` 枚举挂载的事实。未列出或截断不表示不存在：有 `has_more`/`next_cursor` 时只能说「本页未列出」；同一 `snapshot_version` 下该查询 `has_more=false` 且 `total=0`，才能说「该快照的该查询范围没有匹配记录」。不同查询、筛选或快照不能合并成一个否定结论。\n")
 	}
 	writeRecycling(&b)
 	writeSubtasks(&b)
@@ -1104,7 +1104,7 @@ func writeInputPointers(b *strings.Builder, graph, focus, optional bool) {
 	} else {
 		b.WriteString("本轮输入文件不可用。\n")
 	}
-	b.WriteString("完整的挂载事实可通过 `GET /api/focus?intent=<id>` 的 `premises_query` 枚举，事实按 ID 查 `GET /api/facts/<id>`。截断或未列出不表示不存在。\n")
+	b.WriteString("完整的挂载事实可通过 `GET /api/focus?intent=<id>` 的 `premises_query` 枚举，事实按 ID 查 `GET /api/facts/<id>`。截断或未列出不表示不存在：有 `has_more`/`next_cursor` 时只能说「本页未列出」；同一 `snapshot_version` 下该查询 `has_more=false` 且 `total=0`，才能说「该快照的该查询范围没有匹配记录」。不同查询、筛选或快照不能合并成一个否定结论。\n")
 	if optional && focus {
 		b.WriteString("冷层查询 `GET /api/focus?intent=<id>&layer=cold`。索引不等于完整账本。\n")
 	}
@@ -1289,7 +1289,8 @@ func writeHandoff(b *strings.Builder, eval string) {
 	b.WriteString("发现的事实写入账本：声明一条事实时带上本轮工具调用身份，共享事实实时可见，相关意图收到只带 ID 与版本的机械通知。用会话命令提交（身份、地址、令牌由环境提供，不要自己拼 curl 或填 session/turn/call）：\n")
 	b.WriteString("\"$SAKER_BIN\" declare <<'JSON'\n{\"kind\":\"vuln\",…}\nJSON\n")
 	b.WriteString("声明体：`{\"kind\":\"vuln|host|service|cred|loot|artifact|note|playbook\",\"declaration_id\":\"…\",\"observed_at\":\"…\",\"execution_context_ref\":\"…\",\"entity_ref\":\"host:10.0.0.5\",\"source_ref\":\"…\",\"title\":\"…\",\"summary\":\"…\",\"doc\":\"…\",\"severity\":\"critical\",\"tags\":[\"technique:rce\"],\"evidence\":[\"api-users.json\"],\"claim_form\":\"observation|generalization|hypothesis\",\"confidence\":\"observed|inferred\",\"proof\":\"dynamic|static\"}`\n")
-	b.WriteString("断言形态（可选，写了就进 claim）：`claim_form` 取 `observation`（一次见证，默认）/`generalization`（全称结论）/`hypothesis`（推断）。`generalization` 要列出枚举见证（多个不同条件的证据），否则渲染为「泛化（未枚举）」且不作为覆盖；不要把一次 403 写成「接口不可访问」。\n")
+	b.WriteString("断言形态（可选，写了就进 claim）：`claim_form` 取 `observation`（一次见证，默认）/`generalization`（全称结论）/`hypothesis`（推断）。`generalization` 要计入覆盖，这条事实自己得是一条只引用一份原件的结果事实，并且同一 selector 上还有另一个条件也有这样一条结果事实；否则不作为覆盖；不要把一次 403 写成「接口不可访问」。\n")
+	b.WriteString("覆盖与回执按『一条结果观察引用支持它的原件』归属：一条事实只引用一份原件时，该原件的条件就是这条结果的条件；一条事实引用多份原件时无法判断哪份原件支持哪个条件，条件级结果记为未知（不计已测），原件保留可查。跨条件的结论按条件拆成多条事实。\n")
 	// The structural additions (claim form, scope, evidence conditions) get
 	// their own line instead of being folded into the canonical example: the
 	// example above is a pinned contract (prompt_contract_test), and a form or

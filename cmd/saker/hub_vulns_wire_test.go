@@ -43,7 +43,7 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 
 	h := &hub{vulns: lib}
 	w := httptest.NewRecorder()
-	h.serveVulns(w, httptest.NewRequest(http.MethodGet, "/api/vulns", nil))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/vulns", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
@@ -99,5 +99,14 @@ func TestServeVulnsCarriesProofAndReview(t *testing.T) {
 	}
 	if _, ok := withdrawn["status"]; ok {
 		t.Fatalf("the wire still carries a removed status field: %s", withdrawn["status"])
+	}
+	for id, v := range bySource {
+		var label string
+		if err := json.Unmarshal(v["label"], &label); err != nil || label == "" {
+			t.Fatalf("%s label = %s, want non-empty string", id, v["label"])
+		}
+		if raw, ok := v["labeled_at"]; ok {
+			t.Fatalf("%s was never labelled, must omit labeled_at, got %s", id, raw)
+		}
 	}
 }

@@ -30,7 +30,7 @@ func TestGoalCoverageScopeAndBlindSpotsJSONRoundTrip(t *testing.T) {
 			Total:      2,
 			Covered:    1,
 			Untested:   1,
-			Full:       []ReceiptItem{{Key: "cell:admin-read", Fact: "f_1", Reason: "原件校验通过"}},
+			Full:       []ReceiptItem{{Key: "cell:admin-read", Fact: "f_1", Reason: "原件完整（摘要校验通过）"}},
 			BlindSpots: []ReceiptItem{{Key: "cell:admin-write", Title: "写接口未测", Reason: "本轮只读"}},
 		},
 	}
@@ -104,5 +104,68 @@ func TestClaimFormOrDefaultAndNormalize(t *testing.T) {
 	}
 	if got, reason := NormalizeClaimForm("guess"); reason == "" || got != "" {
 		t.Fatalf("unknown form was accepted: %q, %q", got, reason)
+	}
+}
+
+// The acceptance manifest and the nested manifest receipt are JSON round-trip
+// state like the rest of the goal row. A goal written before manifests existed
+// must marshal without the new keys, so an old reader sees exactly the old row.
+func TestGoalManifestAndReceiptJSONRoundTrip(t *testing.T) {
+	goal := Goal{
+		ID:        "g_manifest",
+		Statement: "覆盖 A、B、C 三个接口",
+		CoverageManifest: &CoverageManifest{
+			Revision: 2,
+			Mode:     CoverageModeAll,
+			Source:   "goal-document@v3",
+			Members: []CoverageMember{
+				{Key: "10.0.0.5|endpoint|/a", Label: "接口 A"},
+				{Key: "10.0.0.5|endpoint|/b", Condition: "auth=anonymous"},
+			},
+			Excluded: []CoverageExclusion{{Key: "10.0.0.5|endpoint|/b", Reason: "操作员豁免"}},
+		},
+		Coverage: &CoverageReceipt{
+			TotalKnown: true, Total: 2, Covered: 1, Untested: 1, ObservedCells: 2,
+			Manifest: &ManifestReceipt{
+				Mode: CoverageModeAll, Source: "goal-document@v3", Revision: 2,
+				Total: 2, Observed: 1, Missing: 0, Unattributed: 0, Excluded: 1,
+				Items: []ReceiptItem{{
+					Key: "10.0.0.5|endpoint|/a", Status: ReceiptObserved, Title: "接口 A",
+					Fact: "f_1", FactClaimVersion: 3, EvidenceIDs: []string{"e_1", "e_2"}, Reason: "有结果",
+				}},
+				Exclusions: []ReceiptItem{{Key: "10.0.0.5|endpoint|/b", Status: ReceiptExcluded, Reason: "操作员豁免"}},
+			},
+		},
+	}
+	raw, err := json.Marshal(goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		`"coverage_manifest"`, `"revision"`, `"members"`, `"excluded"`,
+		`"manifest"`, `"observed_cells"`, `"fact_claim_version"`, `"evidence_ids"`, `"status"`,
+	} {
+		if !strings.Contains(string(raw), key) {
+			t.Fatalf("marshalled goal lost %s: %s", key, raw)
+		}
+	}
+	var back Goal
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(goal, back) {
+		t.Fatalf("round trip changed the goal:\n%+v\n%+v", goal, back)
+	}
+
+	// A pre-manifest goal serializes without any of the new keys.
+	legacy := Goal{ID: "g_legacy", Statement: "旧目标"}
+	legacyRaw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"coverage_manifest", `"manifest"`, "observed_cells", "fact_claim_version"} {
+		if strings.Contains(string(legacyRaw), key) {
+			t.Fatalf("legacy goal JSON gained %q: %s", key, legacyRaw)
+		}
 	}
 }

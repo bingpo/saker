@@ -46,6 +46,8 @@ func TestSessionWriteAllowlistIsDefaultDeny(t *testing.T) {
 		{"PUT", "/p/p1/api/instructions/instruction_1", false},
 		{"DELETE", "/p/p1/api/playbooks/pb_1", false},
 		{"POST", "/p/p1/api/reports", false},
+		{"POST", "/p/p1/api/vulns/label", false},
+		{"POST", "/api/vulns/label", false},
 	} {
 		if got := sessionWriteAllowed(tc.method, tc.path); got != tc.want {
 			t.Errorf("sessionWriteAllowed(%s %s) = %v, want %v", tc.method, tc.path, got, tc.want)

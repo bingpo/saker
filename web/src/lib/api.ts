@@ -29,6 +29,7 @@ import type {
   FleetResponse,
   Goal,
   GoalCoverage,
+  CoverageManifest,
   GuardrailPending,
   GuardrailResolveResult,
   ImportResult,
@@ -83,6 +84,11 @@ import type {
   UsageBreakdown,
   VerifyPendingResult,
   VulnEntry,
+  VulnExportFormat,
+  VulnLabel,
+  VulnLabelResult,
+  VulnListPage,
+  VulnListParams,
   WorkersResponse,
 } from './types'
 
@@ -464,17 +470,25 @@ export const api = {
   importProject: (file: File) => upload<ProjectImportResult>('/api/projects/import', file),
 
   // The instance library. `total` is the whole library; `matched` is how many
-  // rows satisfy the current project/text filter (ignoring limit). The project
-  // page reads the same list with a fixed project. Additive, so an older server
-  // without `matched` still renders (see Vulns.tsx).
-  vulns: (params: { project?: string; q?: string; limit?: number } = {}) => {
-    const suffix = queryString({
-      project: params.project,
-      q: params.q,
-      limit: params.limit || undefined,
-    })
-    return get<{ vulns: VulnEntry[]; total: number; matched?: number }>(`/api/vulns${suffix}`)
-  },
+  // rows satisfy all active filters (the pagination total). `by_label` and
+  // `by_severity` are counted over the project+q scope only. The project page
+  // reads the same endpoint with a fixed project.
+  vulns: (params: VulnListParams = {}) =>
+    get<VulnListPage>(
+      `/api/vulns${queryString({
+        project: params.project,
+        q: params.q,
+        label: params.label,
+        severity: params.severity,
+        sort: params.sort,
+        page: params.page,
+        page_size: params.pageSize,
+      })}`,
+    ),
+  labelVulns: (ids: string[], label: VulnLabel) =>
+    post<VulnLabelResult>('/api/vulns/label', { ids, label }),
+  vulnExportURL: (params: Omit<VulnListParams, 'page' | 'pageSize'>, format: VulnExportFormat) =>
+    `/api/vulns/export${queryString({ ...params, format })}`,
   vulnEvidenceURL: (path: string) => `/api/vulns/evidence/${path.split('/').map(encodeURIComponent).join('/')}`,
   // Saving a library evidence copy is an explicit second request: the plain URL
   // answers inline (preview), this one asks the server for an attachment.
@@ -783,17 +797,23 @@ export const api = {
   goals: () => get<{ goals: Goal[] }>(`${pbase()}/api/goals`).then((r) => r.goals ?? []),
   // The statement is the `goal` document, so an edit must carry the revision it
   // read; without one the server answers 409 instead of overwriting a newer save.
-	updateGoal: (id: string, statement: string, start: string, revision: number) => post<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/update`, {statement,start,revision}),
+  // coverage_manifest is the three-state field: omit the key to keep the saved
+  // list, send null to clear it, send an object to replace it. The list's own
+  // revision is server-owned and never travels from here.
+	updateGoal: (id: string, statement: string, start: string, revision: number, coverageManifestPatch?: CoverageManifest | null) => post<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/update`, coverageManifestPatch === undefined ? {statement,start,revision} : {statement,start,revision,coverage_manifest:coverageManifestPatch}),
 	closeGoal: (id: string, reason: string) => post<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/close`, {reason}),
   // The declared acceptance surface is a plain recorded selection, so it is a
   // full replacement instead of a versioned document edit: an all-empty scope
-  // clears it back to "not declared". No goal revision travels with it.
+  // clears it back to "not declared". No goal revision travels with it, and no
+  // manifest field either — the acceptance list belongs to the goal definition
+  // (POST /api/goals/{id}/update), and this endpoint refuses the key.
   setGoalCoverage: (id: string, scope: GoalCoverage) =>
     put<Goal>(`${pbase()}/api/goals/${encodeURIComponent(id)}/coverage`, scope),
   // Operator-defined endpoint: 起点 (where we start) + 终点 (falsifiable end
-  // state). There is no quantified-criterion input any more.
-  createGoal: (statement: string, start: string) =>
-    post<Goal>(`${pbase()}/api/goals`, { statement, start }),
+  // state). There is no quantified-criterion input any more. An acceptance
+  // manifest rides on the create when given; undefined means no list.
+  createGoal: (statement: string, start: string, coverageManifest?: CoverageManifest) =>
+    post<Goal>(`${pbase()}/api/goals`, coverageManifest === undefined ? { statement, start } : { statement, start, coverage_manifest: coverageManifest }),
 
   state: () => get<Notebook>(`${pbase()}/api/state`),
   putState: (state: string, version: number) => put<{ saved: boolean; bytes: number; version: number; receipt: NoteRef; projection_warning?: string }>(`${pbase()}/api/state`, { state, version }),

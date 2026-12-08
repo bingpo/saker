@@ -921,8 +921,16 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveProjectItem(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/exports/"):
 		h.serveExport(w, r)
+	// Instance-level vulnerability library routes are operator-only: session
+	// tokens (commander or executor) get 404 at the auth gateway (reads via
+	// agentRouteHidden default-deny, writes absent from sessionWriteRoutes),
+	// pinned by agent_surface_test.go.
 	case r.URL.Path == "/api/vulns":
-		h.serveVulns(w, r)
+		h.vulns.ServeList(w, r)
+	case r.URL.Path == "/api/vulns/label":
+		h.vulns.ServeLabel(w, r)
+	case r.URL.Path == "/api/vulns/export":
+		h.vulns.ServeExport(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/vulns/evidence/"):
 		h.serveVulnEvidence(w, r)
 	case strings.HasPrefix(r.URL.Path, "/static/"):
@@ -2418,27 +2426,6 @@ func (h *hub) DrainAll(timeout time.Duration) int {
 	}
 	wg.Wait()
 	return canceled
-}
-
-func (h *hub) serveVulns(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 GET"})
-		return
-	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	project := r.URL.Query().Get("project")
-	q := r.URL.Query().Get("q")
-	list := h.vulns.List(project, q, limit)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"vulns": list,
-		// total is the whole library; matched is what the current filter hits,
-		// including rows beyond this page's limit.
-		"total":   h.vulns.Len(),
-		"matched": h.vulns.Count(project, q),
-	})
 }
 
 // serveVulnEvidence streams one evidence copy from the vulnerability library.

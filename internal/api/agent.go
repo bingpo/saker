@@ -747,13 +747,17 @@ type factView struct {
 	Title              string           `json:"title"`
 	Summary            string           `json:"summary,omitempty"`
 	DeclaredConfidence string           `json:"declared_confidence,omitempty"`
-	Origin             string           `json:"origin,omitempty"`
-	Proof              string           `json:"proof,omitempty"`
-	Withdrawn          bool             `json:"withdrawn"`
-	EvidenceIDs        []string         `json:"evidence_ids,omitempty"`
-	Tags               []string         `json:"tags,omitempty"`
-	Refs               []model.Ref      `json:"refs,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	// ClaimForm is the declared reach of the assertion (observation,
+	// generalization, hypothesis); the row states what was declared and never
+	// rewrites a legacy empty value into one of the named forms.
+	ClaimForm   string      `json:"claim_form,omitempty"`
+	Origin      string      `json:"origin,omitempty"`
+	Proof       string      `json:"proof,omitempty"`
+	Withdrawn   bool        `json:"withdrawn"`
+	EvidenceIDs []string    `json:"evidence_ids,omitempty"`
+	Tags        []string    `json:"tags,omitempty"`
+	Refs        []model.Ref `json:"refs,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
 }
 
 // factJSON is one ledger row as the HTTP read views show it: the stored fact
@@ -795,7 +799,7 @@ func toFactView(f model.Fact) factView {
 		AppliesTo: f.AppliesTo,
 		ID:        f.ID, IntentID: f.IntentID, Kind: f.Kind, Title: f.Title, SourceRunID: f.SourceRunID, DeclarationRef: f.DeclarationRef,
 		DeclarationID: f.DeclarationID, ClaimVersion: f.ClaimVersion, ObservedAt: f.ObservedAt, ContextRef: f.ExecutionContextRef,
-		Summary: f.Summary, DeclaredConfidence: f.DeclaredConfidence, Origin: f.Origin,
+		Summary: f.Summary, DeclaredConfidence: f.DeclaredConfidence, ClaimForm: f.ClaimForm, Origin: f.Origin,
 		Proof: f.Proof, Withdrawn: f.Withdrawn(), EvidenceIDs: f.EvidenceIDs,
 		Tags: f.Tags, Refs: f.Refs, CreatedAt: f.CreatedAt,
 	}

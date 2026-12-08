@@ -272,6 +272,7 @@ func TestSnapshotCarriesObservationConditions(t *testing.T) {
 			ID: "f_403", IntentID: "in_1", Kind: "vuln", Title: "匿名访问 /admin 被拒",
 			Summary: "GET /admin 返回 403", ObservedAt: &seen,
 			AppliesTo:   &model.FactScope{Kind: model.ScopeEndpoint, Value: "/admin"},
+			ClaimForm:   model.ClaimFormObservation,
 			EvidenceIDs: []string{"e_1", "e_2"},
 		}},
 		Evidence: []model.Evidence{
@@ -308,6 +309,14 @@ func TestSnapshotCarriesObservationConditions(t *testing.T) {
 	}
 	if f.ObservedAt == nil || !f.ObservedAt.Equal(seen) {
 		t.Fatalf("observed_at = %+v", f.ObservedAt)
+	}
+	// The declared claim form rides along on the snapshot row, so the report
+	// writer states the same assertion shape the ledger recorded.
+	if f.ClaimForm != model.ClaimFormObservation {
+		t.Fatalf("claim_form = %q, want the declared %q", f.ClaimForm, model.ClaimFormObservation)
+	}
+	if !strings.Contains(string(raw), `"claim_form"`) {
+		t.Fatalf("snapshot JSON lost the claim_form key: %s", raw)
 	}
 	c := f.EvidenceConditions[EvidenceDir+"/e_1-anon-403.txt"]
 	if c == nil || c.Auth != model.AuthAnonymous || c.Request == nil || c.Request.Path != "/admin" {

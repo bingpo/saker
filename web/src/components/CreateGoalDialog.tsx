@@ -14,6 +14,8 @@ import {
 } from '@cyber/ui'
 import { api } from '@/lib/api'
 import { GoalPresets } from './GoalPresets'
+import { GoalManifestSection } from './GoalManifestSection'
+import type { CoverageManifest } from '@/lib/types'
 
 /**
  * A goal is the endpoint the operator defines for the engagement; it is never
@@ -39,6 +41,12 @@ export function CreateGoalDialog({
   const [error, setError] = useState('')
   const [invalid, setInvalid] = useState(false)
   const statementRef = useRef<HTMLTextAreaElement>(null)
+  // The optional acceptance manifest rides on the create. The section reports
+  // its patch here: undefined ("not declared") or a manifest object; null
+  // cannot happen against a none baseline. A fresh section is mounted after a
+  // successful create so the next goal starts from "not declared" again.
+  const manifestPatchRef = useRef<CoverageManifest | null | undefined>(undefined)
+  const [manifestEpoch, setManifestEpoch] = useState(0)
 
   async function submit() {
     if (busy) return
@@ -55,9 +63,11 @@ export function CreateGoalDialog({
     setError('')
     setInvalid(false)
     try {
-      await api.createGoal(statement.trim(), start.trim())
+      await api.createGoal(statement.trim(), start.trim(), manifestPatchRef.current ?? undefined)
       setStatement('')
       setStart('')
+      manifestPatchRef.current = undefined
+      setManifestEpoch((epoch) => epoch + 1)
       onOpenChange(false)
       onCreated()
     } catch (e) {
@@ -118,6 +128,13 @@ export function CreateGoalDialog({
             )}
           </Field>
           {error && <div role="alert"><Callout tone="destructive">{error}</Callout></div>}
+          <GoalManifestSection
+            key={manifestEpoch}
+            goal={{ id: '', coverage_manifest: undefined }}
+            busy={busy}
+            create
+            onPatchChange={(patch) => { manifestPatchRef.current = patch }}
+          />
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>

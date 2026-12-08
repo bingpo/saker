@@ -1,10 +1,18 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Bug, Download, ExternalLink, Eye, Search, ShieldCheck, Waypoints } from 'lucide-react'
+import { Bug, ChevronDown, Download, ExternalLink, Eye, Search, ShieldCheck, Waypoints } from 'lucide-react'
 import {
   Badge,
+  badgeVariants,
   Button,
   Callout,
+  Checkbox,
   Chip,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
   EmptyState,
   Input,
   ScrollArea,
@@ -29,28 +37,25 @@ import { vulnEvidencePreviewFile, type PreviewFile } from '@/lib/evidence-previe
 import {
   fmtTime,
   oneLine,
-  severityBucket,
   severityDot,
   severityLabel,
   severityVariant,
   SEVERITY_TIERS,
   statusKind,
   statusLabel,
+  VULN_LABELS,
+  vulnLabelHints,
+  vulnLabelText,
+  vulnLabelVariant,
 } from '@/lib/format'
 import { useConsoleLocation, useDebounced, useLoad } from '@/lib/hooks'
 import { navigate } from '@/lib/navigation'
-import type { ProjectInfo, VulnEntry, VulnReview } from '@/lib/types'
+import type { ProjectInfo, VulnEntry, VulnExportFormat, VulnLabel, VulnReview } from '@/lib/types'
 
 /** Select sentinel: Radix forbids an empty value, "" means "no filter". */
 const ALL_PROJECTS = '__all'
-
-/**
- * Severity chips are a reading aid over the already-loaded page, not a second
- * query: the list endpoint already returns every row. There is no verification
- * status to filter on (a fact has no verdict state; independent reviews are
- * records), so the only state chip is withdrawal.
- */
-const UNLABELLED = 'unlabelled'
+const PAGE_SIZE_OPTIONS = [50, 100, 200, 500] as const
+const DEFAULT_PAGE_SIZE = 200
 
 /**
  * How long the page keeps refreshing after a review batch was queued. Reviews are
@@ -62,15 +67,57 @@ const BATCH_POLL_MS = 20_000
 const BATCH_POLL_LIMIT = 30
 
 /**
+ * Shared dropdown menu for choosing an operator classification label. Used in
+ * three places (row badge, batch bar, detail sheet). Selection closes the menu
+ * via Radix defaults and delegates the API call to `onPick`.
+ */
+export function LabelMenu({
+  value,
+  onPick,
+  children,
+  disabled,
+}: {
+  value: string
+  onPick: (label: VulnLabel) => void
+  children: ReactNode
+  disabled?: boolean
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild disabled={disabled}>
+        {children}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="z-[60]">
+        <DropdownMenuRadioGroup
+          aria-label="标签"
+          value={value}
+          onValueChange={(next) => onPick(next as VulnLabel)}
+        >
+          {VULN_LABELS.map((lbl) => (
+            <DropdownMenuRadioItem key={lbl} value={lbl} title={vulnLabelHints[lbl]}>
+              {vulnLabelText(lbl)}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/**
  * The vulnerability library has one backing store (`data/vulns`, D34) and two
  * readers:
  *
- * - `/g/?view=vulns` — the instance library, filterable by project. The filter
- *   lives in the URL (`?project=<id>`) so it is linkable.
+ * - `/g/?view=vulns` — the instance library, filterable by project. Filters
+ *   (project, label, severity, sort, page) live in the URL so views are linkable.
  * - `/p/<id>/?view=vulns` — the project page, which is the same library locked
  *   to that project. It is a filtered read, not a per-project copy: the library
  *   stays outside the project, so deleting the project leaves its entries in the
  *   global library as `orphaned`, visible only from the instance page.
+ *
+ * Filtering, facet counts (`by_label` / `by_severity`), sorting, and pagination
+ * all happen on the server. `label` is an operator-only classification: project
+ * agents cannot see it, and report generation does not read it.
  *
  * A row is a summary, not the whole conclusion. The list response already
  * carries the full doc (repro command, request/response packets), the evidence
@@ -89,31 +136,48 @@ export function Vulns({
   const locked = lockedProject !== ''
   const [q, setQ] = useState('')
   const query = useDebounced(q, 250)
-  const [severity, setSeverity] = useState('')
+  // Default stays 200 so `?vuln=<id>` deep links keep resolving on the first page.
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE)
+
   const location = useConsoleLocation()
   const params = new URLSearchParams(location.search)
   const project = params.get('project') ?? ''
   const scope = locked ? lockedProject : project
+  // label, severity, and sort are forwarded verbatim so invalid URL values
+  // surface as 400 from the server; page is parsed as a positive integer
+  // (falling back to 1) because pagination controls need a numeric page index.
+  const label = params.get('label') ?? ''
+  const severity = params.get('severity') ?? ''
+  const sort = params.get('sort') ?? ''
+  const rawPage = Number(params.get('page'))
+  const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1
+
   const list = useLoad(
-    () => api.vulns({ q: query, project: scope || undefined, limit: 200 }),
-    [query, scope],
+    () =>
+      api.vulns({
+        q: query || undefined,
+        project: scope || undefined,
+        label: label || undefined,
+        severity: severity || undefined,
+        sort: sort || undefined,
+        page,
+        pageSize,
+      }),
+    [query, scope, label, severity, sort, page, pageSize],
   )
   const rows = list.data?.vulns ?? []
   const total = list.data?.total ?? 0
   const matched = list.data?.matched ?? rows.length
-  // 已载入的只有这一页（limit 200，且受搜索/项目筛选限制），所以页内计数不能冒充全库，
-  // 也不能拿来判断「项目里还有没有该核验的」——批量复核是项目级的，见下面 verifyAll。
-  // Severity is the only reading aid over one loaded page; the server still owns
-  // the row order — nothing here re-sorts by level.
-  const level = (v: VulnEntry) => severityBucket(v.severity)
-  const visible = rows.filter(
-    (v) => !severity || (severity === UNLABELLED ? !level(v) : level(v) === severity),
-  )
-  const severityCount = (value: string) =>
-    rows.filter((v) => (value === UNLABELLED ? !level(v) : level(v) === value)).length
-  // No row carries a level yet (nothing declared one, or the field is not in this
-  // deployment): show no severity controls rather than four empty chips.
-  const labelled = rows.some((v) => Boolean(v.severity))
+  const byLabel = list.data?.by_label ?? {}
+  const bySeverity = list.data?.by_severity ?? {}
+  const pages = Math.max(1, Math.ceil(matched / pageSize))
+
+  // Show severity chips only when at least one entry in the current project+q
+  // scope carries a severity grade.
+  const severityScopeTotal = Object.values(bySeverity).reduce((sum, n) => sum + n, 0)
+  const hasSeverity = severityScopeTotal > (bySeverity.none ?? 0)
+  const labelScopeTotal = Object.values(byLabel).reduce((sum, n) => sum + n, 0)
+  const hasActiveFilters = Boolean(q || query || label || severity || sort)
 
   // 详情用库内 id 记录「打开的是哪一条」，再从最新的 rows 派生：批量/复核轮询刷新
   // 后，面板会自己换成新的复核结论，而不是停在打开那一刻的快照。
@@ -123,6 +187,12 @@ export function Vulns({
   // 证据副本点开走与「证据」页同一个预览面板：阅读不是下载，也不离开漏洞页。
   // 库内证据只有库内相对路径，没有 ledger 行，所以由路径构造预览来源。
   const [evidencePreview, setEvidencePreview] = useState<PreviewFile | null>(null)
+
+  // 批量选择与打标状态。
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
+  const [labelBusy, setLabelBusy] = useState(false)
+  const [labelNote, setLabelNote] = useState('')
+  const [labelError, setLabelError] = useState('')
 
   // 行内复核：点击只是排一次真实的复核 run（结论写成一条核验记录，不改事实），所以按 id
   // 记录请求在途/已接受；已接受的显示「已排队」。
@@ -134,21 +204,45 @@ export function Vulns({
   const [batchBusy, setBatchBusy] = useState(false)
   const [batchActive, setBatchActive] = useState(false)
 
-  // 复核的排队状态属于「当前选中的那个项目」：实例库切换项目筛选时，上一个项目的
-  // 「已排入 N 条」提示与轮询不能跟着搬到下一个项目（批量接口是项目作用域的，
-  // 提示留在页面上就等于说错了项目）。
+  /** 统一写 URL 参数：保留 view=vulns，空值删除、非空写入。 */
+  function writeParams(patch: Record<string, string>) {
+    const next = new URLSearchParams(window.location.search)
+    next.set('view', 'vulns')
+    for (const [k, v] of Object.entries(patch)) {
+      if (v) next.set(k, v)
+      else next.delete(k)
+    }
+    navigate(`${window.location.pathname}?${next.toString()}`, true)
+  }
+
+  // 复核与打标提示属于「当前选中的那个项目」：实例库切换项目筛选时，上一个项目的
+  // 提示与轮询不能跟着搬到下一个项目。
   useEffect(() => {
     setBatchNote('')
     setBatchActive(false)
     setVerifyRows({})
     setVerifyError('')
+    setLabelNote('')
+    setLabelError('')
   }, [scope])
 
+  // 筛选/搜索/翻页变化时清空已选集合，因为选中项可能已不在当前页。
+  useEffect(() => {
+    setCheckedIds(new Set())
+  }, [query, scope, label, severity, sort, page, pageSize])
+
+  // 只在「本次请求的响应」确实越界时才回第 1 页：不能直接拿 page > pages 判断，
+  // 否则浏览器后退/前进到 ?page=5 时会拿到上一份窄筛选的旧 list.data，在 page=5
+  // 还没发出请求前就把它清回第 1 页。用 page <= pages 而不是 matched === 0，
+  // 这样零命中且停在第 2 页以上时也会回到第 1 页，不会出现「第 3 / 1 页」。
+  useEffect(() => {
+    if (!list.data || list.data.page !== page || rows.length > 0 || page <= pages) return
+    writeParams({ page: '', vuln: '' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [list.data, page, rows.length, pages])
+
   // 批量/单条复核跑的是真实的复核 run，一跑就是几分钟；期间每 20 秒重拉一次列表，
-  // 让新的核验记录自己出现。**停轮判据不能看当前页**：这一页只有 200 条，而且被搜索与
-  // 项目筛选收窄过，「页里没有可核验行」并不等于「项目里没有可核验行」，用它会正好在筛选
-  // 藏掉可核验行时把刷新停掉。所以这里按时间封顶（30 × 20s = 10 分钟），到时停刷新并
-  // 明说「还在后台跑，点刷新看」，不假装已经排完。
+  // 让新的核验记录自己出现。按时间封顶（30 × 20s = 10 分钟），到时停刷新并明说。
   useEffect(() => {
     if (!batchActive) return
     let polls = 0
@@ -166,6 +260,44 @@ export function Vulns({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [batchActive, scope])
 
+  // 搜索或刷新把打开的那条筛出结果时，清掉 URL 里的 ?vuln= 指针。
+  useEffect(() => {
+    if (!selectedId || selected || !list.data) return
+    writeParams({ vuln: '' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, selected, list.data])
+
+  async function relabel(ids: string[], nextLabel: VulnLabel) {
+    if (labelBusy || ids.length === 0) return
+    setLabelBusy(true)
+    setLabelError('')
+    setLabelNote('')
+    try {
+      const res = await api.labelVulns(ids, nextLabel)
+      setCheckedIds(new Set())
+      list.reload()
+      const text = vulnLabelText(nextLabel)
+      setLabelNote(
+        res.changed === 0
+          ? `这 ${ids.length} 条本来就是「${text}」`
+          : `已将 ${res.changed} 条改为「${text}」`,
+      )
+    } catch (e) {
+      setLabelError(`改标签失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLabelBusy(false)
+    }
+  }
+
+  function toggleChecked(id: string, checked: boolean) {
+    setCheckedIds((cur) => {
+      const next = new Set(cur)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
   async function verifyRow(v: VulnEntry) {
     const id = v.id
     if (verifyRows[id] || !v.project_id) return
@@ -174,8 +306,6 @@ export function Vulns({
     try {
       await api.verifyFactInProject(v.project_id, v.source_id)
       setVerifyRows((cur) => ({ ...cur, [id]: 'queued' }))
-      // The verifier run appends a review record when it finishes; poll while it
-      // is outstanding instead of promising an immediate change.
       setBatchActive(true)
       list.reload()
     } catch (e) {
@@ -194,12 +324,10 @@ export function Vulns({
     setVerifyError('')
     setBatchNote('')
     try {
-      // `queued` is the project-level truth: everything the review policy admits,
-      // regardless of the search box and of how many rows this page loaded.
       const r = await api.verifyPendingFacts(scope)
       setBatchNote(
         r.queued > 0
-          ? `已排入 ${r.queued} 条复核（${r.skipped} 条已在复核中）：按项目整体排入，不受当前搜索与已载入条数限制`
+          ? `已排入 ${r.queued} 条复核（${r.skipped} 条已在复核中）：按项目整体排入，不受当前搜索与分页限制`
           : `没有排入新的复核（${r.skipped} 条已在复核中）`,
       )
       setBatchActive(r.queued > 0 || r.skipped > 0)
@@ -211,43 +339,52 @@ export function Vulns({
     }
   }
 
-  /** 详情是 URL 的一部分：?vuln=<库内 id> 可分享、可被无头验证直接打开。 */
-  function writeVulnParam(id: string) {
-    const params = new URLSearchParams(window.location.search)
-    // view 必须一起写：从全局 shell 刷新时才能落回漏洞库而不是态势页。
-    params.set('view', 'vulns')
-    if (id) params.set('vuln', id)
-    else params.delete('vuln')
-    navigate(`${window.location.pathname}?${params.toString()}`, true)
-  }
-
   function openVuln(v: VulnEntry) {
-    writeVulnParam(v.id)
+    writeParams({ vuln: v.id })
   }
 
   function closeVuln() {
-    writeVulnParam('')
+    writeParams({ vuln: '' })
   }
-
-  // 搜索或刷新把打开的那条筛出结果时，Sheet 会自己关掉，但 URL 里还记着一个
-  // 已经不存在的 id：复制出去的链接、刷新后的页面都会指向一条打不开的条目。
-  // 列表已经给出结果（list.data）且找不到该 id 时，指针一起清掉。
-  useEffect(() => {
-    if (!selectedId || selected || !list.data) return
-    closeVuln()
-    // closeVuln 只是写 URL 参数，不依赖本次渲染的其它状态。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, selected, list.data])
 
   function pickProject(next: string) {
     if (locked) return
-    // 换筛选后原来打开的那条可能不在结果里，指针不能留在 URL 上。
-    const params = new URLSearchParams(window.location.search)
-    params.set('view', 'vulns')
-    params.delete('vuln')
-    if (next) params.set('project', next)
-    else params.delete('project')
-    navigate(`${window.location.pathname}?${params.toString()}`, true)
+    writeParams({ project: next, page: '', vuln: '' })
+  }
+
+  function pickLabel(next: string) {
+    writeParams({ label: next, page: '', vuln: '' })
+  }
+
+  function pickSeverity(next: string) {
+    writeParams({ severity: next, page: '', vuln: '' })
+  }
+
+  function pickSort(next: string) {
+    writeParams({ sort: next === 'time' ? '' : next, page: '', vuln: '' })
+  }
+
+  function pickPageSize(next: number) {
+    setPageSize(next)
+    writeParams({ page: '', vuln: '' })
+  }
+
+  function goPage(next: number) {
+    const clamped = Math.max(1, Math.min(pages, next))
+    writeParams({ page: clamped <= 1 ? '' : String(clamped), vuln: '' })
+  }
+
+  function clearFilters() {
+    setQ('')
+    writeParams({ label: '', severity: '', sort: '', page: '', vuln: '' })
+  }
+
+  const exportParams = {
+    project: scope || undefined,
+    q: query || undefined,
+    label: label || undefined,
+    severity: severity || undefined,
+    sort: sort || undefined,
   }
 
   const subtitle = locked
@@ -272,7 +409,7 @@ export function Vulns({
                 variant="default"
                 onClick={() => void verifyAll()}
                 disabled={batchBusy}
-                title="把本项目所有未撤回结论排入核验——按项目整体，不受当前搜索与已载入条数限制；每条是一次真实的复核 run（消耗 token）"
+                title="把本项目所有未撤回结论排入核验——按项目整体，不受当前搜索与分页限制；每条是一次真实的复核 run（消耗 token）"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
                 {batchBusy ? '排队中…' : '一键核验'}
@@ -295,81 +432,189 @@ export function Vulns({
           <Button size="xs" variant="outline" className="ml-2" onClick={list.reload}>
             重试
           </Button>
+          {hasActiveFilters && (
+            <Button size="xs" variant="outline" className="ml-2" onClick={clearFilters}>
+              清除筛选
+            </Button>
+          )}
         </Callout>
       )}
       {batchNote && <Callout tone="info" className="mb-3">{batchNote}</Callout>}
       {verifyError && <Callout tone="destructive" className="mb-3">{verifyError}</Callout>}
+      {labelNote && <Callout tone="info" className="mb-3">{labelNote}</Callout>}
+      {labelError && <Callout tone="destructive" className="mb-3">{labelError}</Callout>}
 
-      {/* 筛选工具条：12px、控件 h-8，放不下就换行，绝不横向滚动。 */}
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative w-full min-w-[180px] sm:w-[240px]">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
-          <Input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索标题 / 摘要"
-            aria-label="搜索漏洞"
-            className="h-8 w-full pl-7 text-[12px]"
-            type="search"
-            inputMode="search"
-            enterKeyHint="search"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </div>
-        {!locked && (
-          <Select
-            value={project || ALL_PROJECTS}
-            onValueChange={(v) => pickProject(v === ALL_PROJECTS ? '' : v)}
-          >
-            <SelectTrigger className="h-8 w-[170px] text-[12px]" aria-label="按项目过滤">
-              <SelectValue placeholder="全部项目" />
+      {/* 筛选工具条：三行，每行 12px、控件 h-8，放不下就换行，绝不横向滚动。 */}
+      <div className="mb-3 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full min-w-[180px] sm:w-[240px]">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-3" />
+            <Input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜索标题 / 摘要"
+              aria-label="搜索漏洞"
+              className="h-8 w-full pl-7 text-[12px]"
+              type="search"
+              inputMode="search"
+              enterKeyHint="search"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+          {!locked && (
+            <Select
+              value={project || ALL_PROJECTS}
+              onValueChange={(v) => pickProject(v === ALL_PROJECTS ? '' : v)}
+            >
+              <SelectTrigger className="h-8 w-[170px] text-[12px]" aria-label="按项目过滤">
+                <SelectValue placeholder="全部项目" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_PROJECTS}>全部项目</SelectItem>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          <Select value={sort || 'time'} onValueChange={pickSort}>
+            <SelectTrigger className="h-8 w-[110px] text-[12px]" aria-label="排序方式">
+              <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL_PROJECTS}>全部项目</SelectItem>
-              {projects.map((p) => (
-                <SelectItem key={p.id} value={p.id}>
-                  {p.name}
+              <SelectItem value="time">按时间</SelectItem>
+              <SelectItem value="severity">按等级</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select value={String(pageSize)} onValueChange={(v) => pickPageSize(Number(v))}>
+            <SelectTrigger className="h-8 w-[108px] text-[12px]" aria-label="每页条数">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PAGE_SIZE_OPTIONS.map((n) => (
+                <SelectItem key={n} value={String(n)}>
+                  {n} / 页
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
-        )}
-        {labelled && (
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按等级过滤">
-            <span className="text-[11px] text-ink-3" title="等级 chip 的计数同样只统计已载入的这 N 条；行顺序由服务端决定，这里不重排">
-              等级 · 已载入 {rows.length} 条内
-            </span>
-            <Chip active={severity === ''} onClick={() => setSeverity('')}>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="sm" variant="outline" className="h-8 text-[12px]">
+                <Download className="h-3.5 w-3.5" />
+                导出
+                <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="z-[60]">
+              {(
+                [
+                  ['md', 'Markdown (.md)'],
+                  ['csv', 'CSV (.csv)'],
+                  ['json', 'JSON (.json)'],
+                ] as [VulnExportFormat, string][]
+              ).map(([fmt, text]) => (
+                <DropdownMenuItem key={fmt} asChild>
+                  <a href={api.vulnExportURL(exportParams, fmt)}>{text}</a>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <span role="status" aria-live="polite" className="saker-nums ml-auto font-mono text-[11px] text-ink-3">
+            第 {page} / {pages} 页 · 本页 {rows.length} 条 · 共 {matched} 条
+          </span>
+        </div>
+
+        {hasSeverity && (
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="按等级过滤"
+            title="计数为当前项目与搜索范围内的条数，不受标签或等级筛选影响"
+          >
+            <span className="text-[11px] text-ink-3">等级</span>
+            <Chip active={severity === ''} onClick={() => pickSeverity('')}>
               全部
+              <span className="saker-nums font-mono text-[11px] opacity-70">{severityScopeTotal}</span>
             </Chip>
             {SEVERITY_TIERS.map((tier) => (
               <Chip
                 key={tier}
                 active={severity === tier}
-                onClick={() => setSeverity(severity === tier ? '' : tier)}
-                title={`按等级筛选已加载的 ${rows.length} 条（不改服务端顺序）`}
+                onClick={() => pickSeverity(severity === tier ? '' : tier)}
+                title="计数为当前项目与搜索范围内的条数"
                 className="gap-1.5"
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${severityDot(tier)}`} />
                 {severityLabel(tier)}
-                <span className="saker-nums font-mono text-[11px] opacity-70">{severityCount(tier)}</span>
+                <span className="saker-nums font-mono text-[11px] opacity-70">{bySeverity[tier] ?? 0}</span>
               </Chip>
             ))}
             <Chip
-              active={severity === UNLABELLED}
-              onClick={() => setSeverity(severity === UNLABELLED ? '' : UNLABELLED)}
-              title="还没有等级的事实：不是低危，只是没被判定过"
+              active={severity === 'none'}
+              onClick={() => pickSeverity(severity === 'none' ? '' : 'none')}
+              title="还没有等级的事实：不是低危，只是没被判定过（计数为当前项目与搜索范围内）"
             >
               未标注
-              <span className="saker-nums font-mono text-[11px] opacity-70">{severityCount(UNLABELLED)}</span>
+              <span className="saker-nums font-mono text-[11px] opacity-70">{bySeverity.none ?? 0}</span>
             </Chip>
           </div>
         )}
-        <span role="status" aria-live="polite" className="saker-nums ml-auto font-mono text-[11px] text-ink-3">
-          显示 {visible.length} / {rows.length}
-        </span>
+
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="按标签过滤"
+          title="计数为当前项目与搜索范围内的条数，不受标签或等级筛选影响"
+        >
+          <span className="text-[11px] text-ink-3">标签</span>
+          <Chip active={label === ''} onClick={() => pickLabel('')}>
+            全部
+            <span className="saker-nums font-mono text-[11px] opacity-70">{labelScopeTotal}</span>
+          </Chip>
+          {VULN_LABELS.map((lbl) => (
+            <Chip
+              key={lbl}
+              active={label === lbl}
+              onClick={() => pickLabel(label === lbl ? '' : lbl)}
+              title={`${vulnLabelHints[lbl]}（计数为当前项目与搜索范围内）`}
+            >
+              {vulnLabelText(lbl)}
+              <span className="saker-nums font-mono text-[11px] opacity-70">{byLabel[lbl] ?? 0}</span>
+            </Chip>
+          ))}
+        </div>
       </div>
+
+      {checkedIds.size > 0 && (
+        <div
+          role="region"
+          aria-label="批量操作"
+          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-hairline bg-surface-2/60 px-3 py-2 text-[12px]"
+        >
+          <span className="saker-nums font-medium text-ink">已选 {checkedIds.size} 条</span>
+          <LabelMenu
+            value=""
+            disabled={labelBusy}
+            onPick={(next) => void relabel(Array.from(checkedIds), next)}
+          >
+            <Button size="sm" variant="outline" disabled={labelBusy} className="h-7 text-[12px]">
+              改标签
+              <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+            </Button>
+          </LabelMenu>
+          <Chip
+            active={rows.length > 0 && rows.every((r) => checkedIds.has(r.id))}
+            onClick={() => setCheckedIds(new Set(rows.map((r) => r.id)))}
+          >
+            全选本页
+          </Chip>
+          <Chip onClick={() => setCheckedIds(new Set())}>清除选择</Chip>
+        </div>
+      )}
 
       <Panel
         title="漏洞条目"
@@ -386,7 +631,7 @@ export function Vulns({
           </div>
         )}
 
-        {!list.loading && rows.length === 0 && (
+        {!list.loading && rows.length === 0 && !hasActiveFilters && (
           <EmptyState
             icon={Bug}
             title={
@@ -402,23 +647,23 @@ export function Vulns({
           />
         )}
 
-        {!list.loading && rows.length > 0 && visible.length === 0 && (
+        {!list.loading && rows.length === 0 && hasActiveFilters && (
           <EmptyState
             compact
             icon={Bug}
-            title="没有符合等级筛选的条目"
-            description="换一个等级，或清除筛选看全部条目。"
+            title="没有符合筛选的条目"
+            description="换一个标签或等级，或清除筛选看全部条目。"
             action={
-              <Button size="sm" variant="outline" onClick={() => setSeverity('')}>
+              <Button size="sm" variant="outline" onClick={clearFilters}>
                 清除筛选
               </Button>
             }
           />
         )}
 
-        {visible.length > 0 && (
+        {rows.length > 0 && (
           <ul role="list" className="divide-y divide-hairline" aria-label="漏洞条目">
-            {visible.map((v, index) => {
+            {rows.map((v, index) => {
               const active = v.id === selectedId
               return (
                 <li
@@ -433,6 +678,12 @@ export function Vulns({
                       : 'hover:bg-surface-2',
                   )}
                 >
+                  <Checkbox
+                    checked={checkedIds.has(v.id)}
+                    onCheckedChange={(checked) => toggleChecked(v.id, checked)}
+                    aria-label={`选择 ${v.title}`}
+                    className="mt-0.5"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <button
@@ -452,14 +703,29 @@ export function Vulns({
                         </Badge>
                       )}
                       {v.severity && (
-                        <Badge
-                          size="sm"
-                          variant={severityVariant(v.severity)}
-                          title="等级只用于筛读；列表顺序由服务端决定"
-                        >
+                        <Badge size="sm" variant={severityVariant(v.severity)}>
                           {severityLabel(v.severity)}
                         </Badge>
                       )}
+                      <LabelMenu
+                        value={v.label}
+                        disabled={labelBusy}
+                        onPick={(next) => void relabel([v.id], next)}
+                      >
+                        <button
+                          type="button"
+                          title="更改标签"
+                          onClick={(e) => e.stopPropagation()}
+                          aria-label={`${vulnLabelText(v.label)}，更改标签`}
+                          className={cn(
+                            badgeVariants({ variant: vulnLabelVariant(v.label), size: 'sm' }),
+                            'cursor-pointer gap-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                          )}
+                        >
+                          {vulnLabelText(v.label)}
+                          <ChevronDown className="h-3 w-3 opacity-70" />
+                        </button>
+                      </LabelMenu>
                       {v.review?.verdict === 'needs_evidence' && <ReviewChip review={v.review} />}
                       {v.orphaned && (
                         <Badge size="sm" variant="warning">
@@ -551,15 +817,43 @@ export function Vulns({
         )}
       </Panel>
 
+      {matched > 0 && (
+        <div className="mt-3 flex items-center justify-end gap-2 text-[12px]">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page <= 1}
+            onClick={() => goPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <span className="saker-nums font-mono text-[11px] text-ink-3">
+            第 {page} / {pages} 页
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={page >= pages}
+            onClick={() => goPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </div>
+      )}
+
       <VulnSheet
         vuln={selected}
         verifyState={selected ? verifyRows[selected.id] : undefined}
         verifyError={verifyError}
+        labelBusy={labelBusy}
         onOpenChange={(open) => {
           if (!open) closeVuln()
         }}
         onVerify={() => {
           if (selected) void verifyRow(selected)
+        }}
+        onRelabel={(next) => {
+          if (selected) void relabel([selected.id], next)
         }}
         onPreviewEvidence={(path) => setEvidencePreview(vulnEvidencePreviewFile(path))}
       />
@@ -602,15 +896,19 @@ function VulnSheet({
   vuln,
   verifyState,
   verifyError,
+  labelBusy,
   onOpenChange,
   onVerify,
+  onRelabel,
   onPreviewEvidence,
 }: {
   vuln: VulnEntry | null
   verifyState?: 'busy' | 'queued'
   verifyError: string
+  labelBusy: boolean
   onOpenChange: (open: boolean) => void
   onVerify: () => void
+  onRelabel: (label: VulnLabel) => void
   onPreviewEvidence: (path: string) => void
 }) {
   const review = vuln?.review
@@ -685,6 +983,31 @@ function VulnSheet({
                       title="事实上的展示标签（严重/高/中/低），与模板等级是两套；空表示还没判定过，不是低危。"
                     >
                       {vuln.severity ? severityLabel(vuln.severity) : '未标注'}
+                    </MetaItem>
+                    <MetaItem
+                      label="标签"
+                      title="操作员给漏洞库条目的分类，不是事实状态，项目内的 agent 读不到。"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <LabelMenu value={vuln.label} disabled={labelBusy} onPick={onRelabel}>
+                          <button
+                            type="button"
+                            aria-label={`${vulnLabelText(vuln.label)}，更改标签`}
+                            className={cn(
+                              badgeVariants({ variant: vulnLabelVariant(vuln.label), size: 'sm' }),
+                              'cursor-pointer gap-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                            )}
+                          >
+                            {vulnLabelText(vuln.label)}
+                            <ChevronDown className="h-3 w-3 opacity-70" />
+                          </button>
+                        </LabelMenu>
+                        {vuln.labeled_at && (
+                          <span className="saker-nums font-mono text-[11px] text-ink-3">
+                            标注于 {fmtTime(vuln.labeled_at)}
+                          </span>
+                        )}
+                      </div>
                     </MetaItem>
                     <MetaItem
                       label="证明方式"

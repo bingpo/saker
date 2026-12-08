@@ -1,172 +1,212 @@
+<div align="center">
+
 # Saker
 
-Saker 是围绕事实意图的多 agent 协同渗透测试平台：不设固定打法；侦察、验证与利用方式由模型按现场判断。
+**围绕证据账本驱动的多 Agent 自主渗透测试平台**
 
-> 当前为 0.x 版本。接口与账本格式仍可能变化。升级前请备份实例数据，并核对[账本兼容规则](docs/01-architecture.md#9-兼容与验证边界)。
+写清起点、终点与授权红线，由指挥官与多路执行者按现场自主推进；<br/>
+每条结论沿原始证据可回溯，全程支持会话交接、浏览器接管、工具审批与报告交付。
+
+Go 1.26+ · React · SQLite · AGPL-3.0
+
+[为什么用 Saker](#为什么用-saker) · [工作方式](#工作方式) · [界面一览](#界面一览) · [快速开始](#快速开始) · [架构与能力](#架构与能力) · [深入阅读](#深入阅读)
+
+</div>
+
+> **0.x 阶段说明**：当前仍处于 0.x 活跃演进期，接口与账本格式可能调整。升级前请备份 `data/` 并查阅[兼容与验证边界](docs/01-architecture.md#9-兼容与验证边界)。
+
+---
+
+## 为什么用 Saker
+
+传统自动化扫描依赖预编排流水线，目标架构稍有偏离便难以深入；而单会话对话式 Agent 在长链路对抗中容易上下文漂移、重复试错，甚至产出缺乏实证支撑的结论。
+
+Saker 围绕「可验证的渗透过程」重新设计平台内核：
+
+### 1. 证据驱动的同级决策，不预设固定剧本
+操作员只需用纯文本写清三份项目文档：**起点**（已知资产与入口）、**终点**（可判真假的验收标准）与**内置约束**（授权范围与红线）。**指挥官**与**执行者**作为同级决策模型协同作业——指挥官结合文档与账本规划可独立验收的意图，多路执行者在真实目标上并行开展侦察、验证与利用，同伴间直接通信共享发现，并可将新突破口自主登记与派发为下一步意图。未走通的死路同样携带原件落账，避免跨轮次重复试探。
+
+### 2. 账本即真值：版本化事实、原件溯源与覆盖回执
+每条结论以版本化**事实**写入项目 SQLite 账本，记录稳定 ID、断言形态（观察 / 泛化 / 推断）、作用域、条件向量与原始证据（请求响应、命令输出、截图等）。缺乏原始证据的判断只作**线索**留存，既不能作为目标验收依据，也不会混入最终报告。目标支持声明**覆盖范围**与**验收清单**，已测项、缺证项与覆盖盲区全程可量化核对；报告生成时逐条校验来源事实版本与证据完整性，每项结论均可沿引用直达原件。
+
+### 3. 面向长时实战的可恢复性与人工协同
+渗透测试往往跨越数小时乃至多轮中断。Saker 在控制面层内置看门狗对账与宿主会话接续，进程重启后自动收敛现场；模型上下文逼近上限时，借助版本化项目笔记与意图交接快照完成无损切换。面对 MFA、验证码或复杂鉴权流程，操作员可在「访问与交接」直接将已登录的浏览器会话（CDP）移交执行者并在用后收回；高危工具调用前可挂接 `JEV`、`LLM`、混合裁判或人工审批，在不牺牲自主推进效率的前提下守住操作边界。
+
+---
 
 ## 工作方式
 
-一次渗透测试由一个项目承载：操作员写清**起点**（已知信息与范围）、**终点**（验收标准）和**内置约束**（授权范围、禁止动作、时间窗口），之后不再把工作拆成固定步骤。指挥官每轮读到三份文档的原文；执行者拿到内置约束原文与本轮意图，起点与终点不进入执行者上下文。
-
-项目里只流动三种实体：
+项目内只流动三种核心实体：
 
 | 实体 | 含义 |
 | --- | --- |
-| **意图** | 可独立验收的一项工作；派发后才开始运行 |
-| **事实** | 带稳定 ID、断言版本与来源引用的结论 |
-| **线索** | 还需要进一步验证的观察或判断 |
-
-指挥官读取项目文档、账本与未决事项，登记下一批可独立验收的意图，并决定派发、改写、合并或停放；执行者在授权范围内调用宿主工具，把结果提交为事实与证据原件。新事实成为下一步意图的前提，于是形成「意图 → 运行 → 事实 → 新意图」的闭环。先打哪里、路径走多深，由模型按现场判断，平台不预设剧本。
-
-指挥官与执行者是同级决策模型：前者登记并派发意图，后者在授权范围内执行并提交事实与证据。看门狗负责存活检查、对账与重启恢复；操作员通过控制台监督现场并完成最终验收。
-
-## 功能特性
-
-工具链由 harness 宿主（Hub 与 scan）提供，可用工具取决于部署方式与授权范围：
-
-- 资产与攻击面侦察、指纹识别、服务与目录发现；
-- 漏洞验证与可利用性验证，PoC 在授权范围内执行；
-- 浏览器交互、终端命令、HTTP 流量捕获与观测；
-- 证据原件留存、结论记录与渗透测试报告交付。
-
-平台不设固定的攻击剧本：能力在分工与试错中沉淀，可复用走法回到账本；平台只负责让现场可见、保住证据、提供停手线，每条结论都能沿事实与证据引用回到原件。
-
-## 架构
+| **意图** | 一项可独立验收的工作；显式派发后才开始运行 |
+| **事实** | 带稳定 ID、断言版本与原始证据引用的结论 |
+| **线索** | 尚待进一步验证的观察、推断或死路记录 |
 
 ```mermaid
 flowchart LR
-    Operator["操作员"] --> Console["Web 控制台"]
-    Console -->|"HTTP API · SSE"| Server["Go 控制面"]
-    Server <-->|"项目状态与事实版本"| Ledger[("项目账本 · SQLite")]
-    Server <-->|"证据原件与会话材料"| Workspace[("项目工作区")]
-    Server <-->|"会话状态与运行事件"| Host["harness 宿主 · Hub / scan"]
+    Doc["起点 · 终点 · 内置约束"] --> Cmd["指挥官"]
+    Cmd -->|"登记 / 派发 / 改写 / 停放"| Intent["意图"]
+    Intent -->|"并发运行"| Exec["多路执行者 · harness"]
+    Exec -->|"自主登记 / 派发下一步"| Intent
+    Exec -->|"提交带原件的断言"| Fact["事实 & 证据账本"]
+    Fact -->|"成为下一步前提"| Cmd
+    Fact -->|"自动镜像"| Vuln["漏洞库"]
+    Fact -->|"快照校验"| Report["渗透测试报告"]
+    Op["操作员"] -.->|"图谱监督 · 对话 · 浏览器交接 · 工具审批"| Exec
+    Op -.->|"持续指令 · 复核 · 验收"| Cmd
 ```
 
-组件职责、授权边界与数据流向见[架构文档](docs/01-architecture.md)。账本事务、证据核验、通信记录和离线修复见[关键机制详解](docs/02-key-mechanisms.md)。
+指挥官每轮读取三份项目文档的原文、账本与未决事项；执行者仅读取内置约束原文与当前意图的验收标准。新落账的事实随即成为后续意图的挂载前提，形成 **意图 → 运行 → 事实 → 新意图** 的演进闭环。
 
-## 控制台
+### 一场测试的推进节奏
 
-控制台是操作员的操作面：项目、图谱、运行、通信、证据与报告都在同一个界面里；运行状态、用量、停止原因与待处理事项在项目状态中汇总。项目暂停后，派发与运行停止；因控制面重启而暂停的项目，在对账后自动恢复。
+1. **划定边界**：新建项目，写清起点、终点与内置约束（按需补充目标覆盖范围或验收清单）。
+2. **并行推进**：启动项目，指挥官与多路执行者自主开展侦察、验证与利用。
+3. **按需介入**：在图谱审视推进链路，在通信页发送定向消息或持续指令，需要登录态时移交浏览器，高危调用按策略审批。
+4. **归类与交付**：在漏洞库用处置标签筛选、批量归类并导出清单；按需发起独立核验；生成可溯源至原件的渗透测试报告，整个项目可导出为 `.sakerproj` 归档迁移。
 
-全局态势把运行时间线与时间窗内的失败记录放在同一区域，可从记录直接打开该次运行。桌面图谱选中意图或事实时，可以在详情里打开当前图谱中的前提、产出和引用；选中带证据的事实，可从详情顶部跳到原件列表。
+---
 
-| 需要查看的内容 | 控制台入口 |
+## 界面一览
+
+> 以下截图均由[离线验收脚本](scripts/acceptance/console-gallery.cjs)基于合成数据按统一尺寸（1440×900）生成，不含真实目标信息。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/console-graph.png" alt="事实意图图谱" width="100%" /><br/>
+      <sub><b>事实意图图谱</b> · 按跳展开多路意图、事实、漏洞与目标链路</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/console-overview.png" alt="项目概览" width="100%" /><br/>
+      <sub><b>项目概览</b> · 目标验收进度、阻塞原因与指挥官下发入口</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/console-runs.png" alt="运行记录与事件流" width="100%" /><br/>
+      <sub><b>运行监督</b> · 并发运行分组、事件流、用量与异常诊断</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/console-vulns.png" alt="漏洞库" width="100%" /><br/>
+      <sub><b>漏洞库</b> · 声明即入库、9 种处置标签筛选、批量改标与导出</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/console-reports.png" alt="渗透测试报告" width="100%" /><br/>
+      <sub><b>渗透测试报告</b> · 生成前预检、版本与原件校验及变更过期提示</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/console-fleet.png" alt="全局态势" width="100%" /><br/>
+      <sub><b>全局态势</b> · 跨项目运行时间线、节点健康与失败定位</sub>
+    </td>
+  </tr>
+</table>
+
+### 控制台入口速览
+
+| 需要查看 / 操作的内容 | 控制台入口 |
 | --- | --- |
-| 当前意图及关联的事实、证据 | 图谱 |
-| 意图的等待条件、关联事实和最近一次运行 | 状态 → 意图 |
-| 单次运行的事件、用量、会话及历次运行 | 运行 → 运行记录 |
-| 消息、处理结果与持续指令 | 通信 |
-| 原始证据和关联材料 | 证据 |
-| 渗透测试报告及交付状态 | 报告 |
+| 全局态势、多项目管理、世界知识、POC 库与全局设置 | 左侧全局控制台（态势 / 项目 / 世界知识 / POC 库 / 设置） |
+| 意图与事实的演进图谱、前提与产出关系 | 项目页 → **图谱** |
+| 目标验收进度、覆盖盲区与待派发意图 | 项目页 → **状态** |
+| 单次运行事件流、并发执行者与外部动作 | 项目页 → **运行** |
+| 定向消息、人工操作请求与持续指令 | 项目页 → **通信** |
+| 托管 / 外部 CDP 浏览器登录态移交 | 项目页 → **访问与交接** |
+| 漏洞分类标签与导出、原始证据、HTTP 流量与资产 | 项目页 → **证据**（页内「全局漏洞库」打开跨项目视图） |
+| 独立核验、报告生成、快照预览与下载 | 项目页 → **报告** |
 
-在概览点击「失败运行」可打开最近一次失败。概览指标、待办和运行事件流各自显示最近读取时间。报告预览用生成时的快照标注来源事实标题，并保留事实 ID、断言版本和证据文件链接。
+---
 
-## 界面
+## 快速开始
 
-截图由[离线验收脚本](scripts/acceptance/console-gallery.cjs)用合成数据生成，不含真实项目内容。
+### 环境要求
 
-**项目总览**：运行、待办与暂停原因一眼可见。
-
-![项目总览](docs/images/console-projects.png)
-
-**事实意图图谱**：意图、事实与证据在同一张图里，按目标与时间展开。
-
-![事实意图图谱](docs/images/console-graph.png)
-
-**项目状态**：目标、运行与待处理事项汇总在一页。
-
-![项目状态](docs/images/console-overview.png)
-
-**运行时间线**：跨项目查看项目活动、节点状态与时间线。
-
-![运行时间线](docs/images/console-fleet.png)
-
-**执行者监督**：每个意图的运行状态、最后事件与模型。
-
-![执行者监督](docs/images/console-runs.png)
-
-**报告**：汇总项目发现与证据，生成可下载报告，账本变更后标记为过期。
-
-![渗透测试报告](docs/images/console-reports.png)
-
-## 环境要求
-
-| 用途 | 依赖 |
-| --- | --- |
-| 构建 Go 控制面 | Go 1.26 或更高版本、Git |
-| 修改并重建 Web 控制台 | Node.js 24 或更高版本、pnpm |
-| 浏览控制台 | 现代浏览器 |
-
-仓库已包含 Go 构建所需的前端产物。只构建控制面时可直接执行下方对应平台的 Go 命令。完整实例还依赖单独构建的 harness Hub 和 scan。部署边界见[安全策略](SECURITY.md)。
-
-## 构建并启动
-
-控制面、harness Hub 和 scan 节点是三个可执行文件。**本仓库不附带 harness 二进制**，需要从独立的 `saker/fixes` fork 构建；只有发行版安装包才带现成的 `cyber-harness` / `cyber-scan`。从仓库根目录执行：
+- **Go 1.26+** 与 **Git**（仓库已内嵌编译好的前端产物，构建控制面不需要 Node.js）
+- 执行宿主（`cyber-harness` 与 `cyber-scan`）维护在独立的 `saker/fixes` fork，按下方步骤拉取并构建即可
 
 ### Linux / WSL
 
 ```bash
-# 1) 控制面
+# 1. 构建控制面
 go build -o bin/saker ./cmd/saker
 
-# 2) harness：clone 一次（已有 .build/harness-src 就跳过），再用脚本构建
+# 2. 获取并构建执行宿主（已有 .build/harness-src 时可跳过 clone）
 git clone --branch saker/fixes https://github.com/kksty/cyber-harness.git .build/harness-src
 HARNESS_DIR=.build/harness-src ./scripts/build-harness.sh
 
-# 3) 启动
+# 3. 启动（默认监听 127.0.0.1:8080，数据保存在 ./data）
 ./bin/saker --harness ./bin/cyber-harness --scan ./bin/cyber-scan --data ./data
 ```
 
 ### Windows PowerShell
 
 ```powershell
-# 1) 控制面
+# 1. 构建控制面
 go build -o .\bin\saker.exe .\cmd\saker
 
-# 2) harness：clone 一次（已有 .build\harness-src 就跳过），再用脚本构建
-git clone --branch saker/fixes https://github.com/kksty/cyber-harness.git .build/harness-src
+# 2. 获取并构建执行宿主（已有 .build\harness-src 时可跳过 clone）
+git clone --branch saker/fixes https://github.com/kksty/cyber-harness.git .build\harness-src
 .\scripts\build-harness.ps1 -HarnessDir .build\harness-src
 
-# 3) 启动
+# 3. 启动
 .\bin\saker.exe --harness .\bin\cyber-harness.exe --scan .\bin\cyber-scan.exe --data .\data
 ```
 
-两个脚本都把产物写到 `bin/cyber-harness(.exe)` 和 `bin/cyber-scan(.exe)`；已有源码时只跑第二步。`make harness` / `make run` 是 Linux 下的等价入口。
+> Linux 下也可用 `make harness` / `make run`。启动后访问 `http://127.0.0.1:8080`，使用 `<data>/console.token` 登录控制台。
 
-- `--harness`：cyber-harness Hub 可执行文件；省略时在 Saker 同目录及 PATH 查找 `cyber-harness`。
-- `--scan`：cyber-scan 节点可执行文件；省略时在 Hub 同目录及 PATH 查找 `cyber-scan`。
-- `--data`：实例目录，默认 `./data`；控制台令牌在 `<data>/console.token`。
-- `--addr`：控制面监听地址，默认 `127.0.0.1:8080`；本机 Hub 默认 `127.0.0.1:18766`。
-- 本机宿主未就绪时默认降级启动（控制台与 API 可用，不派发）；需要直接退出时加 `--require-host-ready`。
+<details>
+<summary>常用启动参数与健康检查</summary>
 
-### 验证
+| 参数 | 说明 |
+| --- | --- |
+| `--addr` | 控制面监听地址，默认 `127.0.0.1:8080` |
+| `--data` | 实例数据目录，默认 `./data`（含账本、证据、漏洞库与 `console.token`） |
+| `--harness` / `--scan` | `cyber-harness` Hub 与 `cyber-scan` 节点路径；省略时自动在同目录与 `PATH` 查找 |
+| `--host-addr` | 本机 Hub 监听地址，默认 `127.0.0.1:18766` |
+| `--console-token-file` | 从数据目录外的文件读取令牌，便于对执行者隔离令牌文件 |
+| `--max-runs` / `--max-workers` | 单项目 / 实例级并发运行上限 |
+| `--require-host-ready` | 本机宿主未就绪时直接退出（默认降级启动：控制台与 API 可用，不派发） |
+
+健康检查：
 
 ```bash
 ./bin/saker --version
-./bin/saker --help
 curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 ```
 
-Windows PowerShell：
+</details>
 
-```powershell
-.\bin\saker.exe --version
-.\bin\saker.exe --help
-(Invoke-WebRequest -Uri 'http://127.0.0.1:8080/healthz').StatusCode
+---
+
+## 架构与能力
+
+```mermaid
+flowchart LR
+    Operator["操作员"] --> Console["Web 控制台 · React"]
+    Console -->|"HTTP API · SSE"| Server["Go 控制面 · cmd/saker"]
+    Server <-->|"状态与事实版本"| Ledger[("项目账本 · SQLite")]
+    Server <-->|"原件与会话材料"| Workspace[("项目工作区")]
+    Server <-->|"跨项目漏洞镜像"| VulnLib[("实例漏洞库 · JSON")]
+    Server <-->|"会话与运行事件"| Host["harness 宿主 · Hub / scan"]
 ```
 
-控制台在 `http://127.0.0.1:8080`，用 `<data>/console.token` 登录。若实例更改了监听地址、端口或令牌文件，使用该实例的配置值。
+| 能力模块 | 实现要点 |
+| --- | --- |
+| **执行工具链** | 资产侦察、指纹与目录发现、漏洞与 PoC 验证、浏览器交互、终端命令、HTTP 流量捕获，由 harness Hub / scan 节点提供 |
+| **工具审批** | 支持 `none` / `jev` / `llm` / `hybrid` 策略与 `auto` / `safe` / `shadow` 模式，可在设置页直接配置并热重启本机宿主，详见[架构文档 §10](docs/01-architecture.md#10-工具审批) |
+| **可靠性与恢复** | 启动对账、静默超时提醒与取消、评估停手线、依赖级恢复限流；离线异常交接可用 `cmd/saker-repair` 幂等补写 |
+| **工具 API 网关** | 设置页统一配置上游地址、代理与凭据，离线校验后生效，凭据脱敏回显 |
+| **数据组织** | 默认实例目录 `data/` 集中存放项目账本、证据、`vulns/vulns.json` 与控制台令牌，便于整体备份与权限收紧 |
 
-## 使用流程
-
-1. **建立授权边界**。新建项目，写清起点、终点与内置约束。
-2. **让指挥官规划**。指挥官读取项目文档与账本，登记意图并派发；执行者开始第一轮。
-3. **在控制台监督**。沿图谱查看意图、事实与证据；在通信页处理消息与人工请求；必要时暂停项目、停止运行或处理工具审批。
-4. **复核与交付**。需要独立核验时由操作员发起并留下记录；在报告页发起报告并查看生成与交付状态；项目可导出为 `.sakerproj`。
+---
 
 ## 开发与检查
 
-修改前端后，在仓库根目录执行以下命令，再重新构建 Go 控制面。
+修改前端界面需要 **Node.js 24+** 与 **pnpm**，在仓库根目录重建嵌入产物后再构建 Go 控制面：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -175,26 +215,44 @@ pnpm test
 pnpm build
 ```
 
-仅修改 Markdown 时，可在仓库根目录运行 `node scripts/check-docs.mjs` 检查本地链接和标题锚点。完整开发检查见[贡献指南](CONTRIBUTING.md#开发环境与检查)。
+本地全量门禁（Go 构建 / vet / 测试、前端检查与嵌入产物新鲜度、文档链接校验、vendored 协议漂移检查与构建清单）：
 
-## 仓库结构
+```bash
+./scripts/gate.sh          # Linux / WSL / macOS（等价 make gate）
+pwsh -File scripts/gate.ps1 # Windows PowerShell
+```
 
-| 路径 | 内容 |
+仅修改 Markdown 时，运行 `node scripts/check-docs.mjs` 检查本地链接与标题锚点。完整流程见[贡献指南](CONTRIBUTING.md#开发环境与检查)。
+
+### 构建清单
+
+本地门禁生成 `.build/build-manifest.json`，记录源码及依赖版本、AOP/IOA 协议指纹、工具链与二进制摘要，用于核对构建产物来源，且不会写入任何 API key。也可通过 `make manifest` 单独生成。
+
+<details>
+<summary>仓库目录一览</summary>
+
+| 路径 | 说明 |
 | --- | --- |
-| `cmd/` | 控制面与维护工具入口 |
-| `internal/` | 服务端实现，包括 API、项目、账本、宿主、核验与报告 |
-| `web/` | 控制台源码及共享 UI 与主题包 |
-| `scripts/` | 构建、检查和维护脚本 |
-| `docs/` | 架构文档与关键机制详解 |
+| `cmd/` | 控制面（`saker`）、离线修复（`saker-repair`）、门禁（`saker-gate`）与辅助工具入口 |
+| `internal/` | 服务端核心实现：API、账本、覆盖投影、漏洞库、宿主桥接、独立核验与报告 |
+| `web/` | React + TypeScript 控制台源码及共享 UI / 主题包 |
+| `scripts/` | 宿主构建、本地门禁、数据竞争检测、协议同步与离线验收脚本 |
+| `docs/` | 架构文档、关键机制详解与合成界面截图 |
 
-默认实例目录 `data/` 保存项目账本、证据、运行材料及控制台令牌。备份与目录权限要求见[安全策略](SECURITY.md)。
+</details>
 
-## 构建清单
+---
 
-本地门禁生成 `.build/build-manifest.json`，记录源码及依赖版本、协议指纹、工具链和二进制摘要。清单可用于核对产物来源，且不会写入 API key。门禁与清单生成方式见[贡献指南](CONTRIBUTING.md#开发环境与检查)。
+## 深入阅读
 
-## 授权与安全
+- [核心架构文档](docs/01-architecture.md) — 系统边界、意图长链路、账本、漏洞库、覆盖与盲区、工具审批
+- [关键机制详解](docs/02-key-mechanisms.md) — SQLite 事务、证据归属、IOA 通信投影、会话交接与离线修复
+- [设计取向与协作底线](AGENTS.md) — 为什么平台不替模型做准入、不设静态剧本
+- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
-Saker 仅用于操作员拥有或已取得明确书面授权的渗透测试目标。未授权访问、越权测试及由此产生的后果不在本项目支持范围内。漏洞报告、部署要求与凭据处理见[安全策略](SECURITY.md)；开发环境、检查命令与提交约定见[贡献指南](CONTRIBUTING.md)和[协作约定](AGENTS.md)。
+---
 
-项目以 [AGPL-3.0](LICENSE) 发布。第三方内容的来源与许可见 [NOTICE](NOTICE)。
+## 授权边界与许可
+
+- **仅限授权测试**：Saker 只应用于你拥有或已取得明确书面授权的目标。未授权访问及越权测试不在本项目支持范围内；安全部署基线与威胁模型请务必阅读[安全策略](SECURITY.md)。
+- **开源许可**：本项目以 [AGPL-3.0](LICENSE) 发布；第三方组件与来源说明见 [NOTICE](NOTICE)。
