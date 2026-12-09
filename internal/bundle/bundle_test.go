@@ -214,3 +214,44 @@ func TestSafeName(t *testing.T) {
 		t.Fatalf("safeName kept = %q err = %v", got, err)
 	}
 }
+
+// An explicitly supplied ledger is part of the backup. Missing or malformed
+// input used to yield a success response for an incomplete or unusable ZIP.
+func TestExportRejectsUnreadableLedger(t *testing.T) {
+	root, ledger := seedCase(t)
+	out := filepath.Join(t.TempDir(), "case.zip")
+	for _, path := range []string{ledger + ".missing", root, ledger} {
+		if path == ledger {
+			if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := Export(root, path, out); err == nil {
+			t.Errorf("export accepted unusable ledger %s", path)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("export published an archive for %s: %v", path, err)
+		}
+	}
+}
+
+// Import publishes a new directory. Reusing a destination used to recursively
+// remove the prior import and any files the operator had added there.
+func TestImportPreservesExistingDestination(t *testing.T) {
+	root, ledger := seedCase(t)
+	out := filepath.Join(t.TempDir(), "case.zip")
+	if _, err := Export(root, ledger, out); err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	keep := filepath.Join(dest, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(out, dest); err == nil {
+		t.Error("import accepted existing destination")
+	}
+	if data, err := os.ReadFile(keep); err != nil || string(data) != "keep" {
+		t.Fatalf("existing data changed: %q, %v", data, err)
+	}
+}

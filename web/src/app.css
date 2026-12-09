@@ -12,31 +12,9 @@
 /* The component library is built for a class-based dark mode (ThemeProvider toggles `.dark`). */
 @custom-variant dark (&:where(.dark, .dark *));
 
-/*
- * Tokens.
- *
- * The console is a security operations surface: the dark theme is the product
- * face, the light theme is a print-daylight fallback. Values are complete
- * colours (not HSL triplets) because Tailwind v4 emits `var(--x)` into the
- * utility, so the variable has to be a valid colour on its own.
- *
- * Colour budget (60-30-10):
- *   60%  canvas            --background  (near-black, blue-cold)
- *   30%  containers/surfaces --card / --surface-1..3 + hairlines
- *   10%  brand accent      --primary (vermillion), CTA + active marker only
- * Semantic colours (success/warning/caution/info/review/ai) are verdicts, never
- * decoration; they only appear as small tints + 1px borders. `review` (teal) is
- * the one non-verdict in the set: it means "an independent check is still
- * running", and it is deliberately not the blue gate/info hue. `stopped` (rose)
- * is the other: an intent held by an explicit stop is not a failed attempt, so
- * it gets its own hue instead of borrowing `ai`.
- *
- * Text has four ink levels instead of one grey: --ink-1 (foreground),
- * --ink-2 (secondary copy), --ink-3 (captions/eyebrows), --ink-disabled.
- * Hierarchy comes from ink + weight + size, never from a single muted grey.
- */
+/* Shared console colors and semantic status tokens. */
 :root {
-  --radius: 0.5rem;
+  --radius: 0.625rem;
 
   --background: #f4f5f7;
   --foreground: #14161b;
@@ -84,6 +62,7 @@
   --caution: #b3520c;
   --caution-foreground: #ffffff;
   --info: #1f5fbf;
+  --graph-message: #236594;
   --info-foreground: #ffffff;
   --review: #0f766e;
   --review-foreground: #ffffff;
@@ -141,6 +120,7 @@
   --caution: #f0883e;
   --caution-foreground: #1a0b00;
   --info: #6cb6ff;
+  --graph-message: #a6ddff;
   --info-foreground: #03101d;
   --review: #2dd4bf;
   --review-foreground: #03110f;
@@ -219,9 +199,9 @@
   --text-eyebrow: 11px;
   --text-eyebrow--line-height: 16px;
   --text-eyebrow--letter-spacing: 0.08em;
-  --text-caption: 12px;
+  --text-caption: 13px;
   --text-caption--line-height: 18px;
-  --text-ui: 13px;
+  --text-ui: 14px;
   --text-ui--line-height: 20px;
   --text-body: 14px;
   --text-body--line-height: 22px;
@@ -360,20 +340,21 @@
   /* ---------------------------------------------------------------- chrome */
 
   .saker-rail {
-    background: var(--surface-1);
+    background: linear-gradient(162deg, color-mix(in oklab, var(--primary) 5%, var(--surface-1)), var(--surface-1) 15rem);
   }
 
   .saker-rail-brand {
-    background: radial-gradient(ellipse at top left, color-mix(in oklab, var(--primary) 11%, transparent), transparent 74%);
+    border-block-end: 1px solid var(--hairline);
   }
 
   .saker-nav-item[aria-current="page"] {
-    background: color-mix(in oklab, var(--primary) 9%, var(--surface-2));
+    background: color-mix(in oklab, var(--primary) 12%, var(--surface-1));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--primary) 21%, transparent);
   }
 
   .saker-nav-item[aria-current="page"]::before {
     position: absolute;
-    inset-block: 25%;
+    inset-block: 33%;
     inset-inline-start: 0;
     width: 3px;
     border-radius: 3px;
@@ -382,14 +363,17 @@
   }
 
   .saker-page-header {
-    background: linear-gradient(115deg, color-mix(in oklab, var(--primary) 6%, var(--card)), var(--card) 48%);
+    background: var(--card);
   }
 
+  .saker-page-title {
+    font-size: clamp(1.25rem, 1.05rem + 0.45vi, 1.65rem);
+    line-height: 1.25;
+  }
 
-  /* The one card recipe: hairline border on a card tint, no stacked shadows. */
   .saker-panel {
     background: var(--card);
-    border: 1px solid color-mix(in oklab, var(--border) 63%, var(--hairline));
+    border: 1px solid var(--border);
     box-shadow: 0 1px 2px rgb(15 23 42 / 0.07);
   }
 
@@ -400,7 +384,7 @@
   .saker-panel-header {
     border-start-start-radius: inherit;
     border-start-end-radius: inherit;
-    background: color-mix(in oklab, var(--surface-2) 42%, var(--card));
+    background: color-mix(in oklab, var(--surface-2) 45%, var(--card));
   }
 
   .saker-conversation [aria-label="对话记录"],
@@ -450,23 +434,85 @@
     background: linear-gradient(155deg, color-mix(in oklab, var(--surface-2) 46%, var(--card)), var(--card) 72%);
   }
 
-  @media (width < 40rem) {
-    .saker-fleet-metrics > * {
-      grid-column: span 2;
+  .saker-fleet-dashboard {
+    container: fleet / inline-size;
+  }
+
+  .saker-fleet-metrics {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .saker-fleet-metrics > * {
+    grid-column: span 2;
+    padding: clamp(0.6rem, 1.45cqi, 1.05rem);
+  }
+
+  .saker-fleet-metrics > :nth-child(n + 4) {
+    grid-column: span 3;
+  }
+
+  .saker-fleet-metrics > * > .saker-nums {
+    font-size: clamp(1.55rem, 3.25cqi, 2.6rem);
+    overflow-wrap: anywhere;
+  }
+
+  .saker-fleet-metrics .saker-metric-spotlight {
+    border-color: color-mix(in oklab, var(--primary) 45%, var(--border));
+    background:
+      repeating-radial-gradient(circle at 100% 95%, transparent 0 13px, color-mix(in oklab, var(--primary) 13%, transparent) 14px, transparent 15px 23px),
+      linear-gradient(145deg, color-mix(in oklab, var(--primary) 12%, var(--card)), var(--card));
+  }
+
+  .saker-fleet-filters {
+    background: var(--surface-1);
+  }
+
+  .saker-snapshot {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+
+  .saker-snapshot::before {
+    content: '';
+    inline-size: 0.45rem;
+    block-size: 0.45rem;
+    border-radius: 50%;
+    background: var(--success);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--success) 15%, transparent);
+  }
+
+  .saker-snapshot[data-error="true"]::before {
+    background: var(--destructive);
+    box-shadow: none;
+  }
+
+  @container fleet (inline-size >= 40rem) {
+    .saker-fleet-metrics {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
     }
 
+    .saker-fleet-metrics > *,
     .saker-fleet-metrics > :nth-child(n + 4) {
-      grid-column: span 3;
+      grid-column: auto;
+    }
+  }
+
+  @container fleet (inline-size >= 53rem) {
+    .saker-fleet-timeline-layout {
+      grid-template-columns: minmax(0, 3fr) minmax(14rem, 1fr);
     }
   }
 
   .saker-project-card {
-    background: linear-gradient(155deg, color-mix(in oklab, var(--surface-2) 59%, var(--card)), var(--card) 78%);
+    background: linear-gradient(155deg, color-mix(in oklab, var(--primary) 5%, var(--card)), var(--card) 60%);
   }
 
   .saker-project-card:hover,
   .saker-project-card:focus-within {
-    border-color: color-mix(in oklab, var(--ink-3) 46%, var(--border));
+    border-color: color-mix(in oklab, var(--primary) 62%, var(--border));
   }
 
   .saker-project-emblem {
@@ -527,10 +573,20 @@
 
   /* Secondary explanatory line under a title. */
   .saker-subtitle {
-    font-size: 12.5px;
-    line-height: 19px;
+    font-size: 13px;
+    line-height: 1.55;
     color: var(--ink-2);
     overflow-wrap: anywhere;
+  }
+
+  .saker-reading-copy {
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .saker-document-text {
+    max-inline-size: 76ch;
+    line-height: 1.75;
   }
 
   @media (width >= 64rem) {
@@ -1081,4 +1137,137 @@
 .saker-graph-stage.has-path .saker-graph-filter,
 .saker-graph-stage.has-path .saker-graph-stack {
   display: none;
+}
+
+
+.saker-fleet-cell-label {
+  display: none;
+}
+
+.saker-fleet-projects tbody > tr + tr > * {
+  border-block-start: 1px solid var(--hairline);
+}
+
+@container (inline-size < 42rem) {
+  .saker-fleet-projects :is(table, tbody) {
+    display: block;
+  }
+
+  .saker-fleet-projects thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .saker-fleet-projects tbody > tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 0.25rem;
+    padding-block: 0.65rem;
+  }
+
+  .saker-fleet-projects tbody > tr + tr {
+    border-block-start: 1px solid var(--border);
+  }
+
+  .saker-fleet-projects tbody > tr + tr > * {
+    border-block-start: 0;
+  }
+
+  .saker-fleet-projects th[scope="row"] {
+    grid-column: 1 / -1;
+    background: var(--surface-2);
+  }
+
+  .saker-fleet-projects td {
+    min-inline-size: 0;
+    padding-block: 0.4rem;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  .saker-fleet-cell-label {
+    display: block;
+    margin-block-end: 0.25rem;
+    color: var(--ink-3);
+    font-size: 0.6875rem;
+    line-height: 1rem;
+  }
+}
+
+.saker-dashboard-header {
+  padding-block: clamp(1rem, 2.1vi, 1.85rem);
+  background: linear-gradient(108deg, color-mix(in oklab, var(--primary) 8%, var(--card)), var(--card) 58%);
+}
+
+.saker-dashboard-header h1 {
+  font-size: clamp(1.55rem, 2.15vi, 2.15rem);
+  line-height: 1.15;
+  font-weight: 700;
+}
+
+.saker-dashboard-header .saker-page-context {
+  flex-basis: 100%;
+  max-width: none;
+  color: var(--primary);
+}
+
+.saker-dashboard-header .saker-page-separator {
+  display: none;
+}
+.saker-dashboard-header .saker-subtitle {
+  margin-block-start: 0.5rem;
+}
+
+.saker-evidence-list {
+  container: evidence / inline-size;
+  --evidence-columns: minmax(14rem, 3fr) minmax(5rem, 1fr) 4.25rem minmax(7rem, 1fr) 6rem 2.25rem;
+}
+
+.saker-evidence-list[data-facts="true"] {
+  --evidence-columns: minmax(13rem, 3fr) minmax(5rem, 1fr) 4.25rem minmax(7rem, 1fr) minmax(5rem, 1fr) 6rem 2.25rem;
+}
+
+.saker-evidence-head {
+  display: none;
+}
+
+@container evidence (inline-size < 54rem) {
+  .saker-evidence-row {
+    grid-template-columns: minmax(0, 1fr) auto 2.25rem;
+  }
+
+  .saker-evidence-file {
+    grid-column: 1 / 3;
+  }
+
+  .saker-evidence-download {
+    grid-area: 1 / 3;
+  }
+
+  .saker-evidence-origin,
+  .saker-evidence-facts,
+  .saker-evidence-time {
+    grid-column: 1 / -1;
+  }
+}
+
+@container evidence (inline-size >= 54rem) {
+  .saker-evidence-row {
+    grid-template-columns: var(--evidence-columns);
+  }
+
+  .saker-evidence-head {
+    display: grid;
+  }
+
+  .saker-evidence-fact-label {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }

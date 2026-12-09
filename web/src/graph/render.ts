@@ -19,6 +19,7 @@
 import type { GraphEdge, GraphNode, IntentOrigin } from './model.ts'
 import { edgeKindLabel } from './model.ts'
 import { revealedIn } from './timeline.ts'
+import { MESSAGE_PULSE_MS, type MessagePulse } from './message-pulses.ts'
 import { DEFAULT_GRAPH_PALETTE, type GraphPalette } from './palette.ts'
 
 export { CANVAS } from './palette.ts'
@@ -105,6 +106,7 @@ export interface PaintOptions {
   layered: boolean
   /** False honours `prefers-reduced-motion`: no comets, pulses or ripples. */
   motion: boolean
+  messagePulses?: readonly MessagePulse[]
   /** Node id → performance.now() when it first appeared (scale-in + ripple). */
   appear: Map<string, number>
   /** Depth columns, computed by the layered simulation. */
@@ -949,6 +951,77 @@ function nodeRing(ctx: CanvasRenderingContext2D, n: GraphNode, layered: boolean,
   roundRect(ctx, n.x - n.w - pad, n.y - n.h - pad, 2 * n.w + 2 * pad, 2 * n.h + 2 * pad, 9)
 }
 
+function paintMessagePulses(o: PaintOptions, vp: Viewport, shapes: boolean, color: string) {
+  const { ctx, cam, time, motion, byId } = o
+  const pixel = 1 / cam.k
+  const ring = (node: GraphNode, distance: number, alpha: number) => {
+    if (shapes) nodeRing(ctx, node, o.layered, distance * pixel)
+    else {
+      ctx.beginPath()
+      ctx.arc(node.x, node.y, dotRadius(node, cam.k) + distance * pixel, 0, TAU)
+    }
+    ctx.globalAlpha = alpha
+    ctx.stroke()
+  }
+  ctx.save()
+  ctx.setLineDash([])
+  ctx.strokeStyle = color
+  ctx.fillStyle = color
+  ctx.lineCap = 'round'
+  ctx.lineWidth = 1.65 * pixel
+  for (const pulse of o.messagePulses ?? []) {
+    const progress = (time - pulse.startedAt) / MESSAGE_PULSE_MS
+    if (progress < 0 || progress >= 1) continue
+    const source = byId.get(pulse.from)
+    const target = byId.get(pulse.to)
+    if (!source || !target || (!isNodeVisible(source, vp) && !isNodeVisible(target, vp))) continue
+    if (!motion) {
+      ring(source, 5, 0.85)
+      ring(target, 5, 0.85)
+      continue
+    }
+    if (progress < 0.36) ring(source, 4 + 11 * progress, 0.9 * (1 - progress / 0.36))
+    if (progress >= 0.56) {
+      const landed = (progress - 0.56) / 0.44
+      ring(target, 4 + 15 * landed, 0.95 * (1 - landed))
+    }
+    if (progress > 0.76) continue
+
+    const travel = Math.min(1, progress / 0.65)
+    const sourceWidth = (shapes ? halfExtentX(source, o.layered) : dotRadius(source, cam.k)) + 4 * pixel
+    const targetWidth = (shapes ? halfExtentX(target, o.layered) : dotRadius(target, cam.k)) + 4 * pixel
+    const across = Math.abs(target.x - source.x) > sourceWidth + targetWidth
+    // Use the open side of stacked pills so the light travels outside the
+    // labels and remains visible even when the nodes are in the same column.
+    const roomOnRight = Math.max(source.x + sourceWidth, target.x + targetWidth) + 32 * pixel < vp.x1
+    const side = across ? Math.sign(target.x - source.x) : (roomOnRight ? 1 : -1)
+    const sx = source.x + side * sourceWidth
+    const tx = target.x + (across ? -side : side) * targetWidth
+    const dx = tx - sx
+    const dy = target.y - source.y
+    const bend = across
+      ? Math.min(0.24, 54 * pixel / Math.max(1, Math.hypot(dx, dy)))
+      : -side * Math.sign(dy) * Math.min(0.5, 32 * pixel / Math.max(1, Math.abs(dy)))
+    const point = (t: number) => ({
+      x: sx + dx * t - dy * bend * 4 * t * (1 - t),
+      y: source.y + dy * t + dx * bend * 4 * t * (1 - t),
+    })
+    const tailT = Math.max(0, travel - 0.21)
+    const tail = point(tailT)
+    const middle = point((tailT + travel) / 2)
+    const head = point(travel)
+    ctx.globalAlpha = 0.62 * Math.min(1, (0.76 - progress) / 0.11)
+    ctx.beginPath()
+    ctx.moveTo(tail.x, tail.y)
+    ctx.quadraticCurveTo(2 * middle.x - (tail.x + head.x) / 2, 2 * middle.y - (tail.y + head.y) / 2, head.x, head.y)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(head.x, head.y, 2.6 * pixel, 0, TAU)
+    ctx.fill()
+  }
+  ctx.restore()
+}
+
 /** Trace one curve into the current path; the caller strokes it. */
 function traceCurve(ctx: CanvasRenderingContext2D, c: EdgeCurve, dx = 0, dy = 0): void {
   ctx.beginPath()
@@ -1294,6 +1367,7 @@ export function paint(o: PaintOptions) {
     const kind = e.kind
     const isSel = e.id === o.selected
     const isHover = e.id === o.hovered
+    const directlyConnected = o.selected === s.id || o.selected === t.id
     const curve = cachedEdgeCurve(curveCache, e, s, t, o.layered, reuse)
     if (!curveInViewport(curve, vp)) continue
 
@@ -1316,7 +1390,7 @@ export function paint(o: PaintOptions) {
       // Dot-level zoom: one straight line, no curve, dashes, arrows or comets.
       ctx.globalAlpha = alpha
       ctx.strokeStyle = edgeStyle(e, palette).color
-      ctx.lineWidth = (isSel || isHover ? 2.4 : 1.3) / Math.max(cam.k, 0.5)
+      ctx.lineWidth = (isSel || isHover || directlyConnected ? 2.4 : 1.3) / Math.max(cam.k, 0.5)
       ctx.setLineDash([])
       ctx.lineDashOffset = 0
       ctx.beginPath()
@@ -1331,9 +1405,9 @@ export function paint(o: PaintOptions) {
     // 而不是给 798 条边各画一遍光（那会直接吃掉每帧预算）。
     if (emphasized) {
       ctx.save()
-      ctx.globalAlpha = alpha * 0.13
+      ctx.globalAlpha = alpha * (directlyConnected ? 0.24 : 0.13)
       ctx.strokeStyle = style.color
-      ctx.lineWidth = (isSel || isHover ? 9 : 5.5) / Math.max(cam.k, 0.4)
+      ctx.lineWidth = (isSel || isHover || directlyConnected ? 9 : 5.5) / Math.max(cam.k, 0.4)
       ctx.setLineDash([])
       traceCurve(ctx, curve)
       ctx.stroke()
@@ -1363,6 +1437,7 @@ export function paint(o: PaintOptions) {
       ctx.lineWidth = Math.max(ctx.lineWidth, 3.2 / Math.max(cam.k, 0.5))
       ctx.globalAlpha = Math.max(ctx.globalAlpha, alpha * 0.95)
     }
+    if (directlyConnected) ctx.lineWidth = Math.max(ctx.lineWidth, 2.5 / Math.max(cam.k, 0.5))
     // Chain edges get a dark separation stroke first: where a dozen faint
     // relations cross, the halo clears a little gutter underneath the structural
     // line so the chain stays readable without making every relation loud.
@@ -2003,6 +2078,10 @@ export function paint(o: PaintOptions) {
     // nor a hover sweep can hide it.
     if (isSel) {
       nodeRing(ctx, n, o.layered, screenPad(cam.k, 4.5))
+      ctx.strokeStyle = colors.primary
+      ctx.globalAlpha = 0.45
+      ctx.lineWidth = 5 / Math.max(cam.k, 0.5)
+      ctx.stroke()
       ctx.strokeStyle = rings.selection
       ctx.globalAlpha = 1
       ctx.lineWidth = 2.2 / Math.max(cam.k, 0.5)
@@ -2082,6 +2161,7 @@ export function paint(o: PaintOptions) {
     ctx.fillText(count > 9 ? '9+' : String(count), bx, by + 0.5)
   }
 
+  if (!o.timeGate && o.messagePulses?.length) paintMessagePulses(o, vp, level.shapes, colors.message)
   ctx.globalAlpha = 1
   ctx.restore()
 

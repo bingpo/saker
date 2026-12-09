@@ -107,9 +107,12 @@ const routes = {
     intents: [{
       id: 'in_run_1', title: participants[1].title, status: 'running', attempts: 1,
       from_fact_ids: [], created_at: project.created, updated_at: project.created,
+    }, {
+      id: 'in_done_1', title: participants[2].title, status: 'done', attempts: 1,
+      from_fact_ids: [], created_at: project.created, updated_at: project.created,
     }],
     facts: [], goals: [], edges: [], boundary: [], details: [], fact_meta: [],
-    intents_total: 1, facts_total: 0, goals_total: 0, total: 1,
+    intents_total: 2, facts_total: 0, goals_total: 0, total: 2,
     has_more: false, snapshot_version: { epoch: 'fixture', seq: 1 },
   },
 };
@@ -163,7 +166,8 @@ const history = [
 ];
 const streams = new Set();
 function writeSnapshot(response) {
-  response.write('event: snapshot\ndata: ' + JSON.stringify({ messages: history, participants: {} }) + '\n\n');
+  const projection = Object.fromEntries(participants.map(participant => [participant.id, participant]));
+  response.write('event: snapshot\ndata: ' + JSON.stringify({ messages: history, participants: projection }) + '\n\n');
 }
 
 (async () => {
@@ -491,6 +495,44 @@ function writeSnapshot(response) {
       }
     }
 
+    // Exercise the actual Canvas 2D paint path with two mapped intent nodes.
+    // The app source has no test-only flag or synthetic message trigger.
+    await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    await call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+      const trace = window.messagePaint = { strokes: 0, arcs: 0 };
+      const prototype = CanvasRenderingContext2D.prototype;
+      for (const [method, field] of [['stroke', 'strokes'], ['quadraticCurveTo', 'arcs']]) {
+        const draw = prototype[method];
+        prototype[method] = function(...args) {
+          if (this.canvas.dataset.testid === 'graph-canvas' && this.strokeStyle === '#a6ddff') trace[field]++;
+          return draw.apply(this, args);
+        };
+      }
+    })()` });
+    const pairMessage = (id, text) => message(id, 'pt_in_run_1', 'pt_in_done_1', text);
+    history.push(pairMessage('message-60', '归档中的消息。'));
+    await call('Page.navigate', { url: origin + '/p/fixture/?view=graph' });
+    await waitJS(`Number.parseInt(document.querySelector('[data-testid="graph-canvas"]')?.getAttribute('aria-label')) >= 3`, '消息涟漪的图谱节点');
+    await pause(250);
+    check('打开图谱时历史消息不产生涟漪', await evalJS('window.messagePaint.strokes === 0'));
+    const fresh = pairMessage('message-61', '新增的离线示例消息。');
+    history.push(fresh);
+    streams.forEach(writeSnapshot);
+    await waitJS('window.messagePaint.arcs >= 6', '冰蓝消息弧线');
+    await shot('graph-message-pulse.png');
+    await pause(850);
+    await evalJS('window.messagePaint.strokes = 0; window.messagePaint.arcs = 0');
+    fresh.status = 'delivered';
+    streams.forEach(writeSnapshot);
+    await pause(250);
+    check('回执更新不会再次播放消息', await evalJS('window.messagePaint.strokes === 0'));
+
+    await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    history.push(pairMessage('message-62', '减少动态效果时提示消息。'));
+    streams.forEach(writeSnapshot);
+    await waitJS('window.messagePaint.strokes > 0', '减少动态效果的静态端点');
+    check('减少动态效果时只突出端点', await evalJS('window.messagePaint.arcs === 0'));
     check('无浏览器运行时异常', errors.length === 0, [], errors);
     for (const { name } of checks) process.stdout.write('PASS ' + name + '\n');
   } finally {

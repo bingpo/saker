@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type MouseEvent } from 'react'
+import { memo, useMemo, useState, type MouseEvent } from 'react'
 import { Activity } from 'lucide-react'
 import { EmptyState } from '@cyber/ui'
 import { fmtInt, runStatusLabel } from '@/lib/format'
+import { useFleetClock } from '@/lib/fleet-clock'
 import type { FleetProject, FleetRun } from '@/lib/types'
 
 const LANE_HEIGHT = 36
@@ -42,7 +43,7 @@ function span(ms: number): string {
  * honest progress a run has — the ledger records no percentage, so none is
  * invented here. A marker on the lane is the commander's last round.
  */
-export function FleetTimeline({
+export const FleetTimeline = memo(function FleetTimeline({
   projects,
   windowMinutes,
   onOpen,
@@ -51,13 +52,8 @@ export function FleetTimeline({
   windowMinutes: number
   onOpen: (project: string, run?: string) => void
 }) {
-  const [now, setNow] = useState(() => Date.now())
+  const now = useFleetClock()
   const [tip, setTip] = useState<Tip | null>(null)
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   const start = now - windowMinutes * 60_000
   const total = Math.max(1, now - start)
@@ -66,16 +62,14 @@ export function FleetTimeline({
   const lanes = useMemo(
     () =>
       projects.map((project) => {
-        const bars = (project.recent_runs ?? [])
-          .map((run) => {
-            const s = new Date(run.started_at).getTime()
-            const e = run.ended_at ? new Date(run.ended_at).getTime() : now
-            return { run, s, e }
-          })
-          .filter((b) => Number.isFinite(b.s) && Number.isFinite(b.e) && b.e >= start && b.s <= now)
-        return { project, bars }
+        const bars = (project.recent_runs ?? []).map(run => ({
+          run,
+          s: Date.parse(run.started_at),
+          end: run.ended_at ? Date.parse(run.ended_at) : undefined,
+        }))
+        return { project, bars, roundAt: Date.parse(project.decider?.last_round_at ?? '') }
       }),
-    [projects, now, start],
+    [projects],
   )
 
   const pct = (ms: number) => Math.max(0, Math.min(100, ((ms - start) / total) * 100))
@@ -112,7 +106,7 @@ export function FleetTimeline({
       {/* time axis: same two columns as the lanes, so a label sits exactly on
           its gridline. The end labels hug the chart edges instead of hanging
           half outside it. */}
-      <div className="saker-reading-meta mb-0.5 flex text-[11px] text-ink-3">
+      <div className="saker-reading-meta @container mb-0.5 flex text-[11px] text-ink-3">
         <div className="w-24 shrink-0 sm:w-28 lg:w-36" aria-hidden />
         <div className="relative h-4 flex-1">
           {ticks.map((t, i) => {
@@ -123,7 +117,7 @@ export function FleetTimeline({
                 key={i}
                 className={`saker-nums absolute top-0 whitespace-nowrap leading-4 ${
                   first ? 'left-0' : last ? 'right-0' : ''
-                }`}
+                } ${i % 2 ? 'hidden @sm:block' : ''}`}
                 style={first || last ? undefined : { left: `${i * 25}%`, transform: 'translateX(-50%)' }}
               >
                 {last ? `现在 ${clock(t)}` : clock(t)}
@@ -134,9 +128,10 @@ export function FleetTimeline({
       </div>
 
       <div className="min-h-[60px]">
-        {lanes.map(({ project, bars }) => {
-          const dec = project.decider
-          const roundAt = dec?.last_round_at ? new Date(dec.last_round_at).getTime() : 0
+        {lanes.map(({ project, bars, roundAt }) => {
+          const visible = bars.filter(({ s, end }) =>
+            Number.isFinite(s) && Number.isFinite(end ?? now) && (end ?? now) >= start && s <= now,
+          )
           const roundPct = roundAt >= start && roundAt <= now ? pct(roundAt) : null
           return (
             <div key={project.id} className="flex items-stretch">
@@ -164,7 +159,8 @@ export function FleetTimeline({
                 ))}
                 <span className="pointer-events-none absolute bottom-0 right-0 top-0 w-px bg-hairline" />
 
-                {bars.map(({ run, s, e }) => {
+                {visible.map(({ run, s, end }) => {
+                  const e = end ?? now
                   const from = pct(Math.max(s, start))
                   const to = pct(Math.min(e, now))
                   // Keep short bars visible without letting them spill past the
@@ -180,7 +176,7 @@ export function FleetTimeline({
                       onMouseLeave={() => setTip(null)}
                       className={`absolute top-[10px] h-[16px] rounded transition-[filter] hover:brightness-125 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 ${
                         BAR_TONE[run.status] ?? 'bg-ink-3/40'
-                      } ${run.status === 'running' ? 'motion-safe:animate-pulse' : ''}`}
+                      }`}
                       style={{ left: `${from}%`, width: `${width}%` }}
                       aria-label={`${project.name} · ${run.title || run.id} · ${runStatusLabel(run)}`}
                     />
@@ -193,7 +189,7 @@ export function FleetTimeline({
                     style={{ left: `${roundPct}%` }}
                   />
                 )}
-                {bars.length === 0 && (
+                {visible.length === 0 && (
                   <span className="pointer-events-none absolute inset-y-0 left-2 flex items-center text-[11px] text-ink-3/80">
                     这段时间没有运行
                   </span>
@@ -222,4 +218,4 @@ export function FleetTimeline({
       )}
     </div>
   )
-}
+})

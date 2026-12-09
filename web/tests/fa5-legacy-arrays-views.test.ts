@@ -133,11 +133,12 @@ function ids(rows: readonly { id: string }[]): string[] {
 test('Evidence requests page cursors and keeps downloads tied to the row ID', async () => {
   const evidence = [
     { id: 'e_new', run_id: 'r_1', intent_id: 'in_1', name: 'EVID_NEW', size: 2, uri: 'p/new.txt', created_at: '2026-11-10T03:00:00Z' },
-    { id: 'e_mid', run_id: 'r_1', intent_id: 'in_1', name: 'EVID_MID', size: 3, uri: 'p/mid.txt', created_at: '2026-11-10T02:00:00Z' },
+    { id: 'e_mid', run_id: 'r_2', intent_id: 'in_1', name: 'EVID_MID', size: 3, uri: 'p/mid.txt', created_at: '2026-11-10T02:00:00Z' },
   ]
   const cursors: string[] = []
   api.evidencePage = async ({ cursor, limit }: { cursor: string; limit: number }) => {
-    assert.equal(limit, 200)
+    // Keep the first page short enough for the grouped phone layout.
+    assert.equal(limit, 50)
     cursors.push(cursor)
     return {
       evidence: cursor ? [evidence[1]] : [evidence[0]], total: 2, total_bytes: 5,
@@ -154,6 +155,7 @@ test('Evidence requests page cursors and keeps downloads tied to the row ID', as
   await act(async () => next.props.onClick())
   assert.deepEqual(cursors, ['', 'e_new'])
   assert.equal(renderer!.root.findByProps({ download: 'EVID_MID' }).props.href, '/download/e_mid')
+  assert.ok(renderer!.root.findByProps({ href: '?view=runs&run=r_2' }))
   const previous = renderer!.root.findAllByType('button').find(node => node.props.children === '上一页')
   assert.ok(previous)
   await act(async () => previous.props.onClick())

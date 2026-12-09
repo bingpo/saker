@@ -103,6 +103,25 @@ func validateFindings(dir string, db store.DB, findings []Finding, findingsErr e
 	// is worse than one with no proof at all. The path is model-written, so it
 	// goes through safeJoin; `../..` must not turn the check into a filesystem
 	// probe outside the report directory.
+	// Index only evidence belonging to facts with report citations. Matching a
+	// path used to scan the entire ledger for every candidate evidence ID.
+	evidenceByID := make(map[string]*model.Evidence)
+	for _, f := range citations {
+		if len(f.Evidence) == 0 {
+			continue
+		}
+		for _, id := range byID[f.Fact].EvidenceIDs {
+			evidenceByID[id] = nil
+		}
+	}
+	if len(evidenceByID) > 0 {
+		for i := range db.Evidence {
+			e := &db.Evidence[i]
+			if _, wanted := evidenceByID[e.ID]; wanted {
+				evidenceByID[e.ID] = e
+			}
+		}
+	}
 	var dangling []string
 	for _, f := range citations {
 		for _, rel := range f.Evidence {
@@ -115,7 +134,7 @@ func validateFindings(dir string, db store.DB, findings []Finding, findingsErr e
 				dangling = append(dangling, f.Fact+" 证据不存在 "+rel)
 				continue
 			}
-			if fact, ok := byID[f.Fact]; ok && !ownedBy(db, fact, rel) {
+			if fact, ok := byID[f.Fact]; ok && !ownedBy(evidenceByID, fact, rel) {
 				dangling = append(dangling, f.Fact+" 证据不属于该事实 "+rel)
 			}
 		}
@@ -135,12 +154,10 @@ func validateFindings(dir string, db store.DB, findings []Finding, findingsErr e
 }
 
 // ownedBy matches the report-relative path produced by copyEvidence.
-func ownedBy(db store.DB, fact model.Fact, rel string) bool {
+func ownedBy(evidenceByID map[string]*model.Evidence, fact model.Fact, rel string) bool {
 	for _, eid := range fact.EvidenceIDs {
-		for _, e := range db.Evidence {
-			if e.ID == eid && rel == EvidenceDir+"/"+eid+"-"+evidenceCopyName(e) {
-				return true
-			}
+		if e := evidenceByID[eid]; e != nil && rel == EvidenceDir+"/"+eid+"-"+evidenceCopyName(*e) {
+			return true
 		}
 	}
 	return false

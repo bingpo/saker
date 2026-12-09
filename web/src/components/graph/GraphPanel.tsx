@@ -41,6 +41,7 @@ import { GraphFilters } from './GraphFilters'
 import { GraphHoverInspector } from './GraphHoverInspector'
 import { GraphLegend } from './GraphLegend'
 import { GraphListView } from './GraphListView'
+import { GraphMessageEffects } from './GraphMessageEffects'
 import { GraphMinimap } from './GraphMinimap'
 import { focusFactLabel } from '@/graph/render'
 import { GraphTimeline } from './GraphTimeline'
@@ -850,6 +851,7 @@ export function GraphPanel({
         coldDim={coldDim}
         onSelect={handleCanvasSelect}
       />
+      <GraphMessageEffects canvas={canvas} />
 
       {exportNotice && (
         <div

@@ -83,29 +83,30 @@ func Export(caseRoot, ledgerPath, out string) (Manifest, error) {
 
 	var entries []struct{ name, abs string }
 	if ledgerPath != "" {
-		if st, err := os.Stat(ledgerPath); err == nil && !st.IsDir() {
-			entries = append(entries, struct{ name, abs string }{"ledger.json", ledgerPath})
-			if b, err := os.ReadFile(ledgerPath); err == nil {
-				var lf ledgerFacts
-				if json.Unmarshal(b, &lf) == nil {
-					m.Counts.Facts = len(lf.Facts)
-					m.Counts.Evidence = len(lf.Evidence)
-					for _, e := range lf.Evidence {
-						// A row with a digest must still hash to it before we
-						// copy the case: a bundle that carries altered bytes
-						// would launder tampering into the recipient's ledger.
-						err := evidence.Verify(caseRoot, model.Evidence{ID: e.ID, URI: e.URI, Digest: e.Digest})
-						switch {
-						case err == nil:
-						case errors.Is(err, evidence.ErrDigestMismatch):
-							return m, fmt.Errorf("%w：证据 %s（%s）的字节与登记摘要不符，bundle 不能导出", evidence.ErrDigestMismatch, e.ID, e.URI)
-						case errors.Is(err, evidence.ErrMissing), errors.Is(err, evidence.ErrOutside):
-							m.Missing = append(m.Missing, e.URI)
-						default:
-							return m, err
-						}
-					}
-				}
+		b, err := os.ReadFile(ledgerPath)
+		if err != nil {
+			return m, fmt.Errorf("读取导出账本：%w", err)
+		}
+		var lf *ledgerFacts
+		if err := json.Unmarshal(b, &lf); err != nil {
+			return m, fmt.Errorf("解析导出账本：%w", err)
+		}
+		if lf == nil {
+			return m, errors.New("导出账本必须是 JSON 对象")
+		}
+		entries = append(entries, struct{ name, abs string }{"ledger.json", ledgerPath})
+		m.Counts.Facts = len(lf.Facts)
+		m.Counts.Evidence = len(lf.Evidence)
+		for _, e := range lf.Evidence {
+			err := evidence.Verify(caseRoot, model.Evidence{ID: e.ID, URI: e.URI, Digest: e.Digest})
+			switch {
+			case err == nil:
+			case errors.Is(err, evidence.ErrDigestMismatch):
+				return m, fmt.Errorf("%w：证据 %s（%s）的字节与登记摘要不符，bundle 不能导出", evidence.ErrDigestMismatch, e.ID, e.URI)
+			case errors.Is(err, evidence.ErrMissing), errors.Is(err, evidence.ErrOutside):
+				m.Missing = append(m.Missing, e.URI)
+			default:
+				return m, err
 			}
 		}
 	}
@@ -143,10 +144,12 @@ func Export(caseRoot, ledgerPath, out string) (Manifest, error) {
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return m, err
 	}
-	f, err := os.Create(out)
+	// Keep the output private until the ZIP central directory is complete.
+	f, err := os.CreateTemp(filepath.Dir(out), ".case-export-*")
 	if err != nil {
 		return m, err
 	}
+	defer os.Remove(f.Name())
 	defer f.Close()
 	zw := zip.NewWriter(f)
 
@@ -169,6 +172,12 @@ func Export(caseRoot, ledgerPath, out string) (Manifest, error) {
 		return m, err
 	}
 	if err := zw.Close(); err != nil {
+		return m, err
+	}
+	if err := f.Close(); err != nil {
+		return m, err
+	}
+	if err := os.Rename(f.Name(), out); err != nil {
 		return m, err
 	}
 	return m, nil
@@ -247,42 +256,44 @@ func Import(zipPath, destDir string) (Manifest, error) {
 		}
 	}
 
-	// Pass 2: extract into a sibling temp dir, then move into place.
-	tmp := destDir + ".partial"
-	_ = os.RemoveAll(tmp)
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	// Pass 2: extract into a private sibling directory. Existing imports
+	// belong to the caller and must survive both failures and retries.
+	if _, err := os.Lstat(destDir); err == nil {
+		return Manifest{}, fmt.Errorf("导入目录已存在：%w", os.ErrExist)
+	} else if !os.IsNotExist(err) {
 		return Manifest{}, err
 	}
+	parent := filepath.Dir(destDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return Manifest{}, err
+	}
+	tmp, err := os.MkdirTemp(parent, ".case-import-*")
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer os.RemoveAll(tmp)
 	for _, zf := range zr.File {
 		if zf.Name == ManifestFile {
 			continue
 		}
 		rel, err := safeName(zf.Name)
 		if err != nil {
-			_ = os.RemoveAll(tmp)
 			return Manifest{}, err
 		}
 		dst := filepath.Join(tmp, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			_ = os.RemoveAll(tmp)
 			return Manifest{}, err
 		}
 		if err := extractEntry(zf, dst); err != nil {
-			_ = os.RemoveAll(tmp)
 			return Manifest{}, err
 		}
 	}
 	// Pass 3: the zip manifest proves the transfer, not the ledger's own
-	// invariant. Re-check preserved digests against the extracted bytes before
-	// publishing the destination: a bundle can be internally consistent and
-	// still carry evidence the ledger says is something else.
+	// invariant. Re-check preserved digests before publishing the directory.
 	if err := verifyImportedEvidence(tmp); err != nil {
-		_ = os.RemoveAll(tmp)
 		return Manifest{}, err
 	}
-	_ = os.RemoveAll(destDir)
 	if err := os.Rename(tmp, destDir); err != nil {
-		_ = os.RemoveAll(tmp)
 		return Manifest{}, err
 	}
 	return m, nil

@@ -6,11 +6,10 @@ import { equalIgnoring } from '@/lib/equal'
 import { useLoad, usePoll } from '@/lib/hooks'
 import { IOAStreamProvider } from '@/lib/ioa-stream'
 import { pageTitle } from '@/lib/page-title'
+import { GlobalShell } from '@/views/GlobalShell'
 import type { BoardResponse } from '@/lib/types'
 
-// The two shells are split: opening the instance page must not download the
-// graph view (and its xterm terminal), and vice versa.
-const GlobalShell = lazy(() => import('@/views/GlobalShell').then((m) => ({ default: m.GlobalShell })))
+// Keep the project shell and graph off the instance's startup path.
 const GraphView = lazy(() => import('@/views/GraphView').then((m) => ({ default: m.GraphView })))
 
 // The tab starts as the <title> written in index.html. Whoever names the tab
@@ -19,17 +18,15 @@ const GraphView = lazy(() => import('@/views/GraphView').then((m) => ({ default:
 const BOOT_TITLE = document.title
 
 /**
- * First paint while a shell chunk downloads: the frame the console is about to
- * have (236px rail, top bar, content), so nothing jumps when it swaps in. The
- * rhythm matches <Page> exactly — eyebrow, title, subtitle, actions.
+ * Reserve the project rail and content area while the shell downloads.
  */
 function Boot() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden lg:flex-row" aria-busy="true" aria-label="正在加载控制台">
       <span className="sr-only" role="status">正在加载控制台…</span>
-      <div className="flex h-14 shrink-0 items-center border-b border-hairline bg-surface-1 px-4 lg:hidden"><Skeleton className="h-6 w-24" /></div>
-      <aside className="saker-rail hidden w-[236px] shrink-0 flex-col border-r border-hairline lg:flex">
-        <div className="flex h-14 shrink-0 items-center border-b border-hairline px-5">
+      <div className="flex h-[52px] shrink-0 items-center border-b border-hairline bg-surface-1 px-4 lg:hidden"><Skeleton className="h-6 w-24" /></div>
+      <aside className="saker-rail hidden w-[216px] shrink-0 flex-col border-r border-hairline lg:flex xl:w-[228px]">
+        <div className="flex h-[73px] shrink-0 items-center border-b border-hairline px-5">
           <Skeleton className="h-6 w-28" />
         </div>
         <div className="min-h-0 flex-1 overflow-hidden p-3">
@@ -59,9 +56,7 @@ function Boot() {
 export default function App() {
   // The URL is the route: /p/<id>/ is one engagement, /g/ is the instance.
   const pid = projectID()
-  return (
-    <Suspense fallback={<Boot />}>{pid ? <ProjectApp pid={pid} /> : <GlobalShell />}</Suspense>
-  )
+  return pid ? <ProjectApp pid={pid} /> : <GlobalShell />
 }
 
 /**
@@ -100,18 +95,21 @@ function ProjectApp({ pid }: { pid: string }) {
 
   return (
     <IOAStreamProvider key={pid}>
-    <OperatorAlerts key={pid} projectID={pid} />
-    <GraphView
-      current={pid}
-      projects={projects.data ?? []}
-      board={board.data}
-      boardState={board}
-      loadError={projects.error}
-      onRefresh={() => {
-        projects.reload()
-        board.reload()
-      }}
-    />
+      <OperatorAlerts projectID={pid} />
+      {/* The project index and board effects commit while the shell loads. */}
+      <Suspense fallback={<Boot />}>
+        <GraphView
+          current={pid}
+          projects={projects.data ?? []}
+          board={board.data}
+          boardState={board}
+          loadError={projects.error}
+          onRefresh={() => {
+            projects.reload()
+            board.reload()
+          }}
+        />
+      </Suspense>
     </IOAStreamProvider>
   )
 }

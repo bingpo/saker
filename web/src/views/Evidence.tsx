@@ -17,7 +17,7 @@ import { useLoad } from '@/lib/hooks'
  * Each request fetches one server-ordered page of metadata. Artifact bytes
  * are fetched on demand by the preview or download action.
  */
-const PAGE_ROWS = 200
+const PAGE_ROWS = 50
 
 export function EvidenceView() {
   const [preview, setPreview] = useState<PreviewFile | null>(null)
@@ -68,34 +68,48 @@ export function EvidenceView() {
         )}
         bodyClassName="p-0"
       >
-        <form className="flex flex-wrap items-end gap-2 border-b border-hairline px-3 py-2.5" onSubmit={(event) => {
-          event.preventDefault()
-          const data = new FormData(event.currentTarget)
-          setFilters({
-            intent: String(data.get('intent') ?? '').trim(),
-            run: String(data.get('run') ?? '').trim(),
-            referenced: String(data.get('referenced') ?? ''),
-          })
-          setCursors([''])
-        }}>
-          <label className="text-[11px] text-ink-3">
-            来源意图 ID
-            <Input name="intent" className="mt-1 h-8" />
-          </label>
-          <label className="text-[11px] text-ink-3">
-            来源运行 ID
-            <Input name="run" className="mt-1 h-8" />
-          </label>
-          <label className="text-[11px] text-ink-3">
-            事实引用
-            <select name="referenced" className="mt-1 block h-8 rounded-md border border-hairline bg-card px-2 text-ink">
-              <option value="">全部</option>
-              <option value="true">已引用</option>
-              <option value="false">未引用</option>
-            </select>
-          </label>
-          <Button type="submit" size="sm" variant="outline">筛选</Button>
-        </form>
+        <details className="border-b border-hairline">
+          <summary className="cursor-pointer px-3 py-2.5 text-caption font-medium text-ink-2 hover:bg-surface-2">
+            按来源与引用筛选
+            {(intent || run || referenced) && <span className="ml-2 font-normal text-primary">已筛选</span>}
+          </summary>
+          <form className="grid grid-cols-2 items-end gap-2.5 px-3 pb-3 sm:flex sm:flex-wrap" onSubmit={(event) => {
+            event.preventDefault()
+            const data = new FormData(event.currentTarget)
+            setFilters({
+              intent: String(data.get('intent') ?? '').trim(),
+              run: String(data.get('run') ?? '').trim(),
+              referenced: String(data.get('referenced') ?? ''),
+            })
+            setCursors([''])
+          }}>
+            <label className="min-w-0 text-caption text-ink-2">
+              来源意图 ID
+              <Input name="intent" className="mt-1" />
+            </label>
+            <label className="min-w-0 text-caption text-ink-2">
+              来源运行 ID
+              <Input name="run" className="mt-1" />
+            </label>
+            <label className="min-w-0 text-caption text-ink-2">
+              事实引用
+              <select name="referenced" className="mt-1 block h-[var(--saker-control,36px)] w-full rounded-md border border-input bg-card px-2 text-ink">
+                <option value="">全部</option>
+                <option value="true">已引用</option>
+                <option value="false">未引用</option>
+              </select>
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button type="submit" variant="outline">筛选</Button>
+              {(intent || run || referenced) && (
+                <Button type="reset" variant="ghost" onClick={() => {
+                  setFilters({ intent: '', run: '', referenced: '' })
+                  setCursors([''])
+                }}>清空</Button>
+              )}
+            </div>
+          </form>
+        </details>
 
         {!page && busy && (
           <div className="p-4">
@@ -116,33 +130,24 @@ export function EvidenceView() {
           // keeps the field absent; the column appears as soon as any visible
           // row has a citation instead of showing an empty column everywhere.
           const showFacts = page.evidence.some((row) => (row.fact_ids?.length ?? 0) > 0)
-          // One grid template is shared by the header and every row, so the
-          // columns line up while the surface stays a real list (role=list +
-          // aria-label). Each cell also names itself for a screen reader; the
-          // visible header is decorative.
-          const columns = showFacts
-            ? 'grid-cols-[minmax(0,2.6fr)_minmax(0,0.7fr)_minmax(0,0.5fr)_minmax(0,0.8fr)_minmax(0,1.1fr)_minmax(0,0.8fr)_2rem]'
-            : 'grid-cols-[minmax(0,3.3fr)_minmax(0,0.8fr)_minmax(0,0.55fr)_minmax(0,0.9fr)_minmax(0,0.85fr)_2rem]'
           return (
             <div
-              role="region"
-              aria-label="证据文件表"
-              tabIndex={0}
-              className="@container overflow-x-auto overscroll-x-contain [scrollbar-color:var(--ink-3)_transparent] [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="saker-evidence-list"
+              data-facts={showFacts}
             >
               <div
                 aria-hidden="true"
-                className={cn('grid min-w-[54rem] gap-2 border-b border-hairline bg-surface-2 px-3 py-2 text-[11px] font-medium text-ink-3', columns)}
+                className="saker-evidence-row saker-evidence-head gap-3 border-b border-hairline bg-surface-2 px-3 py-2 text-xs font-medium text-ink-3"
               >
                 <span>文件</span>
                 <span>类型</span>
                 <span>大小</span>
-                <span>意图</span>
+                <span>来源</span>
                 {showFacts && <span>关联事实</span>}
                 <span>时间</span>
                 <span />
               </div>
-              <ul role="list" aria-label="证据文件" className="min-w-[54rem] divide-y divide-hairline/70">
+              <ul role="list" aria-label="证据文件" className="divide-y divide-hairline/70">
                 {page.evidence.map((e, index) => {
                   const active = preview?.key === e.id
                   const file = evidencePreviewFile(e)
@@ -154,15 +159,14 @@ export function EvidenceView() {
                     <li
                       key={e.id}
                       className={cn(
-                        'grid items-start gap-2 px-3 py-2 transition-colors',
-                        columns,
+                        'saker-evidence-row grid items-start gap-x-3 gap-y-1 px-3 py-3 transition-colors',
                         index >= 8 && '[contain-intrinsic-size:auto_2.5rem] [content-visibility:auto]',
                         active
                           ? 'bg-primary/[0.09] shadow-[inset_2px_0_0_var(--primary)]'
                           : 'hover:bg-surface-2 focus-within:bg-surface-2',
                       )}
                     >
-                      <div className="min-w-0">
+                      <div className="saker-evidence-file min-w-0">
                         <button
                           type="button"
                           onClick={() => setPreview(file)}
@@ -171,42 +175,49 @@ export function EvidenceView() {
                         >
                           <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-3" />
                           <span className="min-w-0">
-                            <span className="saker-break block text-[13px] font-medium leading-5 text-ink">
+                            <span className="saker-break block text-ui font-medium text-ink">
                               {file.name}
                             </span>
                             {source !== file.name && (
-                              <span className="saker-break mt-0.5 block font-mono text-[10px] leading-4 text-ink-3" title={source}>
+                              <span className="saker-break mt-0.5 block font-mono text-xs text-ink-3" title={source}>
                                 {source}
                               </span>
                             )}
                           </span>
                         </button>
                       </div>
-                      <div className="min-w-0 text-[11px] leading-5 text-ink-3">
+                      <div className="saker-evidence-kind min-w-0 text-xs leading-5 text-ink-3">
                         <span className="sr-only">类型：</span>
                         <span className="saker-break" title={e.mime}>{kind}</span>
                       </div>
-                      <div className="saker-nums font-mono text-[11px] leading-5 text-ink-2">
+                      <div className="saker-evidence-size saker-nums font-mono text-xs leading-5 text-ink-2">
                         <span className="sr-only">大小：</span>
                         {e.size === 0 ? '0 B' : fmtBytes(e.size)}
                       </div>
-                      <div className="min-w-0 font-mono text-[11px] leading-5">
-                        <span className="sr-only">意图：</span>
-                        {e.intent_id ? (
+                      <div className="saker-evidence-origin flex min-w-0 flex-wrap gap-x-2 text-xs leading-5">
+                        {e.intent_id && (
                           <a
                             href={`?view=graph#${encodeURIComponent(`s:${e.intent_id}`)}`}
                             title={`在图谱中打开意图 ${e.intent_id}`}
-                            className="text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            className="saker-break text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                           >
-                            {shortID(e.intent_id)}
+                            意图 <span className="font-mono">{shortID(e.intent_id)}</span>
                           </a>
-                        ) : (
-                          <span className="text-ink-3">—</span>
                         )}
+                        {e.run_id && (
+                          <a
+                            href={`?view=runs&run=${encodeURIComponent(e.run_id)}`}
+                            title={`查看来源运行 ${e.run_id}`}
+                            className="saker-break text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                          >
+                            运行 <span className="font-mono">{shortID(e.run_id)}</span>
+                          </a>
+                        )}
+                        {!e.intent_id && !e.run_id && <span className="text-ink-3">—</span>}
                       </div>
                       {showFacts && (
-                        <div className="min-w-0 text-[11px] leading-5">
-                          <span className="sr-only">关联事实：</span>
+                        <div className="saker-evidence-facts flex min-w-0 flex-wrap gap-x-2 text-xs leading-5">
+                          <span className="saker-evidence-fact-label text-ink-3">关联事实</span>
                           {factIDs.length > 0 ? (
                             <span className="flex flex-wrap gap-x-2 gap-y-0.5">
                               {factIDs.map((id) => (
@@ -225,14 +236,14 @@ export function EvidenceView() {
                           )}
                         </div>
                       )}
-                      <div>
+                      <div className="saker-evidence-time">
                         <span className="sr-only">时间：</span>
-                        <time dateTime={e.created_at} className="saker-nums whitespace-nowrap font-mono text-[11px] leading-5 text-ink-2">
+                        <time dateTime={e.created_at} className="saker-nums whitespace-nowrap font-mono text-xs leading-5 text-ink-2">
                           {fmtTime(e.created_at)}
                         </time>
                       </div>
-                      <div className="text-right">
-                        <Button asChild size="icon-xs" variant="ghost">
+                      <div className="saker-evidence-download text-right">
+                        <Button asChild size="icon-sm" variant="ghost">
                           <a
                             href={api.evidenceDownloadURL(e.id)}
                             download={file.name}

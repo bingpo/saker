@@ -60,10 +60,11 @@ export function ConsoleRail({ title, active, context, children, footer }: {
     return () => wide.removeEventListener('change', resize)
   }, [])
   const contents = <>
-    <div className="saker-rail-brand shrink-0 px-5 pb-4 pt-6">
+    <div className="saker-rail-brand flex shrink-0 items-center gap-2.5 px-4 pb-4 pt-5">
+      <img aria-hidden="true" alt="" src="/static/saker-favicon.svg" width={36} height={36} />
       <Brand />
     </div>
-    <div className="mx-3 mb-2 border-t border-hairline px-2.5 pt-3 text-caption font-medium text-ink-3">{title}</div>
+    <div className="saker-eyebrow mx-3 mb-2 px-2.5 pt-3">{title}</div>
     {context && <div className="mx-3 mb-3 shrink-0">{context}</div>}
     {children}
     <div className="m-3 mt-auto shrink-0 border-t border-hairline pt-3">{footer}</div>

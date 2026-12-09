@@ -43,3 +43,23 @@ func TestEvidencePageKeepsOnlyPageCandidates(t *testing.T) {
 		}
 	}
 }
+func TestEvidencePageReturnsIsolatedConditions(t *testing.T) {
+	// The copied page rows used to share their nested condition vectors with
+	// the ledger, so mutating a returned row could silently change stored data.
+	var s Store
+	s.db.Evidence = []model.Evidence{{
+		ID: "e1",
+		Conditions: &model.EvidenceConditions{
+			Request: &model.EvidenceRequest{Params: []string{"original"}},
+		},
+	}}
+	page, ok := s.EvidencePage(EvidenceQuery{Limit: 1})
+	if !ok || len(page.Evidence) != 1 {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+	page.Evidence[0].Conditions.Request.Params[0] = "changed"
+	again, _ := s.EvidencePage(EvidenceQuery{Limit: 1})
+	if got := again.Evidence[0].Conditions.Request.Params[0]; got != "original" {
+		t.Fatalf("page changed the stored condition to %q", got)
+	}
+}

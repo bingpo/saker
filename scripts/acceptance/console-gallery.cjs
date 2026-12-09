@@ -28,6 +28,14 @@ fs.mkdirSync(out, { recursive: true });
 const viewportArg = argValue('viewport');
 const themeArg = argValue('theme');
 const pagesArg = argValue('pages');
+const assertStartup = argv.includes('--assert-startup');
+const measureStartup = assertStartup || argv.includes('--startup-metrics');
+// Synthetic delay makes a request waterfall distinguishable from parallel loading.
+const startupDelayMs = 220;
+const startupRoutes = {
+  fleet: { chunk: '/static/assets/Fleet-', api: '/api/fleet', ready: '[aria-label="态势指标"]' },
+  graph: { chunk: '/static/assets/GraphView-', api: '/p/fixture/api/board', ready: '[data-testid="graph-canvas"]' },
+};
 // --search types into the graph filter box before the shot, so a capture can
 // show how search matches and the selected focus coexist.
 // --hub swaps the graph fixture for a synthetic hub snapshot: the project brief
@@ -115,9 +123,14 @@ const PAGES = {
   settings: { route: '/g/?view=settings', expected: '模型与扩展', name: 'models.png', height: 1000 },
   workers: { route: '/p/fixture/?view=runs&tab=workers', expected: '核对账户访问边界', name: 'workers.png', height: 1000 },
   projects: { route: '/g/?view=projects', expected: '应用安全评估示例', name: 'projects.png', height: 640 },
+  knowledge: { route: '/g/?view=kb', expected: '归档引用检查', name: 'knowledge.png', height: 900 },
+  pocs: { route: '/g/?view=pocs', expected: '模板目录', name: 'pocs.png', height: 900 },
   overview: { route: '/p/fixture/?view=overview', expected: '项目状态', name: 'overview.png', height: 900 },
   state: { route: '/p/fixture/?view=state', expected: '核对账户访问边界', name: 'state.png', height: 900 },
   runs: { route: '/p/fixture/?view=runs', expected: '事件流', name: 'runs.png', height: 900 },
+  nodes: { route: '/p/fixture/?view=runtime&tab=nodes', expected: '没有执行节点', name: 'nodes.png', height: 900 },
+  decisions: { route: '/p/fixture/?view=commander&tab=decisions', expected: '指挥官状态', name: 'decisions.png', height: 900 },
+  playbooks: { route: '/p/fixture/?view=playbooks', expected: '战场知识', name: 'playbooks.png', height: 900 },
   'run-failures': { route: '/p/fixture/?view=overview', expected: '失败运行', name: 'run-failures.png', height: 900 },
   messages: { route: '/p/fixture/?view=messages', expected: '事实质量修正已完成', name: 'messages.png', height: 900 },
   graph: { route: '/p/fixture/?view=graph#f:f_a', expected: '事实', name: 'graph-node.png', height: 900 },
@@ -172,7 +185,7 @@ const at = '2026-11-16T09:30:00+08:00';
 const project = { id: 'fixture', name: '应用安全评估示例', created: at, paused: true,
   scope: 'portal.example.test（离线示例）',
   description: '在隔离示例环境中核对访问控制与证据完整性。',
-  intents: 3, facts: 6, evidence: 4, running: 1, max_runs_effective: 3,
+  intents: 3, facts: 6, evidence: 4, running: 1, max_runs_effective: 3, round_timeout: '10m',
   // No override: this project follows the instance default (on).
   reviews_disabled: null, reviews_disabled_effective: true };
 // Historical per-run model metadata (profile/resolved_profile) is not part of
@@ -246,7 +259,7 @@ const fleetFailure = {
 const fixtureEvidenceText = '离线示例：证据正文可读。\n';
 const fixtureEvidence = {
   id: 'e_abcdefg', name: 'audit-summary.txt', mime: 'text/plain', size: Buffer.byteLength(fixtureEvidenceText), intent_id: 'in_access', run_id: 'r_access',
-  uri: 'evidence/preserved-123.txt', source_uri: 'captures/audit-summary.txt', created_at: at,
+  uri: 'evidence/preserved-123.txt', source_uri: 'captures/audit-summary.txt', fact_ids: ['f_a'], created_at: at,
 };
 
 // Facts a direction declared, as GET /api/intents/{id} returns them. Three
@@ -394,17 +407,21 @@ const fixtureInboxReal = {
     ],
   },
 };
-// A participant whose title is a whole direction name is what breaks the meta
-// row: the sender label must truncate instead of pushing the delivery badge off
-// the row.
-const longTitle = '113.219.171.189:9012 定案补账：admin/123456 管理员会话与未授权海康/GIS/pprof（只读）';
-const fixtureMessages = [{
-  id: 'm_long_1', seq: 41, project_id: 'fixture',
-  from_participant_id: 'pt_long', to_participant_id: 'commander',
-  kind: 'say',
-  text: '[in_pxy4visls3 收口] 事实质量修正已完成：f_fqqsetvcog 已对齐到 pprof 事实。',
-  status: 'accepted', delivery_path: 'prompt', created_at: at,
-}];
+// An intentionally long synthetic participant title exercises truncation in
+// the conversation without relying on the retired messages endpoint.
+const longTitle = 'portal.example.test 离线示例 · 核对项目文档、事实条目与证据引用的归档记录';
+const fixtureConversation = {
+  records: [],
+  participants: {
+    pt_long: { id: 'pt_long', kind: 'intent', title: longTitle, intent_id: 'in_access' },
+    commander: { id: 'commander', kind: 'commander', title: '指挥官' },
+  },
+  messages: [{
+    ioa_message_id: 'm_long_1', from: 'pt_long', to: 'commander',
+    text: '事实质量修正已完成，已核对归档记录中的证据引用。',
+    status: 'saved', created_at: at,
+  }],
+};
 
 const fixtureFactOf = (id, title, severity, createdAt = at) => ({
   id, intent_id: '', kind: 'vuln', title,
@@ -805,13 +822,22 @@ function api(url) {
       provider:'openai', base_url:'https://gateway.example.test/v1', context_window:128000, path: '~/.cyber/cyber.yaml',
       // Instance default for reviews; per-project overrides are separate.
       reviews_disabled: false };
+    case 'kb': return { entries: [{
+      id: 'archive-citations', title: '归档引用检查', origin: 'instance',
+      description: '检查报告中的引用是否对应已保存的记录。',
+      detail: '按归档编号查阅文档，核对版本与更新时间。',
+      tags: ['归档'], source: '离线示例', source_refs: [],
+    }] };
+    case 'kb/candidates': return { candidates: [] };
+    case 'pocs': return { pocs: [], total: 0, matched: 0, severities: {} };
+    case 'playbooks': return { playbooks: [], total: 0 };
+    case 'decisions': return { decisions: [] };
     case 'workers': return { workers, count: workers.length };
     case 'peers': return { mode: 'open', peer_policy: { mode: 'open', allow: [] } };
     case 'participants': return { participants: [
       ...workers.map(w => ({ id: w.participant_id, title: w.title, intent_id: w.intent_id })),
       { id: 'pt_long', title: longTitle, intent_id: 'in_access' },
     ] };
-    case 'messages': return { messages: fixtureMessages };
     case 'vulns': {
       const entries = [
         {
@@ -879,7 +905,8 @@ function api(url) {
     case 'tools/runtime': return fixtureRuntimeTools;
     case 'changes': return { changes: [], has_more: false, next_cursor: '', high_watermark: { epoch: 'e_fixture', seq: 0 }, pending: 0 };
     case 'instructions': return { instructions: [], has_more: false, next_cursor: '' };
-    case 'ioa/events': return { records: [], sessions: {} };
+    case 'ioa/stream': return { __raw: 'event: snapshot\ndata: ' + JSON.stringify(fixtureConversation) + '\n\n' };
+    case 'ioa/events': return url.pathname.startsWith('/p/') ? fixtureConversation : { records: [], sessions: {} };
     case 'nodes': return { nodes: [], default: 'local' };
     case 'runtime-settings': return { auxiliary_concurrency: 1 };
     case 'board': {
@@ -981,6 +1008,7 @@ function api(url) {
     let contextReads = 0;
     let holdIntentFacts = false;
     let showEvidence = false;
+    let startupRoute;
     const failedReads = new Set();
     ws.addEventListener('message', async event => {
       const msg = JSON.parse(event.data);
@@ -990,6 +1018,9 @@ function api(url) {
       const { requestId, request } = msg.params;
       const url = new URL(request.url);
       try {
+        if (startupRoute && (url.pathname.startsWith(startupRoute.chunk) || url.pathname === startupRoute.api)) {
+          await pause(startupDelayMs);
+        }
         let body, type = 'application/json', responseCode = 200;
         if (url.pathname.startsWith('/static/')) {
           const file = path.resolve(web, url.pathname.slice('/static/'.length));
@@ -1053,7 +1084,7 @@ function api(url) {
           }
           if (payload && typeof payload.__raw === 'string') {
             body = Buffer.from(payload.__raw);
-            type = 'text/plain; charset=utf-8';
+            type = url.pathname.endsWith('/ioa/stream') ? 'text/event-stream' : 'text/plain; charset=utf-8';
           } else {
             body = Buffer.from(JSON.stringify(payload));
           }
@@ -1106,15 +1137,42 @@ function api(url) {
       assert.fail(message);
     }
     const captured = [];
+    const startup = {};
     for (const id of selectedPages) {
       const page = PAGES[id];
+      startupRoute = measureStartup ? startupRoutes[id] : undefined;
       incompleteEvidence = id === 'evidence-error';
       showEvidence = id === 'evidence' || id === 'evidence-preview';
       let fullCanvas = '';
       const width = viewportArg ? viewportWidth : 1440;
       const height = viewportArg ? viewportHeight : page.height;
       await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      if (startupRoute) {
+        await call('Network.enable');
+        await call('Network.setCacheDisabled', { cacheDisabled: true });
+      }
       await call('Page.navigate', { url: 'http://saker.test' + page.route });
+      if (startupRoute) {
+        const selector = JSON.stringify(startupRoute.ready);
+        // Wait for both requests as well as a real UI node. A loaded shell
+        // alone used to hide the fact that data started one download later.
+        const resources = `(() => {
+          const entries = performance.getEntriesByType('resource');
+          const chunk = entries.find(entry => new URL(entry.name).pathname.startsWith(${JSON.stringify(startupRoute.chunk)}));
+          const data = entries.find(entry => new URL(entry.name).pathname === ${JSON.stringify(startupRoute.api)});
+          if (!chunk || !data || !document.querySelector(${selector})) return null;
+          return {
+            chunkEndMs: Math.round(chunk.responseEnd),
+            dataStartMs: Math.round(data.startTime),
+            dataEndMs: Math.round(data.responseEnd),
+            viewReadyByMs: Math.round(performance.now()),
+            overlaps: data.startTime < chunk.responseEnd,
+          };
+        })()`;
+        await waitFor(resources, page.route + ' startup resources did not complete');
+        startup[id] = await evaluate(resources);
+        if (assertStartup) assert.ok(startup[id].overlaps, page.route + ' must start reading data before its chunk completes');
+      }
       let ready = false;
       for (let i = 0; i < 100 && !ready; i++) {
         ready = await evaluate('document.body.innerText.includes(' + JSON.stringify(page.expected) + ')');
@@ -1122,6 +1180,39 @@ function api(url) {
       }
       assert.ok(ready, page.route + ' did not render');
       await pause(250);
+      if (id === 'evidence' || id === 'evidence-preview') {
+        // The old desktop-width list placed provenance and download beyond the
+        // phone viewport, and the run id from the API had no link.
+        assert.ok(await evaluate(`(() => {
+          const list = document.querySelector('.saker-evidence-list');
+          const row = list.querySelector('li');
+          const run = row.querySelector('a[href="?view=runs&run=r_access"]');
+          const fact = row.querySelector('a[href="?view=graph&fact=f_a"]');
+          const download = row.querySelector('a[download]');
+          const bounds = list.getBoundingClientRect();
+          return list.scrollWidth <= list.clientWidth && [run, fact, download].every(node => {
+            const box = node?.getBoundingClientRect();
+            return box && box.width > 0 && box.left >= bounds.left && box.right <= bounds.right;
+          });
+        })()`), 'evidence provenance and download fit inside the list');
+        if (id === 'evidence') {
+          await evaluate(`(() => {
+            const summary = [...document.querySelectorAll('summary')].find(node => node.textContent.includes('按来源与引用筛选'));
+            summary.click();
+            const form = summary.parentElement.querySelector('form');
+            form.elements.run.value = 'r_access';
+            form.requestSubmit();
+          })()`);
+          await waitFor(`!!performance.getEntriesByType('resource').find(entry => {
+            const url = new URL(entry.name);
+            return url.pathname.endsWith('/api/evidence') && url.searchParams.get('run') === 'r_access';
+          })`, 'the run filter is passed to the evidence endpoint');
+          await evaluate(`[...document.querySelectorAll('form button[type="reset"]')].find(button => button.textContent === '清空').click()`);
+          await waitFor(`!document.querySelector('form button[type="reset"]')`, 'clear resets the active evidence filters');
+          await evaluate(`[...document.querySelectorAll('summary')].find(node => node.textContent.includes('按来源与引用筛选')).click()`);
+          await waitFor(`!!document.querySelector('.saker-evidence-list li')`, 'the unfiltered list returns');
+        }
+      }
       if (id === 'evidence-preview') {
         await evaluate(`document.querySelector('button[title="预览 audit-summary.txt"]').click()`);
         await waitFor(`document.querySelector('[role="dialog"] pre')?.textContent.includes('离线示例：证据正文可读')`, 'evidence can still be read in the shared preview');
@@ -1139,10 +1230,45 @@ function api(url) {
           && document.querySelector('[data-testid="graph-node-relations"]').innerText.includes('上游前提')`, 'the selected intent shows both sides of its relation');
         await waitFor(`document.body.innerText.includes(${JSON.stringify(graphIntentDescription)})`, 'the intent description remains visible alongside its relations');
       }
-      if (id === 'fleet' && width >= 1024) {
+      if (id === 'fleet') {
         await waitFor(`document.querySelector('[aria-label="时间窗内的失败运行"]')?.innerText.includes('离线示例：报告生成中断')`, 'recent failures appear alongside the timeline');
         assert.ok(await evaluate(`document.querySelector('[data-testid="fleet-timeline-panel"]').getBoundingClientRect().top
           < document.querySelector('#fleet-project-activity').getBoundingClientRect().top`), 'the timeline precedes the project cards');
+        if (width < 640 && (!measureStartup || assertStartup)) {
+          // The old table clipped status, recent activity and totals beyond
+          // the viewport. Check actual layout, including the last field.
+          assert.ok(await evaluate(`(() => {
+            const row = document.querySelector('[aria-labelledby="fleet-projects-caption"] tbody tr');
+            const region = row.closest('[role="region"]');
+            return getComputedStyle(row).display === 'grid'
+              && region.scrollWidth === region.clientWidth
+              && row.lastElementChild.getBoundingClientRect().right <= region.getBoundingClientRect().right;
+          })()`), 'narrow project activity retains every field without horizontal scrolling');
+        }
+      }
+      if (id === 'projects') {
+        // Typography utilities must keep the real button foreground through
+        // class merging. Token checks alone cannot catch an inherited color.
+        assert.ok(await evaluate(`(() => {
+          const button = [...document.querySelectorAll('main header button')].find(node => node.textContent.includes('新建项目'));
+          if (!button) return false;
+          const sample = document.createElement('span');
+          sample.style.color = 'var(--primary-foreground)';
+          button.append(sample);
+          const matches = getComputedStyle(button).color === getComputedStyle(sample).color;
+          sample.remove();
+          return matches;
+        })()`), 'the create-project button uses the theme foreground');
+        await waitFor(`(() => {
+          const card = document.querySelector('[aria-label="项目列表"] li');
+          return card?.innerText.includes('指挥官轮次时限 10m') && card.innerText.includes('证据完整性');
+        })()`, 'project cards present the description and the configured round timeout');
+      }
+      if (id === 'docs') {
+        await waitFor(`!!document.querySelector('nav[aria-label="文档目录"]')`, 'document navigation is available after the documents load');
+        await evaluate(`[...document.querySelectorAll('nav[aria-label="文档目录"] button')].find(button => button.textContent === '内置约束').click()`);
+        assert.equal(await evaluate('document.activeElement?.id'), 'document-constraints', 'the directory moves focus to the selected document');
+        await evaluate(`document.querySelector('[data-testid="page-scroll"]').scrollTop = 0`);
       }
       if (id === 'run-failures') {
         const boardPill = '[data-testid="overview-status"] [data-testid="freshness-pill"]';
@@ -1289,7 +1415,7 @@ function api(url) {
         await pause(200);
       }
       if (id === 'messages') {
-        await checkDisclosure('参与者与积压', 'main > .\\@container', 768);
+        await checkDisclosure('参与者', 'main > .\\@container', 768);
         assert.ok(await evaluate(`document.querySelector('[aria-label="对话记录"]').clientHeight >= 144`), 'conversation has a readable log');
       }
       if (id === 'runs') {
@@ -1711,10 +1837,14 @@ function api(url) {
         })()`), 'the intent links to its latest run without a second event viewer');
         await waitFor(`Boolean([...document.querySelectorAll('summary')].find(el => el.textContent.includes('运行配置与证据')))`, 'run record opens');
         assert.equal(contextReads, readsBefore, 'opening the run does not load the shared directory');
-        await evaluate(`(() => {
-          [...document.querySelectorAll('summary')].find(el => el.textContent.includes('运行配置与证据')).parentElement.open = true;
-          [...document.querySelectorAll('summary')].find(el => el.textContent.includes('派发输入与意图目录')).parentElement.open = true;
-        })()`);
+        // The configuration and directory summaries are nested inside the
+        // collapsed diagnostics panel. Open the same controls the operator sees.
+        for (const label of ['运行诊断', '运行配置与证据', '派发输入与意图目录']) {
+          await evaluate(`(() => {
+            const summary = [...document.querySelectorAll('summary')].find(el => el.textContent.trim().startsWith(${JSON.stringify(label)}));
+            if (!summary.parentElement.open) summary.click();
+          })()`);
+        }
         await waitFor(`document.body.innerText.includes('离线归档简报') && document.body.innerText.includes('fixture.txt')`, 'run configuration can still open the directory');
       }
       if (id === 'evidence-error' && !clickArg) {
@@ -1806,7 +1936,10 @@ function api(url) {
           fullCanvas, 'leaving the path restores the full canvas and its selection');
       }
     }
-    console.log(JSON.stringify({ passed: true, screenshots: captured, synthetic: true, runtimeErrors: errors }));
+    console.log(JSON.stringify({
+      passed: true, screenshots: captured, synthetic: true, runtimeErrors: errors,
+      ...(measureStartup ? { startupDelayMs, startup } : {}),
+    }));
   } finally {
     if (ws) ws.close();
     if (process.platform === 'win32') spawn('taskkill', ['/pid', String(chrome.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });

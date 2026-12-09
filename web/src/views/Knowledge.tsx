@@ -24,6 +24,8 @@ import type { KBCandidate, KBEntry, Playbook } from '@/lib/types'
 
 const blank = (): KBEntry => ({id: '', title: '', description: '', detail: '', source: '', tags: [], source_refs: []})
 const lines = (s: string) => s.split('\n').map(v => v.trim()).filter(Boolean)
+const noEntries: readonly KBEntry[] = []
+const noCandidates: readonly KBCandidate[] = []
 
 // Built-in entries ship in the binary and belong to the repository; instance
 // entries live only in this instance's data directory. An instance entry may
@@ -53,13 +55,22 @@ export function Knowledge() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const entries = list.data?.entries ?? []
-  const candidates = drafts.data ?? []
+  const entries = list.data?.entries ?? noEntries
+  const candidates = drafts.data ?? noCandidates
   const builtinCount = entries.filter(entry => entry.origin === 'builtin').length
   const instanceCount = entries.length - builtinCount
-  const published = layer === 'all' ? entries : entries.filter(entry => entry.origin === layer)
-  const rows = tab === 'published' ? published.map(entry => ({key: entry.id, entry, candidate: undefined as KBCandidate | undefined})) : candidates.map(candidate => ({key: candidate.id, entry: candidate.entry, candidate}))
-  const filtered = rows.filter(row => (!tag || row.entry.tags?.includes(tag)) && JSON.stringify(row.entry).toLowerCase().includes(query.trim().toLowerCase()))
+  const rows = useMemo(() => {
+    const visible = layer === 'all' ? entries : entries.filter(entry => entry.origin === layer)
+    const items = tab === 'published'
+      ? visible.map(entry => ({ key: entry.id, entry, candidate: undefined as KBCandidate | undefined }))
+      : candidates.map(candidate => ({ key: candidate.id, entry: candidate.entry, candidate }))
+    return items.map(item => ({ ...item, searchText: JSON.stringify(item.entry).toLowerCase() }))
+  }, [tab, layer, entries, candidates])
+  const needle = query.trim().toLowerCase()
+  const filtered = useMemo(
+    () => rows.filter(row => (!tag || row.entry.tags?.includes(tag)) && row.searchText.includes(needle)),
+    [rows, tag, needle],
+  )
   const current = filtered.find(row => row.key === selected) ?? filtered[0]
   const tags = useMemo(() => [...new Set(entries.flatMap(e => e.tags ?? []))].sort(), [entries])
   // 选中的标签可能因条目被删除或重新加载而从 tags 消失：它不再渲染成可点的 chip，

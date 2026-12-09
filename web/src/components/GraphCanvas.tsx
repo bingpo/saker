@@ -15,6 +15,7 @@ import { PILL_MAX_LINES, PILL_TEXT_W, fitText, halfExtentX, paint, wrapText, typ
 import type { GraphPalette } from '@/graph/palette'
 import { layoutBounds, openCamera, parseCamera, focusCamera, type NodeExtent } from '@/graph/camera'
 import { focusFadeMix, initialFocusFade } from '@/graph/focus-fade'
+import { MESSAGE_PULSE_MS, queueMessagePulses, type MessagePair, type MessagePulse } from '@/graph/message-pulses'
 import { GraphIndex, edgeHitTest, pickAt as pickLinear, type GraphPick } from '@/graph/hit'
 import {
   createFramePublisher,
@@ -54,6 +55,7 @@ export interface GraphControls {
   focusNode: (id: string, options?: { rightInset?: number }) => void
   /** Set the zoom around the current viewport centre (minimap/toolbar). */
   zoomTo: (k: number) => void
+  playMessagePulses: (pairs: readonly MessagePair[]) => void
 }
 
 /** Screen-space pointer slop when picking a node (graph units at zoom 1). */
@@ -241,6 +243,8 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   // performance.now() at which the last ripple ends; lets the loop skip walking
   // the appearance map every frame.
   const rippleUntilRef = useRef(0)
+  const messagePulses = useRef<MessagePulse[]>([])
+  const messageExpiryTimer = useRef(0)
   // Honours prefers-reduced-motion: false disables comets, pulses and ripples.
   const motionRef = useRef(true)
   // A coarse pointer / touch pointer widens the hit slop.
@@ -434,6 +438,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   useEffect(
     () => () => {
       hoverMoveRef.current?.cancel()
+      window.clearTimeout(messageExpiryTimer.current)
       cancelAnimationFrame(rafRef.current)
       rafRef.current = 0
       if (paintRafRef.current) cancelAnimationFrame(paintRafRef.current)
@@ -858,6 +863,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
       timeGate: state.timeGate,
       rightInset: state.rightInset,
       leftInset: state.leftInset,
+      messagePulses: messagePulses.current,
     })
     // 验收钩子：这一帧的绘制耗时写进 data-frame-ms（每 500ms 一次，不全量写 DOM）。
     // 星图观感是纯绘制改动，成本必须能从页面直接读到，不用另开 profiler。
@@ -919,6 +925,19 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     rafRef.current = requestAnimationFrame(loop)
   }
 
+  function scheduleMessageExpiry() {
+    window.clearTimeout(messageExpiryTimer.current)
+    const first = messagePulses.current[0]
+    if (!first) return
+    const remaining = first.startedAt + MESSAGE_PULSE_MS - performance.now()
+    messageExpiryTimer.current = window.setTimeout(() => {
+      messagePulses.current = queueMessagePulses(messagePulses.current, [], performance.now())
+      scheduleMessageExpiry()
+      // Reduced motion also needs this single redraw to erase its static rings.
+      start()
+    }, Math.max(1, Math.ceil(remaining)))
+  }
+
   function loop() {
     rafRef.current = 0
     const sim = simRef.current
@@ -930,11 +949,9 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
     simMsRef.current = 0
     const { breathing, helpers, rippling } = animations(now)
     const dragging = dragRef.current.mode === 'node'
-    // The eased focus fade is the only drawing-only effect that needs extra
-    // frames; every other animation is either the simulation running or a
-    // bounded one-shot.
     const focusFading = now < focusFadeUntilRef.current
-    if (!sim.running && !dragging && !breathing && !helpers && !rippling && !focusFading) {
+    const messageMoving = motionRef.current && !stateRef.current.timeGate && messagePulses.current.length > 0
+    if (!sim.running && !dragging && !breathing && !helpers && !rippling && !focusFading && !messageMoving) {
       paintOnce()
       return
     }
@@ -1178,6 +1195,17 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
 
   useImperativeHandle(ref, () => ({
     fit,
+    playMessagePulses: pairs => {
+      if (pausedRef.current || document.hidden || stateRef.current.timeGate) return
+      const sim = simRef.current
+      if (!sim) return
+      const nodes = indexOf(sim)
+      const onMap = pairs.filter(({ from, to }) => nodes.has(from) && nodes.has(to))
+      if (!onMap.length) return
+      messagePulses.current = queueMessagePulses(messagePulses.current, onMap, performance.now())
+      scheduleMessageExpiry()
+      start()
+    },
     relayout: () => {
       // Explicit 重新布局: the operator asks for the computed tree again, so the
       // manual drops are discarded rather than springs that now point at them.

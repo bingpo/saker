@@ -17,36 +17,52 @@ type EvidenceQuery struct {
 }
 
 type EvidencePage struct {
-	Evidence   []model.Evidence `json:"evidence"`
-	Total      int              `json:"total"`
-	TotalBytes int64            `json:"total_bytes"`
-	NextCursor string           `json:"next_cursor,omitempty"`
+	Evidence   []model.Evidence    `json:"evidence"`
+	Total      int                 `json:"total"`
+	TotalBytes int64               `json:"total_bytes"`
+	NextCursor string              `json:"next_cursor,omitempty"`
+	FactIDs    map[string][]string `json:"-"`
 }
 
-// EvidenceFactIDs returns, for every evidence id, the ids of the facts whose
-// EvidenceIDs name it. It is the reverse index the evidence list needs to show
-// "which claim does this original support"; it is derived on read, never stored,
-// so a fact correction or withdrawal changes the answer without a migration.
-func (s *Store) EvidenceFactIDs() map[string][]string {
+// EvidenceList returns the unpaged console response in ledger insertion order.
+func (s *Store) EvidenceList() EvidencePage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := map[string][]string{}
-	for _, f := range s.db.Facts {
-		for _, id := range f.EvidenceIDs {
-			if id == "" {
-				continue
+
+	page := EvidencePage{
+		Evidence: slices.Clone(s.db.Evidence),
+		Total:    len(s.db.Evidence),
+	}
+	for _, row := range page.Evidence {
+		page.TotalBytes += row.Size
+	}
+	s.finishEvidencePage(&page)
+	return page
+}
+
+// finishEvidencePage detaches the rows and derives their citing facts from
+// the same locked view used for filtering. Keep references only for this page.
+func (s *Store) finishEvidencePage(page *EvidencePage) {
+	refs := make(map[string][]string, len(page.Evidence))
+	for i, row := range page.Evidence {
+		page.Evidence[i] = detachEvidence(row)
+		refs[row.ID] = nil
+	}
+	if len(refs) == 0 {
+		return
+	}
+	for _, fact := range s.db.Facts {
+		for _, id := range fact.EvidenceIDs {
+			if ids, ok := refs[id]; ok && id != "" {
+				refs[id] = append(ids, fact.ID)
 			}
-			out[id] = append(out[id], f.ID)
 		}
 	}
-	for id := range out {
-		// A declaration may cite the same file twice; the reverse index is a set,
-		// not a repeat count (a duplicate id would also duplicate React keys in
-		// the console's fact column).
-		slices.Sort(out[id])
-		out[id] = slices.Compact(out[id])
+	for id, ids := range refs {
+		slices.Sort(ids)
+		refs[id] = slices.Compact(ids)
 	}
-	return out
+	page.FactIDs = refs
 }
 
 // EvidencePage reads evidence and the current fact references under one ledger
@@ -65,8 +81,9 @@ func (s *Store) EvidencePage(q EvidenceQuery) (EvidencePage, bool) {
 		after = s.db.Evidence[index]
 	}
 
-	references := make(map[string]bool)
+	var references map[string]bool
 	if q.Referenced != nil {
+		references = make(map[string]bool)
 		for _, fact := range s.db.Facts {
 			for _, id := range fact.EvidenceIDs {
 				references[id] = true
@@ -109,6 +126,7 @@ func (s *Store) EvidencePage(q EvidenceQuery) (EvidencePage, bool) {
 	if hasMore {
 		page.NextCursor = page.Evidence[len(page.Evidence)-1].ID
 	}
+	s.finishEvidencePage(&page)
 	return page, true
 }
 

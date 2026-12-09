@@ -15,7 +15,7 @@ import { ConsoleRail, ConsoleRailPreferences } from '@/components/ConsoleRail'
 import { PageSkeleton } from '@/components/PageSkeleton'
 import { SideNav } from '@/components/SideNav'
 import { api, gotoProject } from '@/lib/api'
-import { useConsoleLocation, useLoad } from '@/lib/hooks'
+import { useConsoleLocation, useLoad, usePoll } from '@/lib/hooks'
 import { navigate } from '@/lib/navigation'
 import { pageTitle } from '@/lib/page-title'
 import { createPrefetchRegistry } from '@/lib/prefetch'
@@ -69,6 +69,12 @@ const POCs = lazy(PAGE_LOADERS.pocs)
 const Projects = lazy(PAGE_LOADERS.projects)
 const SettingsPage = lazy(PAGE_LOADERS.settings)
 const Vulns = lazy(PAGE_LOADERS.vulns)
+
+function FleetRoute() {
+  // Commit the request owner even while the view's chunk is still downloading.
+  const fleet = usePoll(api.fleet, 3000)
+  return <Suspense fallback={<PageSkeleton />}><Fleet fleet={fleet} /></Suspense>
+}
 
 export function GlobalShell() {
   const location = useConsoleLocation()
@@ -173,10 +179,8 @@ export function GlobalShell() {
             only supplies navigation. The Suspense fallback mirrors the page
             header so the banner never jumps when the lazy chunk lands. */}
         <div className="min-h-0 flex-1 overflow-hidden">
-          <Suspense fallback={<PageSkeleton />}>
-            {view === 'fleet' ? (
-              <Fleet />
-            ) : view === 'projects' ? (
+          {view === 'fleet' ? <FleetRoute /> : <Suspense fallback={<PageSkeleton />}>
+            {view === 'projects' ? (
               <Projects projects={list} skipped={skipped} quarantine={quarantine} current="" onChanged={projects.reload} loading={projects.loading} refreshing={projects.refreshing} onDeleted={(id: string) => {
                 // Commit the confirmed deletion before revalidating. The reload
                 // also retires reads started before the mutation succeeded.
@@ -193,7 +197,7 @@ export function GlobalShell() {
             ) : (
               <SettingsPage />
             )}
-          </Suspense>
+          </Suspense>}
         </div>
       </div>
     </div>

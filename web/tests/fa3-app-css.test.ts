@@ -1,16 +1,4 @@
-// FA3 global stylesheet contract.
-//
-// `app.css` is the design system's single file: the component-library tokens, the one
-// card/type ramp, and the global behaviours every panel inherits. It is also the
-// file where a well-meaning cleanup can silently move the product's visual
-// identity, so this suite pins two things at once:
-//
-//   1. the tokens (and therefore the component-library look) are byte-for-value stable;
-//   2. the modern platform behaviours the graph/global pass added are present,
-//      and the patterns the guidance explicitly warns against are absent.
-//
-// It is a contract test, not a rendering test: jsdom is not part of this repo's
-// test stack, so the file is the unit under test.
+// Shared styles carry both visual accessibility and platform layout contracts.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -33,23 +21,41 @@ function token(name: string, scope: 'light' | 'dark'): string | null {
   return match ? match[1].trim() : null
 }
 
-test('the component-library tokens keep their exact values in both themes', () => {
-  // A representative cross-section: background/card/primary/ink/radius. If a
-  // component pass ever needs a new colour it adds one; it never retunes these.
-  assert.equal(token('--radius', 'light'), '0.5rem')
-  assert.equal(token('--background', 'light'), '#f4f5f7')
-  assert.equal(token('--card', 'light'), '#ffffff')
-  assert.equal(token('--primary', 'light'), '#c92a2a')
-  assert.equal(token('--ink-1', 'light'), '#14161b')
-  assert.equal(token('--border', 'light'), '#dfe2e8')
+function luminance(color: string): number {
+  assert.match(color, /^#[0-9a-f]{6}$/i)
+  const channel = (offset: number) => {
+    const value = Number.parseInt(color.slice(offset, offset + 2), 16) / 255
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+}
 
+test('both themes use the original reds and cool-grey surfaces', () => {
+  assert.equal(token('--primary', 'light'), '#c92a2a')
+  assert.equal(token('--background', 'light'), '#f4f5f7')
+  assert.equal(token('--surface-1', 'light'), '#eef0f4')
+  assert.equal(token('--primary', 'dark'), '#f2554d')
   assert.equal(token('--background', 'dark'), '#0a0c10')
   assert.equal(token('--surface-1', 'dark'), '#0d1015')
-  assert.equal(token('--card', 'dark'), '#11151c')
-  assert.equal(token('--primary', 'dark'), '#f2554d')
-  assert.equal(token('--primary-solid', 'dark'), '#c93430')
-  assert.equal(token('--ink-1', 'dark'), '#e7eaf0')
-  assert.equal(token('--review', 'dark'), '#2dd4bf')
+})
+
+test('main copy and resting action labels keep WCAG AA contrast in both themes', () => {
+  for (const theme of ['light', 'dark'] as const) {
+    for (const [text, background] of [
+      ['--ink-1', '--background'], ['--ink-2', '--card'],
+      ['--primary', '--surface-1'], ['--primary-foreground', '--primary-solid'],
+      ['--destructive', '--card'],
+      ['--info', '--card'], ['--warning', '--card'], ['--success', '--card'],
+    ]) {
+      const foreground = token(text, theme)
+      const backdrop = token(background, theme)
+      assert.ok(foreground && backdrop, `${theme}: missing ${text} or ${background}`)
+      const a = luminance(foreground)
+      const b = luminance(backdrop)
+      const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+      assert.ok(contrast >= 4.5, `${theme}: ${text} on ${background} is ${contrast.toFixed(2)}:1`)
+    }
+  }
 })
 
 test('the shell declares its colour scheme and never reintroduces viewport units', () => {

@@ -93,9 +93,9 @@ export function VulnLibraryQuarantineNotice({ quarantine }: { quarantine?: VulnL
 
 function ProjectMetric({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
-    <div className="min-w-0 px-2 py-2.5 text-center lg:flex lg:items-baseline lg:gap-1.5 lg:px-0 lg:py-0 lg:text-left" title={title}>
+    <div className="min-w-0 px-1.5 py-2 text-center" title={title}>
       <dt className="text-[12px] leading-4 text-ink-2">{label}</dt>
-      <dd className="saker-nums mt-1 truncate font-mono text-[15px] font-semibold leading-5 text-ink lg:mt-0 lg:font-sans lg:text-[13px]">{value}</dd>
+      <dd className="saker-nums mt-0.5 truncate font-mono text-[15px] font-semibold leading-5 text-ink">{value}</dd>
     </div>
   )
 }
@@ -134,7 +134,7 @@ export function Projects({
   const [search, setSearch] = useState('')
   const query = search.trim().toLowerCase()
   const visibleProjects = query ? projects.filter(project =>
-    [project.name, project.id, project.scope].some(value => value?.toLowerCase().includes(query)),
+    [project.name, project.id, project.scope, project.description].some(value => value?.toLowerCase().includes(query)),
   ) : projects
   const activeProjects = projects.filter(project => project.running > 0).length
   const running = projects.reduce((total, project) => total + project.running, 0)
@@ -207,7 +207,8 @@ export function Projects({
   return (
     <Page
       title="项目"
-      subtitle="管理项目及其账本，支持 .sakerproj 文件导入与导出。"
+      headerClassName="saker-dashboard-header"
+      subtitle="管理项目、账本和 .sakerproj 文件"
       className="@container overscroll-contain"
       actions={
         <>
@@ -245,7 +246,7 @@ export function Projects({
           {loading ? '读取项目中' : refreshing ? '刷新项目中' : query ? `找到 ${fmtInt(visibleProjects.length)} 个项目` : `共 ${fmtInt(projects.length)} 个项目`}
         </span>
         {projects.length > 0 && (
-          <section aria-label="项目统计" className="saker-metric-grid saker-metric-cards saker-inline-metrics grid-cols-3">
+          <section aria-label="项目统计" className="saker-metric-grid saker-metric-cards grid-cols-3">
             <StatTile size="lg" label="项目总数" value={fmtInt(projects.length)} icon={<FolderKanban aria-hidden="true" className="size-3.5" />} />
             <StatTile size="lg" label="有运行的项目" value={fmtInt(activeProjects)} icon={<Activity aria-hidden="true" className="size-3.5" />} />
             <StatTile size="lg" label="正在运行" value={fmtInt(running)} tone={running > 0 ? 'success' : 'default'} icon={<Play aria-hidden="true" className="size-3.5" />} />
@@ -260,7 +261,7 @@ export function Projects({
         <VulnLibraryQuarantineNotice quarantine={quarantine} />
 
         <section aria-labelledby="project-list-heading" aria-busy={loading || refreshing}>
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <div className="flex min-h-6 items-baseline gap-2.5">
               <h2 id="project-list-heading" className="text-h3 font-semibold text-ink">项目列表</h2>
               {(loading || refreshing) ? <span className="text-caption text-ink-2">{refreshing ? '刷新中…' : '读取中…'}</span> : query && projects.length > 0 && (
@@ -270,7 +271,7 @@ export function Projects({
             {projects.length > 0 && (
               <div className="relative w-full sm:w-64">
                 <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-3" />
-                <Input ref={searchInput} type="search" aria-label="搜索项目" placeholder="搜索名称、ID 或授权边界" value={search}
+                <Input ref={searchInput} type="search" aria-label="搜索项目" placeholder="搜索名称、ID 或简介" value={search}
                   onChange={event => setSearch(event.target.value)}
                   className="bg-card pl-9 pr-9 [&::-webkit-search-cancel-button]:hidden"
                 />
@@ -292,7 +293,7 @@ export function Projects({
             </Panel>
           ) : visibleProjects.length === 0 ? (
             <Panel>
-              <EmptyState icon={SearchX} title="没有匹配的项目" description="可尝试其他项目名称、ID 或授权边界。" />
+                <EmptyState icon={SearchX} title="没有匹配的项目" description="可按名称、ID、简介或授权边界搜索。" />
             </Panel>
           ) : (
             <ul role="list" className="grid grid-cols-1 gap-4 @3xl:grid-cols-2 @7xl:grid-cols-3" aria-label="项目列表">
@@ -322,10 +323,13 @@ export function Projects({
                           打开 <ArrowUpRight aria-hidden="true" className="size-3.5" />
                         </Button>
                       )}
-                      <p className="saker-reading-copy saker-break col-span-full line-clamp-2 text-caption text-ink-2" title={p.scope}>{p.scope || '未指定授权边界'}</p>
+                      {p.description && p.description !== p.scope && (
+                        <p className="saker-reading-copy saker-break col-span-full line-clamp-2 text-ink" title={p.description}>{p.description}</p>
+                      )}
+                      <p className="saker-break col-span-full line-clamp-2 text-caption text-ink-2" title={p.scope}>{p.scope || '未指定授权边界'}</p>
                     </div>
 
-                    <dl className="saker-inset mt-auto grid grid-cols-4 divide-x divide-hairline overflow-hidden rounded-lg lg:flex lg:flex-wrap lg:gap-x-4 lg:gap-y-1 lg:divide-x-0 lg:rounded-none lg:border-0 lg:border-t lg:border-hairline lg:pt-3 lg:[background:none]">
+                    <dl className="saker-inset mt-auto grid grid-cols-4 divide-x divide-hairline overflow-hidden rounded-lg">
                       <ProjectMetric label="意图" value={fmtInt(p.intents)} />
                       <ProjectMetric label="事实" value={fmtInt(p.facts)} />
                       <ProjectMetric label="证据" value={fmtInt(p.evidence)} />
@@ -339,7 +343,12 @@ export function Projects({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 text-[11px] leading-4 text-ink-3">
                         <div className="saker-break font-mono">{p.id}</div>
-                        <div className="saker-nums" title="创建时间">{fmtTime(p.created)}</div>
+                        <time className="saker-nums" dateTime={p.created} title="创建时间">{fmtTime(p.created)}</time>
+                        {p.round_timeout && (
+                          <div className="mt-1 text-ink-2">
+                            指挥官轮次时限 <span className="saker-nums font-mono">{p.round_timeout === '0' ? '不限' : p.round_timeout}</span>
+                          </div>
+                        )}
                       </div>
                       <div className="ml-auto flex shrink-0 items-center gap-1">
                         <Button

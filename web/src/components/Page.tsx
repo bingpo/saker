@@ -81,15 +81,15 @@ export function Page({ title, status, subtitle, meta, actions, children, scroll 
             header wraps instead: 640 → two rows, 768 and up → still one row. */}
         <div className="min-w-[9rem] flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="saker-eyebrow min-w-0 max-w-[16rem] truncate text-ink-3">
+            <span className="saker-page-context saker-eyebrow min-w-0 max-w-[16rem] truncate text-ink-3">
               {chrome ? (chrome.projectName || '项目工作区') : '全局控制台'}
             </span>
             {/* The separator belongs to the page name, not to the row: bound
                 together they wrap as one unit, so a narrow header never spends
                 a whole line on a slash that carries no information. */}
             <span className="inline-flex shrink-0 items-center gap-x-2.5">
-              <span aria-hidden="true" className="text-ink-3/45">/</span>
-              <h1 id={headingID} className="min-w-0 break-words text-h2 font-semibold tracking-tight text-ink min-[2200px]:text-h1">{title}</h1>
+              <span aria-hidden="true" className="saker-page-separator text-ink-3/45">/</span>
+              <h1 id={headingID} className="saker-page-title min-w-0 break-words font-semibold tracking-tight text-ink">{title}</h1>
             </span>
             {status}
           </div>
@@ -164,7 +164,9 @@ export function Panel({
     <section {...rest} className={cn('saker-panel min-w-0 rounded-xl', className)}>
       {(title || extra) && (
         <header className="saker-panel-header flex flex-wrap items-center gap-2 border-b border-hairline px-4 py-3">
-          <div className="saker-section-title min-w-0">{title}</div>
+          {typeof title === 'string'
+            ? <h2 className="saker-section-title min-w-0">{title}</h2>
+            : <div className="saker-section-title min-w-0">{title}</div>}
           <div className="ml-auto flex items-center gap-2">{extra}</div>
         </header>
       )}

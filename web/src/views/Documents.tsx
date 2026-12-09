@@ -42,7 +42,18 @@ export function Documents() {
           文档没读到：{documents.error}
         </Callout>
       )}
-      <div className={documents.loading && !documents.data ? 'grid gap-4' : 'grid gap-4 2xl:grid-cols-2'}>
+      <div className="mx-auto grid w-full max-w-[66rem] gap-4">
+        {byKind && (
+          <nav aria-label="文档目录" className="sticky top-0 z-10 flex flex-wrap gap-1.5 rounded-xl border border-hairline bg-card p-2">
+            {DOCUMENT_KINDS.map(kind => (
+              <Button key={kind} size="sm" variant="ghost" onClick={() => {
+                const section = document.getElementById(`document-${kind}`)
+                section?.scrollIntoView({ block: 'start' })
+                section?.focus({ preventScroll: true })
+              }}>{DOCUMENT_META[kind].title}</Button>
+            ))}
+          </nav>
+        )}
         {DOCUMENT_KINDS.map((kind) => (
           <DocumentCard
             key={kind}
@@ -117,6 +128,10 @@ function DocumentCard({
 
   return (
     <Panel
+      id={`document-${kind}`}
+      tabIndex={-1}
+      aria-label={title}
+      className="scroll-mt-16 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       data-testid={`document-${kind}`}
       title={
         <span className="flex items-center gap-2">
@@ -140,9 +155,9 @@ function DocumentCard({
           </div>
         ) : undefined
       }
-      bodyClassName="space-y-2.5"
+      bodyClassName="space-y-3 p-4 sm:p-5"
     >
-      <p className="text-[11px] leading-4 text-ink-3">{meta.hint}</p>
+      <p className="text-caption text-ink-2">{meta.hint}</p>
       {otherOpenGoals > 0 && (
         <p className="text-[11px] leading-4 text-ink-3">
           另有 {otherOpenGoals} 条未收口目标，不在此处编辑。
@@ -164,7 +179,7 @@ function DocumentCard({
             onChange={(event) => setDraft(event.target.value)}
             placeholder={meta.placeholder}
             aria-label={`${title}正文`}
-            className="min-h-[220px] text-[12.5px] leading-relaxed"
+            className="saker-document-text min-h-[220px] text-body"
           />
           {error && (
             <p role="alert" className="text-[11px] leading-4 text-destructive">
@@ -185,13 +200,14 @@ function DocumentCard({
         </>
       ) : (
         <>
-          <div className="saker-break max-h-[42vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-hairline bg-surface-2/40 px-3 py-2 text-[12.5px] leading-relaxed text-ink-2">
-            {doc.text || '（空白）'}
+          <div className="saker-break whitespace-pre-wrap rounded-lg border border-hairline bg-surface-2/40 px-3.5 py-3 text-body text-ink sm:px-4">
+            <div className="saker-document-text">
+              {doc.text || '（空白）'}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-ink-3">
             <span>{documentRevisionNote(kind, doc)}</span>
             {doc.goal_id && <span className="font-mono">目标 {doc.goal_id}</span>}
-            <span className="ml-auto">每轮按当前版读</span>
           </div>
         </>
       )}
@@ -204,11 +220,11 @@ function DocumentCard({
           )}
           {(history.data?.revisions ?? []).map((revision, index) => (
             <details key={revision.revision} className="rounded-md border border-hairline px-2 py-1.5" open={index === 0}>
-              <summary className="cursor-pointer text-[11px] text-ink-2">
+              <summary className="cursor-pointer text-caption text-ink-2">
                 {revisionLine(revision)}
                 {index === 0 ? <span className="ml-2 text-ink-3">当前</span> : null}
               </summary>
-              <pre className="saker-break mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-ink-3">
+              <pre className="saker-break mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-ink-2">
                 {revision.diff ?? revision.text}
               </pre>
             </details>

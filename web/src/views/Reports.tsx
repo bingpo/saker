@@ -172,6 +172,7 @@ export function Reports({
     <Page
       title="报告"
       subtitle="汇总项目发现、预览证据与下载报告"
+      className="@container"
       actions={
         <Button size="sm" onClick={generate} disabled={busy || !!generating || !!pendingReport}>
           <Plus className="h-3.5 w-3.5" /> {busy ? '提交中…' : generating ? '生成中…' : pendingReport ? '已排队' : '生成报告'}
@@ -263,7 +264,7 @@ export function Reports({
         </Callout>
       )}
 
-      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
+      <div className="grid min-w-0 items-start gap-4 @min-[67rem]:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
         <Panel
           title={<h2>报告列表</h2>}
           className="@container"

@@ -3848,7 +3848,7 @@ func (s *Server) pocDir() string {
 // returned name is downloadable through GET /api/bundles/{name}.
 func (s *Server) exportBundle(w http.ResponseWriter, r *http.Request) {
 	dir := filepath.Join(s.DataDir, "bundles")
-	name := "case-" + time.Now().Format("20060102-150405") + ".zip"
+	name := "case-" + time.Now().Format("20060102-150405") + "-" + store.NewCode(12) + ".zip"
 	out := filepath.Join(dir, name)
 	m, err := bundle.ExportLedger(s.CaseRoot, s.Store, out)
 	if err != nil {

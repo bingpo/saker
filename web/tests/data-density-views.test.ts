@@ -44,22 +44,22 @@ test('P1-9 Overview frontier defaults to attention rows with an explicit 全部 
   assert.match(overview, /data-testid="overview-waiting-intents"/)
 })
 
-test('P1-8 Fleet replaces project cards with one table that keeps link and pause reason', async () => {
+test('Fleet exposes one responsive project table that keeps links and pause reasons', async () => {
   const fleet = await source('views', 'Fleet.tsx')
   assert.doesNotMatch(fleet, /function ProjectCard/)
   assert.doesNotMatch(fleet, /<ProjectCard/)
   assert.match(fleet, /<caption id="fleet-projects-caption"/)
   for (const column of ['项目', '状态', '指挥官', '待处理', '最近活动', '累计']) {
-    assert.match(fleet, new RegExp(`<th scope="col"[^>]*>${column}</th>`), `missing project column ${column}`)
+    assert.match(fleet, new RegExp(`<th[^>]* scope="col"[^>]*>${column}</th>`), `missing project column ${column}`)
   }
   // The row keeps the project link and shows the pause reason, not just a dot.
   assert.match(fleet, /href=\{`\/p\/\$\{encodeURIComponent\(project\.id\)\}\/`\}/)
   assert.match(fleet, /dec\.paused_reason/)
   assert.match(fleet, /暂停原因/)
-  // Narrow screens scroll the table horizontally instead of duplicating it as
-  // unreadable cards.
-  assert.match(fleet, /overflow-x-auto/)
-  assert.match(fleet, /min-w-\[48rem\]/)
+  // A fixed minimum made the rightmost fields inaccessible without swiping.
+  assert.doesNotMatch(fleet, /min-w-\[48rem\]/)
+  assert.match(fleet, /role="columnheader"/)
+  assert.match(fleet, /saker-fleet-cell-label/)
   // The commander progress bar survives as a thin meter column.
   assert.match(fleet, /<Meter/)
 })
@@ -83,8 +83,8 @@ test('P1-7 Evidence renders rows as a table-style list and fact links once the s
   assert.match(types, /fact_ids\?: string\[\]/)
   assert.match(api, /row\.fact_ids === undefined/)
   // The header + every row share one grid template; the list contract stays.
-  assert.match(evidence, /const columns = showFacts/)
-  assert.match(evidence, /<span>文件<\/span>[\s\S]*?<span>类型<\/span>[\s\S]*?<span>大小<\/span>[\s\S]*?<span>意图<\/span>/)
+  assert.match(evidence, /saker-evidence-list[\s\S]*?data-facts=\{showFacts\}/)
+  assert.match(evidence, /<span>文件<\/span>[\s\S]*?<span>类型<\/span>[\s\S]*?<span>大小<\/span>[\s\S]*?<span>来源<\/span>/)
   assert.match(evidence, /<ul role="list" aria-label="证据文件"/)
   // The column appears only when at least one row carries the derived index.
   assert.match(evidence, /const showFacts = page\.evidence\.some\(\(row\) => \(row\.fact_ids\?\.length \?\? 0\) > 0\)/)

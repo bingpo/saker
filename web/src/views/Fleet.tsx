@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import {
   Activity,
   ArrowUpRight,
@@ -32,21 +32,12 @@ import {
 } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
 import { FleetTimeline } from '@/components/FleetTimeline'
-import { api } from '@/lib/api'
 import { isPhaseActive, PHASE_LABEL, phaseDetail, phaseOf, phaseProgress } from '@/lib/decider'
 import { fmtDuration, fmtInt, fmtTime, runStatusLabel } from '@/lib/format'
-import { usePoll } from '@/lib/hooks'
-import type { FleetProject, FleetRun, FleetTask } from '@/lib/types'
-
-/** One-second clock for live durations. */
-function useNow(ms = 1000): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), ms)
-    return () => window.clearInterval(timer)
-  }, [ms])
-  return now
-}
+import { useFleetClock } from '@/lib/fleet-clock'
+import { navigate } from '@/lib/navigation'
+import type { AsyncState } from '@/lib/hooks'
+import type { FleetProject, FleetResponse, FleetRun, FleetTask } from '@/lib/types'
 
 function openProject(id: string, opts: { view?: string; run?: string; intent?: string } = {}) {
   const params = new URLSearchParams()
@@ -67,6 +58,10 @@ function phaseStatus(phase: string): StatusKind {
 }
 
 /** Direction / run status → the same status vocabulary. */
+function openTimelineRun(project: string, run?: string) {
+  openProject(project, run ? { view: 'runs', run } : {})
+}
+
 function runStatus(status: string): StatusKind {
   switch (status) {
     case 'running':
@@ -105,13 +100,41 @@ const STATUS_TEXT: Record<string, string> = {
  * link into the project and the pause reason, so both live in the first two
  * cells instead of in a hover-only tooltip.
  */
-function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
+function ProjectRound({ project }: { project: FleetProject }) {
   const dec = project.decider
   const phase = phaseOf(dec)
   const active = isPhaseActive(phase)
+  const now = useFleetClock(active)
   const since = dec.activity?.since ? new Date(dec.activity.since).getTime() : 0
   const elapsed = since > 0 ? Math.max(0, Math.round((now - since) / 1000)) : 0
   const bar = active ? phaseProgress(elapsed) : 0
+  return (
+    <>
+      <div className="flex items-baseline gap-1.5 text-[11px] leading-4 text-ink-3">
+        <span className="saker-nums font-mono text-ink-2">
+          {dec.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : '待命'}
+        </span>
+        {active && elapsed > 0 && <span className="saker-nums font-mono">{elapsed}s</span>}
+      </div>
+      <Meter
+        value={bar}
+        max={100}
+        tone={phase === 'paused' || phase === 'blocked' ? 'warning' : 'info'}
+        className="mt-1.5 h-1 w-20 max-w-full"
+        aria-label="指挥官本轮进度"
+      />
+      {dec.activity?.wake && (
+        <div className="mt-1 truncate font-mono text-[10px] leading-4 text-ink-3" title={`下次唤醒 ${dec.activity.wake}`}>
+          唤醒 {dec.activity.wake}
+        </div>
+      )}
+    </>
+  )
+}
+
+function ProjectRow({ project }: { project: FleetProject }) {
+  const dec = project.decider
+  const phase = phaseOf(dec)
   const detail = phaseDetail(dec)
   const statusNote = phase === 'paused' && dec.paused_reason ? `暂停原因：${dec.paused_reason}` : detail
   const recent = project.recent_runs?.[0]
@@ -120,8 +143,8 @@ function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
   const goalsOpen = Math.max(0, project.goals.total - project.goals.met)
 
   return (
-    <tr className="align-top transition-colors hover:bg-surface-2/60 focus-within:bg-surface-2/60">
-      <th scope="row" className="px-3 py-2.5 text-left font-normal">
+    <tr role="row" className="align-top transition-colors hover:bg-surface-2/60 focus-within:bg-surface-2/60">
+      <th role="rowheader" scope="row" className="px-3 py-2.5 text-left font-normal">
         <a
           href={`/p/${encodeURIComponent(project.id)}/`}
           className="group inline-flex max-w-full items-center gap-1 rounded-sm text-[13px] font-medium leading-5 text-ink hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -134,7 +157,8 @@ function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
           {project.scope || project.id}
         </div>
       </th>
-      <td className="px-3 py-2.5">
+      <td role="cell" className="px-3 py-2.5">
+        <span aria-hidden="true" className="saker-fleet-cell-label">状态</span>
         <StatusIndicator
           status={phaseStatus(phase)}
           label={PHASE_LABEL[phase] ?? phase}
@@ -145,27 +169,12 @@ function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
           {statusNote}
         </div>
       </td>
-      <td className="px-3 py-2.5">
-        <div className="flex items-baseline gap-1.5 text-[11px] leading-4 text-ink-3">
-          <span className="saker-nums font-mono text-ink-2">
-            {dec.rounds ? `第 ${fmtInt(dec.rounds)} 轮` : '待命'}
-          </span>
-          {active && elapsed > 0 && <span className="saker-nums font-mono">{elapsed}s</span>}
-        </div>
-        <Meter
-          value={bar}
-          max={100}
-          tone={phase === 'paused' || phase === 'blocked' ? 'warning' : 'info'}
-          className="mt-1.5 h-1 w-20 max-w-full"
-          aria-label="指挥官本轮进度"
-        />
-        {dec.activity?.wake && (
-          <div className="mt-1 truncate font-mono text-[10px] leading-4 text-ink-3" title={`下次唤醒 ${dec.activity.wake}`}>
-            唤醒 {dec.activity.wake}
-          </div>
-        )}
+      <td role="cell" className="px-3 py-2.5">
+        <span aria-hidden="true" className="saker-fleet-cell-label">指挥官</span>
+        <ProjectRound project={project} />
       </td>
-      <td className="px-3 py-2.5 text-[11px] leading-5 text-ink-3">
+      <td role="cell" className="px-3 py-2.5 text-[11px] leading-5 text-ink-3">
+        <span aria-hidden="true" className="saker-fleet-cell-label">待处理</span>
         <div>
           <span className="saker-nums font-mono text-[13px] text-ink">{fmtInt(pending)}</span> 待派
         </div>
@@ -178,7 +187,8 @@ function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
           </div>
         )}
       </td>
-      <td className="px-3 py-2.5 text-[11px] leading-4 text-ink-3">
+      <td role="cell" className="px-3 py-2.5 text-[11px] leading-4 text-ink-3">
+        <span aria-hidden="true" className="saker-fleet-cell-label">最近活动</span>
         {recent ? (
           <>
             <div className="flex min-w-0 items-center gap-1.5">
@@ -195,46 +205,47 @@ function ProjectRow({ project, now }: { project: FleetProject; now: number }) {
           <span>还没有运行</span>
         )}
       </td>
-      <td className="saker-nums px-3 py-2.5 text-right font-mono text-[11px] leading-5 text-ink-2">
+      <td role="cell" className="saker-nums px-3 py-2.5 text-right font-mono text-[11px] leading-5 text-ink-2">
+        <span aria-hidden="true" className="saker-fleet-cell-label font-sans">累计</span>
         {fmtInt(tokens)} tok
       </td>
     </tr>
   )
 }
 
-function ProjectTable({ projects, now }: { projects: FleetProject[]; now: number }) {
+const ProjectTable = memo(function ProjectTable({ projects }: { projects: FleetProject[] }) {
   return (
-    <div className="saker-panel overflow-hidden rounded-xl">
+    <div className="saker-panel saker-fleet-projects @container overflow-hidden rounded-xl">
       <div
         role="region"
         aria-labelledby="fleet-projects-caption"
         tabIndex={0}
         className="overflow-x-auto overscroll-x-contain [scrollbar-color:var(--ink-3)_transparent] [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
-        <table className="w-full min-w-[48rem] table-fixed border-separate border-spacing-0 text-[12px]">
+        <table role="table" aria-labelledby="fleet-projects-caption" className="w-full min-w-0 table-fixed border-separate border-spacing-0 text-[12px]">
           <caption id="fleet-projects-caption" className="sr-only">
             项目：名称、状态、指挥官轮次与进度、待处理、最近活动、累计 token
           </caption>
-          <thead className="bg-surface-2 text-left text-[11px] font-medium text-ink-3">
-            <tr>
-              <th scope="col" className="w-[27%] border-b border-hairline px-3 py-2 font-medium">项目</th>
-              <th scope="col" className="w-[17%] border-b border-hairline px-3 py-2 font-medium">状态</th>
-              <th scope="col" className="w-[16%] border-b border-hairline px-3 py-2 font-medium">指挥官</th>
-              <th scope="col" className="w-[11%] border-b border-hairline px-3 py-2 font-medium">待处理</th>
-              <th scope="col" className="w-[21%] border-b border-hairline px-3 py-2 font-medium">最近活动</th>
-              <th scope="col" className="w-[8%] border-b border-hairline px-3 py-2 text-right font-medium">累计</th>
+          <thead role="rowgroup" className="bg-surface-2 text-left text-[11px] font-medium text-ink-3">
+            <tr role="row">
+              <th role="columnheader" scope="col" className="w-[27%] border-b border-hairline px-3 py-2 font-medium">项目</th>
+              <th role="columnheader" scope="col" className="w-[17%] border-b border-hairline px-3 py-2 font-medium">状态</th>
+              <th role="columnheader" scope="col" className="w-[16%] border-b border-hairline px-3 py-2 font-medium">指挥官</th>
+              <th role="columnheader" scope="col" className="w-[11%] border-b border-hairline px-3 py-2 font-medium">待处理</th>
+              <th role="columnheader" scope="col" className="w-[20%] border-b border-hairline px-3 py-2 font-medium">最近活动</th>
+              <th role="columnheader" scope="col" className="w-[9%] border-b border-hairline px-3 py-2 text-right font-medium">累计</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-hairline/70">
+          <tbody role="rowgroup">
             {projects.map((project) => (
-              <ProjectRow key={project.id} project={project} now={now} />
+              <ProjectRow key={project.id} project={project} />
             ))}
           </tbody>
         </table>
       </div>
     </div>
   )
-}
+})
 
 type Row =
   | { key: string; kind: 'running'; project: FleetProject; task: FleetTask }
@@ -264,7 +275,7 @@ function openRow(row: Row) {
 }
 
 /** The row list: live directions first, then queued, then what just finished. */
-function TasksTable({
+const TasksTable = memo(function TasksTable({
   projects,
   nodeFilter,
   onlyRunning,
@@ -347,7 +358,7 @@ function TasksTable({
             keeps cell borders painted while the header moves over the rows. */}
         <thead className="sticky top-0 z-10 bg-surface-2 text-left text-[11px] font-medium text-ink-3">
           <tr>
-            <th scope="col" className="w-[104px] border-b border-hairline px-2.5 py-2 font-medium @sm:w-[130px]">
+            <th scope="col" className="hidden w-[130px] border-b border-hairline px-2.5 py-2 font-medium @sm:table-cell">
               项目
             </th>
             <th scope="col" className="border-b border-hairline px-2.5 py-2 font-medium">
@@ -385,14 +396,6 @@ function TasksTable({
           const ctxPct = ctxWindow > 0 ? Math.round((ctxTokens / ctxWindow) * 100) : 0
           const events = row.kind === 'done' ? row.run.events : row.kind === 'running' ? (pulse?.events ?? 0) : 0
           const tokens = row.kind === 'done' ? (row.run.tokens ?? 0) : 0
-          const elapsed =
-            row.kind === 'done'
-              ? row.run.ended_at
-                ? fmtDuration(row.run.started_at, row.run.ended_at)
-                : '—'
-              : fmtDuration(
-                  row.kind === 'open' ? row.task.created_at : (row.task.pulse?.started_at ?? row.task.created_at),
-                )
           const purpose = row.kind === 'done' ? row.run.purpose : undefined
           const stop = row.kind === 'done' ? row.run.stop_reason : undefined
           return (
@@ -409,12 +412,12 @@ function TasksTable({
               }}
               title={stop ? `停止原因：${stop}` : undefined}
             >
-              <td className="truncate px-2.5 py-3 text-[12px] text-ink-3" title={row.project.name}>
+              <td className="hidden truncate px-2.5 py-3 text-caption text-ink-3 @sm:table-cell" title={row.project.name}>
                 {row.project.name}
               </td>
               <th scope="row" className="min-w-0 px-2.5 py-3 text-left font-normal">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-ink" title={title}>
+                  <span className="saker-break line-clamp-2 min-w-0 flex-1 text-caption text-ink @sm:line-clamp-1" title={title}>
                     {title || '—'}
                   </span>
                   {node && (
@@ -429,6 +432,9 @@ function TasksTable({
                     </span>
                   )}
                 </div>
+                <span className="mt-0.5 block truncate text-xs text-ink-3 @sm:hidden" title={row.project.name}>
+                  {row.project.name}
+                </span>
               </th>
               <td className="px-2.5 py-3">
                 <StatusIndicator
@@ -438,7 +444,11 @@ function TasksTable({
                 />
               </td>
               <td className="hidden whitespace-nowrap px-2.5 py-3 text-right font-mono text-[11px] text-ink-3 @sm:table-cell">
-                <span className="saker-nums">{elapsed}</span>
+                <span className="saker-nums">
+                  {row.kind === 'done'
+                    ? row.run.ended_at ? fmtDuration(row.run.started_at, row.run.ended_at) : '—'
+                    : <LiveDuration from={row.kind === 'open' ? row.task.created_at : (row.task.pulse?.started_at ?? row.task.created_at)} />}
+                </span>
                 {row.kind === 'open' && <span className="ml-1 text-[11px] text-warning">排队</span>}
               </td>
               <td className="hidden px-2.5 py-3 @md:table-cell">
@@ -511,7 +521,56 @@ function TasksTable({
       </table>
     </div>
   )
+})
+
+function LiveDuration({ from }: { from: string }) {
+  return fmtDuration(from, undefined, useFleetClock())
 }
+
+const FailedRuns = memo(function FailedRuns({ projects, windowMinutes }: { projects: FleetProject[]; windowMinutes: number }) {
+  const entries = useMemo(() => projects.flatMap(project => project.recent_runs.flatMap(run => {
+    if (run.status !== 'failed') return []
+    const at = Date.parse(run.ended_at || run.started_at)
+    return Number.isFinite(at) ? [{ project, run, at }] : []
+  })).sort((a, b) => b.at - a.at), [projects])
+  const now = useFleetClock(entries.length > 0)
+  const start = now - windowMinutes * 60_000
+  const failedRuns = entries.filter(({ at }) => at >= start && at <= now)
+  return (
+    <Panel
+      aria-label="时间窗内的失败运行"
+      title="近期失败"
+      extra={failedRuns.length > 0 && <span className="saker-nums text-caption text-destructive">{fmtInt(failedRuns.length)}</span>}
+      bodyClassName="p-0"
+    >
+      {failedRuns.length === 0 ? (
+        <p className="saker-reading-meta px-4 py-4 text-ink-3">当前时间窗内未见失败记录。</p>
+      ) : (
+        <ul className="max-h-72 divide-y divide-hairline overflow-y-auto overscroll-contain">
+          {failedRuns.map(({ project, run, at }) => (
+            <li key={`${project.id}/${run.id}`}>
+              <button
+                type="button"
+                className="flex w-full items-start gap-2.5 px-4 py-3 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                onClick={() => openProject(project.id, { view: 'runs', run: run.id })}
+              >
+                <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                <span className="min-w-0 flex-1">
+                  <span className="saker-break block text-caption font-medium text-ink">{run.title || run.id}</span>
+                  <span className="saker-reading-meta mt-0.5 flex flex-wrap items-baseline gap-x-2 text-ink-3">
+                    {project.name}
+                    <time className="saker-nums" dateTime={new Date(at).toISOString()}>{fmtTime(new Date(at).toISOString())}</time>
+                  </span>
+                </span>
+                <ArrowUpRight aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-ink-3" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
+  )
+})
 
 const WINDOWS = [
   { minutes: 30, label: '30m' },
@@ -519,13 +578,11 @@ const WINDOWS = [
   { minutes: 180, label: '3h' },
 ]
 
-export function Fleet() {
-  const fleet = usePoll(api.fleet, 3000)
+export function Fleet({ fleet }: { fleet: AsyncState<FleetResponse> }) {
   const [windowMinutes, setWindowMinutes] = useState(60)
   const [projectFilter, setProjectFilter] = useState('')
   const [nodeFilter, setNodeFilter] = useState('')
   const [onlyRunning, setOnlyRunning] = useState(false)
-  const now = useNow()
 
   const data = fleet.data
   // The wire format is Go's: an empty slice marshals as null, not []. Normalise
@@ -554,13 +611,14 @@ export function Fleet() {
     () =>
       filteredProjects.map((project) => {
         if (!nodeFilter) return project
+        const running = project.running.filter((task) => task.node === nodeFilter)
         return {
           ...project,
           recent_runs: project.recent_runs.filter((run) => run.node === nodeFilter),
-          running: project.running.filter((task) => task.node === nodeFilter),
+          running,
           intents: {
             ...project.intents,
-            running: project.running.filter((task) => task.node === nodeFilter).length,
+            running: running.length,
           },
         }
       }),
@@ -575,29 +633,24 @@ export function Fleet() {
   )
   const goalsOpen = filteredProjects.reduce((n, p) => n + Math.max(0, p.goals.total - p.goals.met), 0)
   const filtered = Boolean(projectFilter || nodeFilter || onlyRunning)
-  const failedRuns = useMemo(() => {
-    if (onlyRunning) return []
-    const start = now - windowMinutes * 60_000
-    return timelineProjects.flatMap(project => project.recent_runs.flatMap(run => {
-      const at = Date.parse(run.ended_at || run.started_at)
-      return run.status === 'failed' && at >= start && at <= now ? [{ project, run, at }] : []
-    })).sort((a, b) => b.at - a.at)
-  }, [onlyRunning, now, windowMinutes, timelineProjects])
-
-  function clearFilters() {
+  const visibleTimeline = useMemo(() => onlyRunning ? timelineProjects.map(project => ({
+    ...project, recent_runs: project.recent_runs.filter(run => run.status === 'running'),
+  })) : timelineProjects, [onlyRunning, timelineProjects])
+  const clearFilters = useCallback(() => {
     setProjectFilter('')
     setNodeFilter('')
     setOnlyRunning(false)
-  }
+  }, [])
 
   return (
     <Page
       title="态势"
-      subtitle="查看项目活动、节点状态与运行时间线。"
+      headerClassName="saker-dashboard-header"
+      subtitle="项目活动、节点状态与运行时间线"
       meta={
         data ? (
-          <span className="saker-eyebrow normal-case tracking-normal" title="每 3 秒刷新">
-            <span className="sr-only sm:not-sr-only">每 3 秒刷新 · </span>快照 <span className="saker-nums font-mono">{fmtTime(data.generated_at)}</span>
+          <span className="saker-snapshot" data-error={Boolean(fleet.error)} title="每 3 秒刷新">
+            <span className="sr-only">每 3 秒刷新 · </span>快照 <span className="saker-nums font-mono">{fmtTime(data.generated_at)}</span>
           </span>
         ) : undefined
       }
@@ -630,7 +683,7 @@ export function Fleet() {
         </div>
       }
     >
-      <div className="mx-auto max-w-[1440px] space-y-4">
+      <div className="saker-fleet-dashboard mx-auto max-w-[1600px] space-y-4">
         {fleet.error && (
           <div role="alert">
             <Callout tone="destructive" icon={<TriangleAlert className="h-4 w-4" />}>
@@ -646,7 +699,7 @@ export function Fleet() {
 
         {fleet.loading && !data && (
           <div className="space-y-4" aria-busy="true" aria-label="态势加载中">
-            <div className="saker-metric-grid saker-metric-cards saker-fleet-metrics saker-inline-metrics grid-cols-6 sm:grid-cols-5">
+            <div className="saker-metric-grid saker-metric-cards saker-fleet-metrics">
               {Array.from({ length: 5 }).map((_, i) => (
                 <div key={i} className="space-y-2">
                   <Skeleton className="h-3 w-14 max-w-full" />
@@ -673,21 +726,22 @@ export function Fleet() {
 
         {data && (
           <>
-            <section aria-label="态势指标" className="saker-metric-grid saker-metric-cards saker-fleet-metrics saker-inline-metrics grid-cols-6 sm:grid-cols-5">
+            <section aria-label="态势指标" className="saker-metric-grid saker-metric-cards saker-fleet-metrics">
               <StatTile
                 size="lg"
                 label="项目"
                 icon={<FolderKanban aria-hidden="true" className="size-3.5" />}
                 value={filtered ? `${fmtInt(filteredProjects.length)}/${fmtInt(projects.length)}` : fmtInt(projects.length)}
-                hint={filtered ? '筛选 / 全部' : '实例项目总数'}
+                hint={filtered ? '筛选 / 全部' : undefined}
               />
               <StatTile
                 size="lg"
                 label="在跑意图"
+                className="saker-metric-spotlight"
                 icon={<Activity aria-hidden="true" className={running > 0 ? 'size-3.5 text-info' : 'size-3.5'} />}
                 value={fmtInt(running)}
-                tone={running > 0 ? 'default' : 'muted'}
-                hint={nodeFilter ? <span title={nodeFilter}>节点 {nodeFilter}</span> : '执行中的意图'}
+                tone={running > 0 ? 'primary' : 'muted'}
+                hint={nodeFilter ? <span title={nodeFilter}>节点 {nodeFilter}</span> : undefined}
               />
               <StatTile
                 size="lg"
@@ -711,11 +765,10 @@ export function Fleet() {
                 icon={<Flag aria-hidden="true" className="size-3.5" />}
                 value={fmtInt(goalsOpen)}
                 tone={goalsOpen > 0 ? 'caution' : 'muted'}
-                hint="目标总数减已完成"
               />
             </section>
 
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2.5" role="group" aria-label="筛选态势">
+            <div className="saker-fleet-filters flex flex-wrap items-center gap-2 rounded-xl border border-border px-3 py-2.5" role="group" aria-label="筛选态势">
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-ink-3" aria-hidden="true" />
               <Select
                 value={projectFilter || 'all'}
@@ -793,7 +846,7 @@ export function Fleet() {
                   title="还没有项目"
                   description="创建第一个项目并派发意图后，这里会显示指挥官活动、运行时间线与 token 消耗。"
                   action={
-                    <Button size="sm" onClick={() => window.location.assign('/g/?view=projects')}>
+                    <Button size="sm" onClick={() => navigate('/g/?view=projects')}>
                       先建一个项目
                     </Button>
                   }
@@ -814,7 +867,7 @@ export function Fleet() {
               </div>
             ) : (
               <>
-                <div className={`grid min-w-0 items-start gap-4 ${onlyRunning ? '' : 'xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]'}`}>
+                <div className={`grid min-w-0 items-start gap-4 ${onlyRunning ? '' : 'saker-fleet-timeline-layout'}`}>
                   <Panel data-testid="fleet-timeline-panel"
                     title={
                       <span className="inline-flex items-center gap-1.5">
@@ -844,53 +897,19 @@ export function Fleet() {
                     bodyClassName="p-2.5 sm:p-3"
                   >
                     <FleetTimeline
-                      projects={onlyRunning ? timelineProjects.map(project => ({
-                        ...project, recent_runs: project.recent_runs.filter(run => run.status === 'running'),
-                      })) : timelineProjects}
+                      projects={visibleTimeline}
                       windowMinutes={windowMinutes}
-                      onOpen={(project, run) => openProject(project, run ? { view: 'runs', run } : {})}
+                      onOpen={openTimelineRun}
                     />
                   </Panel>
                   {!onlyRunning && (
-                    <Panel
-                      aria-label="时间窗内的失败运行"
-                      title="近期失败"
-                      extra={failedRuns.length > 0 && <span className="saker-nums text-caption text-destructive">{fmtInt(failedRuns.length)}</span>}
-                      className="hidden lg:block"
-                      bodyClassName="p-0"
-                    >
-                      {failedRuns.length === 0 ? (
-                        <p className="saker-reading-meta px-4 py-4 text-ink-3">当前时间窗内未见失败记录。</p>
-                      ) : (
-                        <ul className="max-h-72 divide-y divide-hairline overflow-y-auto overscroll-contain">
-                          {failedRuns.map(({ project, run, at }) => (
-                            <li key={`${project.id}/${run.id}`}>
-                              <button
-                                type="button"
-                                className="flex w-full items-start gap-2.5 px-4 py-3 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-                                onClick={() => openProject(project.id, { view: 'runs', run: run.id })}
-                              >
-                                <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-                                <span className="min-w-0 flex-1">
-                                  <span className="saker-break block text-caption font-medium text-ink">{run.title || run.id}</span>
-                                  <span className="saker-reading-meta mt-0.5 flex flex-wrap items-baseline gap-x-2 text-ink-3">
-                                    {project.name}
-                                    <time className="saker-nums" dateTime={new Date(at).toISOString()}>{fmtTime(new Date(at).toISOString())}</time>
-                                  </span>
-                                </span>
-                                <ArrowUpRight aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-ink-3" />
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </Panel>
+                    <FailedRuns projects={timelineProjects} windowMinutes={windowMinutes} />
                   )}
                 </div>
 
                 <section className="space-y-3" aria-labelledby="fleet-project-activity">
                   <h2 id="fleet-project-activity" className="saker-section-title">项目活动</h2>
-                  <ProjectTable projects={timelineProjects} now={now} />
+                  <ProjectTable projects={timelineProjects} />
                 </section>
 
                 <Panel

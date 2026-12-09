@@ -45,15 +45,11 @@ func (s *Server) listEvidence(w http.ResponseWriter, r *http.Request) {
 	if !params.Has("limit") && !params.Has("cursor") && !params.Has("intent") && !params.Has("run") && !params.Has("referenced") {
 		// Legacy unpaged response: every row, with the same totals the paged
 		// path reports so a consumer cannot read 0 for a non-empty library.
-		rows := s.Store.Evidence()
-		var totalBytes int64
-		for _, row := range rows {
-			totalBytes += row.Size
-		}
+		page := s.Store.EvidenceList()
 		writeJSON(w, http.StatusOK, evidenceListView{
-			Evidence:   evidenceRowsAttachFacts(rows, s.Store.EvidenceFactIDs()),
-			Total:      len(rows),
-			TotalBytes: totalBytes,
+			Evidence:   evidenceRowsAttachFacts(page.Evidence, page.FactIDs),
+			Total:      page.Total,
+			TotalBytes: page.TotalBytes,
 		})
 		return
 	}
@@ -87,7 +83,7 @@ func (s *Server) listEvidence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, evidenceListView{
-		Evidence:   evidenceRowsAttachFacts(page.Evidence, s.Store.EvidenceFactIDs()),
+		Evidence:   evidenceRowsAttachFacts(page.Evidence, page.FactIDs),
 		Total:      page.Total,
 		TotalBytes: page.TotalBytes,
 		NextCursor: page.NextCursor,
