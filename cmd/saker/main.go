@@ -317,10 +317,14 @@ func main() {
 		Logf:            log.Printf,
 	})
 	if err != nil {
-		if errors.Is(err, host.ErrNotReady) && localHost != nil {
+		switch {
+		case startInterrupted(ctx, err):
+			log.Printf("启动在宿主就绪前被终止信号中断，退出")
+			return
+		case errors.Is(err, host.ErrNotReady) && localHost != nil:
 			log.Printf("WARNING: %v", err)
 			log.Printf("WARNING: 控制台以降级模式继续启动：可以查看账本、在「设置 → 模型」修好连接；保存后宿主会自动重启，就绪前不会派发新 run（--require-host-ready 可改回直接退出）")
-		} else {
+		default:
 			log.Fatalf("本机宿主: %v", err)
 		}
 	}
@@ -635,4 +639,14 @@ func absPath(p string) string {
 		return a
 	}
 	return p
+}
+
+// startInterrupted reports whether a failed local host start was cut short by
+// the process's own stop signal. The signal cancels ctx, and Start — still
+// waiting for the host to become ready — returns that cancellation. That is the
+// operator or the service manager stopping saker, not a host failure: it used
+// to end the process through the failure branch, with status 1 and
+// "本机宿主: context canceled" in the log.
+func startInterrupted(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, ctx.Err())
 }
