@@ -158,7 +158,9 @@ export function GraphPanel({
   // The width is clamped against the *map* (published by the canvas), not the
   // window: the rail and the dock itself leave far less room than innerWidth.
   const stageWidth = useViewWidth()
-  const palette = useGraphPalette()
+  const basePalette = useGraphPalette()
+  const [colorByIntent, setColorByIntent] = useState(false)
+  const palette = useMemo(() => ({ ...basePalette, colorByIntent }), [basePalette, colorByIntent])
   const compactMap = stageWidth > 0 && stageWidth < NARROW_MAP_PX
   const [minimapOpen, setMinimapOpen] = useState(false)
   const dock = useDockSize(stageWidth)
@@ -1028,7 +1030,7 @@ export function GraphPanel({
             </div>
           )}
 
-          <GraphLegend palette={palette} />
+          <GraphLegend palette={palette} onToggleIntentColor={() => setColorByIntent((previous) => !previous)} />
 
           <CommanderCard board={board} key={String(compactMap)} compact={compactMap} onOpen={() => onNavigate('decisions')} />
         </div>

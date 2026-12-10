@@ -1,7 +1,7 @@
 // The wall's theme registry. A theme is one full-screen picture with its own
 // root; the shell (app.tsx) mounts the chosen one, rotates them on the T key and
 // remembers the choice. Adding a theme is one entry here.
-import type { ComponentType } from 'react'
+import { lazy, type ComponentType } from 'react'
 import type { WallData } from './data/types.ts'
 import { OpsTheme } from './themes/ops/OpsTheme.tsx'
 
@@ -20,8 +20,15 @@ export interface WallTheme {
   Component: ComponentType<WallThemeProps>
 }
 
+const SpiderTheme = lazy(() => import('./themes/spider/SpiderTheme.tsx'))
+const NeuralTheme = lazy(() => import('./themes/neural/NeuralTheme.tsx'))
+const IonTheme = lazy(() => import('./themes/ion/IonTheme.tsx'))
+
 export const WALL_THEMES: readonly WallTheme[] = [
   { id: 'ops', label: 'OPS 调度飞轮', blurb: '目标汇聚 · 账本环带 · 执行记录', Component: OpsTheme },
+  { id: 'spider', label: 'SPIDER 作战室', blurb: '执行者工位 · 覆盖 · 证据台', Component: SpiderTheme },
+  { id: 'neural', label: 'NEURAL 神经星环', blurb: '神经团 · 上下文增长 · 突触日志', Component: NeuralTheme },
+  { id: 'ion', label: 'ION 账本电路', blurb: '透视卡墙 · 账本事件 · 运行记录', Component: IonTheme },
 ]
 
 /** The first registered theme: what an unknown or unset choice falls back to. */

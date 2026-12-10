@@ -267,6 +267,8 @@ type FactStats struct {
 	// distinction matters to the decider: "cited but unbacked" is a candidate
 	// for one capture run, "no citation at all" usually is not (D44).
 	WithRefs int `json:"with_refs,omitempty"`
+	// WithRefsOnly counts active facts with references and no evidence IDs.
+	WithRefsOnly int `json:"with_refs_only,omitempty"`
 	// Withdrawn counts rows that were withdrawn: audit material, not work. It is
 	// part of the digest so the decider sees that the usable fact base shrank.
 	Withdrawn int            `json:"withdrawn,omitempty"`
@@ -587,6 +589,7 @@ func promptBlindSpots(spots []CoverageBlindSpot) []CoverageBlindSpot {
 // fact ids, never prose, and they are the same bounded material the commander
 // prompt carries.
 func ForSession(v View) View {
+	v.Facts.WithRefsOnly = 0
 	v.RecentFacts = decisionFacts(v.RecentFacts)
 	v.Coverage, v.Ports = nil, nil
 	for i := range v.IngestPending {
@@ -888,6 +891,9 @@ func BuildFromDB(db store.DB, limit int) View {
 		}
 		if len(f.Refs) > 0 {
 			v.Facts.WithRefs++
+			if len(f.EvidenceIDs) == 0 {
+				v.Facts.WithRefsOnly++
+			}
 		}
 		all = append(all, ranked{
 			rank: originRank(f.Origin),

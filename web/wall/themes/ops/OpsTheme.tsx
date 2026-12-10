@@ -6,19 +6,15 @@
 // Upstream's simulated dashboard is gone: every number and line below is read
 // from the project's board and roster. What is left of upstream's own content is
 // the particle solver, which is decoration and says so.
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { BoardResponse, GoalItem } from '../../../src/lib/types.ts'
+import { useMemo, useState } from 'react'
+import type { GoalItem } from '../../../src/lib/types.ts'
 import type { WallThemeProps } from '../../themes.tsx'
 import {
   bandItems,
-  diffFeed,
   executorRows,
   hubCaption,
   projectNote,
-  pushFeed,
-  seedFeed,
   workerTag,
-  type FeedRow,
   type ProjectNote,
 } from '../../data/adapt.ts'
 import { useFullscreen } from '../../lib/hooks.ts'
@@ -31,7 +27,6 @@ import type { SolverReadout } from './solver.ts'
 import './ops.css'
 
 const NO_GOALS: readonly GoalItem[] = []
-const NO_FEED: readonly FeedRow[] = []
 /** Before the first board there is nothing to say about the project. */
 const UNREAD_NOTE: ProjectNote = { main: '—', sub: '' }
 const QUIET: SolverReadout = { step: 0, cfl: 0 }
@@ -44,19 +39,6 @@ export function OpsTheme({ data, onPickTheme }: WallThemeProps) {
   const band = useMemo(() => bandItems(board), [board])
   const executors = useMemo(() => executorRows(board, workers), [board, workers])
   const note = useMemo(() => (board ? projectNote(board) : UNREAD_NOTE), [board])
-
-  // The feed is the difference between two boards. The first board is not a
-  // difference: what already exists is listed as it stands.
-  const [feed, setFeed] = useState<readonly FeedRow[]>(NO_FEED)
-  /** The board the feed was last diffed against. */
-  const lastBoard = useRef<BoardResponse | undefined>(undefined)
-  useEffect(() => {
-    const previous = lastBoard.current
-    lastBoard.current = board
-    if (!board) return
-    const events = previous ? diffFeed(previous, board) : seedFeed(board)
-    setFeed((rows) => pushFeed(rows, events))
-  }, [board])
 
   const [readout, setReadout] = useState<SolverReadout>(QUIET)
   const fullscreen = useFullscreen()
@@ -103,7 +85,7 @@ export function OpsTheme({ data, onPickTheme }: WallThemeProps) {
         </main>
 
         <section className="ops-panels">
-          <OpsFeedPanel rows={feed} facts={board?.facts.total} intents={board?.intents.total} />
+          <OpsFeedPanel rows={data.feed} facts={board?.facts.total} intents={board?.intents.total} />
           <OpsSolverPanelView readout={readout} onReadout={setReadout} />
           <OpsTyperPanel events={data.runEvents} meta={typerMeta} />
           <OpsAgentsPanel list={executors} />

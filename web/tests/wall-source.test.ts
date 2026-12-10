@@ -21,7 +21,10 @@ function filesUnder(dir: string): string[] {
 }
 
 const wallSources = filesUnder(join(webRoot, 'wall')).filter((path) => /\.(ts|tsx|css|html)$/.test(path))
-const ported = [...filesUnder(join(webRoot, 'wall/themes/ops')), join(webRoot, 'wall/wall.css')]
+const ported = [
+  ...['ops', 'spider', 'neural'].flatMap((theme) => filesUnder(join(webRoot, 'wall/themes', theme))),
+  join(webRoot, 'wall/wall.css'),
+]
 
 /** agent-display's LICENSE at commit b2f6cec (release v4.0), verbatim. */
 const upstreamLicence = `MIT License
@@ -67,11 +70,13 @@ test('the wall sources carry none of the upstream demo: no sample content, web f
   for (const path of wallSources) assertClean(read(path), slash(path).slice(slash(webRoot).length))
 })
 
-test('what ships is the same: the embedded wall bundle carries none of it either', () => {
+test('what ships is the same: the embedded wall bundles carry none of it either', () => {
   const assets = readdirSync(join(repoRoot, 'internal/web/static/assets'))
-  const bundles = assets.filter((name) => /^wall-.*\.js$/.test(name))
-  assert.equal(bundles.length, 1, 'one wall bundle')
-  assertClean(read(join(repoRoot, 'internal/web/static/assets', bundles[0])), `static/assets/${bundles[0]}`)
+  const bundles = assets.filter((name) => /^(wall|SpiderTheme|NeuralTheme|IonTheme)-.*\.js$/.test(name))
+  assert.equal(bundles.length, 4)
+  for (const bundle of bundles) assertClean(read(join(repoRoot, 'internal/web/static/assets', bundle)), `static/assets/${bundle}`)
+  const html = read(join(repoRoot, 'internal/web/static/wall/index.html'))
+  assert.doesNotMatch(html, /NeuralTheme-/, 'the NEURAL renderer must stay out of the default theme preloads')
 })
 
 test('every ported file names the upstream and the licence the port is made under', () => {
@@ -135,7 +140,7 @@ test('the palette is the black-and-red one, and the canvases read it off the sty
     assert.match(css, new RegExp(`${name}:${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`), `${name} changed`)
   }
   // The scripts hold no colour of their own: a palette change is a stylesheet change.
-  const scripts = filesUnder(join(webRoot, 'wall/themes')).filter((path) => /\.tsx?$/.test(path))
+  const scripts = filesUnder(join(webRoot, 'wall/themes/ops')).filter((path) => /\.tsx?$/.test(path))
   assert.ok(scripts.length >= 8)
   for (const path of scripts) {
     assert.doesNotMatch(read(path), /['"`]#[0-9a-f]{3,8}['"`]/i, `${slash(path)} hard-codes a colour`)

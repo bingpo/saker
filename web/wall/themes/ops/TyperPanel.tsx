@@ -19,7 +19,7 @@ import { useRafLoop } from '../../lib/hooks.ts'
 import { TyperView } from './typerView.ts'
 
 const TICK = 0.034
-const NO_RUN = '没有在跑的运行'
+const NO_RUN = '暂无运行记录'
 const NO_EVENTS = '这一条运行还没有事件'
 
 export const OpsTyperPanel = memo(function OpsTyperPanel({ events, meta }: { events: RunEvents | undefined; meta: string }) {
@@ -85,7 +85,7 @@ export const OpsTyperPanel = memo(function OpsTyperPanel({ events, meta }: { eve
         <h2>
           RUN LOG<i>执行记录</i>
         </h2>
-        <span>{meta}</span>
+        <span>{events?.historical ? '历史运行 · ' : ''}{meta}</span>
       </div>
       <div className="ops-pb">
         <pre className="ops-code" ref={pre} aria-label="执行记录" />

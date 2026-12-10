@@ -28,47 +28,26 @@ import {
   useConfirm,
 } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
+import { intentOrigin } from '@/graph/model'
 import { ApiError, api, formatIntentActionError } from '@/lib/api'
 import {
   fmtInt,
   fmtTime,
   intentStopDetail,
   intentStopLabel,
-  isIntentStopped,
   oneLine,
   statusKind,
   statusLabel,
   stopActorLabel,
 } from '@/lib/format'
 import { useLoad, usePoll, type AsyncState } from '@/lib/hooks'
+import { sortWorkers, workerStopped } from '@/lib/worker-order'
 import type {
   IntentStatus,
   PeerRule,
   WorkerView,
   WorkersResponse,
 } from '@/lib/types'
-
-/** Raised statuses first: the roster is read top-down as "who is busy now". */
-const STATUS_ORDER: Record<IntentStatus, number> = {
-  running: 0,
-  waiting: 2,
-  pending: 3,
-  parked: 4,
-  done: 5,
-}
-
-function workerStopped(w: Pick<WorkerView, 'status' | 'stopped_by' | 'stopped_reason'>): boolean {
-  return isIntentStopped({
-    status: w.status as IntentStatus,
-    stopped_by: w.stopped_by,
-    stopped_reason: w.stopped_reason,
-  })
-}
-
-function workerRank(w: WorkerView): number {
-  if (workerStopped(w)) return 1
-  return STATUS_ORDER[w.status as IntentStatus] ?? 6
-}
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -140,8 +119,8 @@ export function Workers({
       subtitle="查看意图执行情况、停止运行、管理消息授权"
       meta={
         <>
-          <span className="saker-nums font-mono text-[11px] text-ink-3">执行者 {fmtInt(activeCount)}</span>
-          <span className="saker-nums font-mono text-[11px] text-ink-3">在跑 {fmtInt(running)}</span>
+          <span className="saker-metric-head"><b>{fmtInt(activeCount)}</b><span>执行者</span></span>
+          <span className="saker-metric-head"><b>{fmtInt(running)}</b><span>在跑</span></span>
           {parkedCount > 0 && (
             <span className="saker-nums font-mono text-[11px] text-ink-3">已停放 {fmtInt(parkedCount)}</span>
           )}
@@ -190,11 +169,7 @@ function WorkerRoster({
   const [query, setQuery] = useState('')
   const [facet, setFacet] = useState<WorkerFacet>('active')
   const [selected, setSelected] = useState<string | null>(null)
-  const rows = (workers.data?.workers ?? []).toSorted(
-    (a, b) =>
-      workerRank(a) - workerRank(b) ||
-      (b.created_at > a.created_at ? 1 : b.created_at < a.created_at ? -1 : 0),
-  )
+  const rows = sortWorkers(workers.data?.workers ?? [])
   const activeRows = rows.filter((w) => w.status !== 'parked')
   const parkedCount = rows.length - activeRows.length
   const running = rows.filter((w) => w.running).length
@@ -360,7 +335,7 @@ function WorkerRoster({
           {/* The roster is a real list: `ul/li` gives screen readers a count and
               a "list of N items" boundary, which the old stack of articles did
               not. The live region below announces filter results. */}
-          <ul role="list" className="divide-y divide-hairline" aria-label="执行者名单">
+          <ul role="list" className="grid grid-cols-1 items-start gap-2 lg:grid-cols-2 2xl:grid-cols-3" aria-label="执行者名单">
             {filtered.map((w, index) => (
               <WorkerRow
                 key={w.intent_id}
@@ -412,6 +387,8 @@ function WorkerRow({
   onOpenRun?: (runID: string) => void
 }) {
   const terminal = !w.can_kill
+  const origin = intentOrigin(w)
+  const actor = origin === 'operator' ? '真人' : origin === 'executor' || origin === 'commander' ? 'AI' : ''
   const stopped = workerStopped(w)
   const stopAsIntent = {
     status: w.status as IntentStatus,
@@ -435,9 +412,10 @@ function WorkerRow({
     <li
       data-worker-id={w.intent_id}
       data-selected={selected ? 'true' : undefined}
-      className={`border-l-2 transition-colors ${defer ? '[contain-intrinsic-size:auto_3.5rem] [content-visibility:auto]' : ''} ${rail} ${selected ? 'bg-surface-3/70' : 'hover:bg-surface-2/60'}`}
+      data-running={w.running ? 'true' : undefined}
+      className={`saker-worker-card min-w-0 overflow-hidden rounded-lg border border-hairline border-l-2 bg-surface-1 transition-colors ${defer ? '[contain-intrinsic-size:auto_6rem] [content-visibility:auto]' : ''} ${rail} ${selected ? 'bg-surface-3/70' : 'hover:bg-surface-2/60'}`}
     >
-      <div className="flex items-stretch gap-2 px-2.5 py-2 max-[460px]:flex-wrap max-[460px]:gap-y-1.5">
+      <div className="flex min-w-0 flex-col gap-2 px-2.5 py-2">
         <button
           type="button"
           onClick={onSelect}
@@ -451,7 +429,8 @@ function WorkerRow({
               status={stopped ? 'warning' : statusKind(w.status)}
               label={stopped ? stopBadge : statusLabel(w.status)}
             />
-            {w.running && <StatusIndicator compact className="shrink-0 whitespace-nowrap" status="running" label="生成中" />}
+            {w.running && <StatusIndicator compact className="shrink-0 whitespace-nowrap" status="running" label="在跑" />}
+            {actor && <span className="saker-actor" data-actor={actor} title={`发起者 · ${actor}`}>{actor}</span>}
             <span className="min-w-0 truncate text-[13px] font-medium text-ink">{w.title}</span>
           </span>
           {stopped && w.stopped_reason && (
@@ -482,7 +461,7 @@ function WorkerRow({
             <span className="ml-auto shrink-0">{fmtTime(w.created_at)}</span>
           </span>
         </button>
-        <div className="flex shrink-0 items-center gap-1 self-center max-[460px]:w-full max-[460px]:justify-end">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
           {/* 跨页联动（docs/34 §4）：worker = 意图 + 最近 run，所以两个入口
               各自指向图谱的 s:<id> 与运行页的 run。回调没传时不渲染。 */}
           {onOpenGraphIntent && w.intent_id && (

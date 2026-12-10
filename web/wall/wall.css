@@ -40,6 +40,10 @@ body{margin:0;padding:0;overflow:hidden;background:var(--wall-page);color:var(--
 .wall-tn small{font-size:10.5px;color:var(--wall-sheet-mute);font-family:var(--wall-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wall-sw{width:84px;height:48px;border-radius:4px;display:block;box-sizing:border-box}
 /* 缩略图：舞台的两条环弧和一束斜线 */
+.wall-loading{display:grid;place-items:center;height:100%;margin:0;color:var(--wall-sheet-ink);font:13px var(--wall-font)}
+.wall-sw-spider{background:repeating-linear-gradient(0deg,transparent 0 10px,#69e8f15e 11px 12px),repeating-linear-gradient(90deg,#182238 0 13px,#42526e 14px 15px)}
+.wall-sw-neural{background:radial-gradient(circle,#d3faff 1%,#6789fc90 13%,transparent 36%,#69dcfa80 38%,transparent 45%),#04070d}
+.wall-sw-ion{background:repeating-linear-gradient(125deg,#342039 0 11px,#ffb565a3 12px 13px,#1d0d25 14px 20px),#0d0812}
 .wall-sw-ops{background:radial-gradient(circle at -30% 55%,transparent 58%,#b4bdcb 58.6% 59.6%,transparent 60.2% 77%,#b4bdcb 77.6% 78.4%,transparent 79%),repeating-linear-gradient(-28deg,transparent 0 9px,rgba(242,85,77,.22) 9px 10px),#0a0c10}
 .wall-pk-f{display:flex;justify-content:space-between;gap:12px;margin-top:12px;font-size:9.5px;letter-spacing:.08em;color:var(--wall-sheet-mute);flex-wrap:wrap}
 @media (max-width:480px){.wall-tcard{grid-template-columns:64px minmax(0,1fr)}.wall-sw{width:64px;height:40px}.wall-tcard em{display:none}}

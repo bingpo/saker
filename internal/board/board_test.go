@@ -465,8 +465,14 @@ func TestBuildSeparatesRefsFromEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A mixed fact is in both existing aggregates and cannot be shown as only a reference.
+	if _, err := st.AddFact(model.Fact{Kind: "note", Title: "原件和引用", EvidenceIDs: []string{"e_1"}, Refs: []model.Ref{
+		{Scheme: model.RefURL, Locator: "https://example.invalid/reference"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	v := Build(st, 20)
-	if v.Facts.Total != 3 || v.Facts.WithEvidence != 1 || v.Facts.WithRefs != 1 {
+	if v.Facts.Total != 4 || v.Facts.WithEvidence != 2 || v.Facts.WithRefs != 2 || v.Facts.WithRefsOnly != 1 {
 		t.Fatalf("stats = %+v", v.Facts)
 	}
 	byTitle := map[string]Item{}

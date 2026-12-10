@@ -99,5 +99,11 @@ function graphPalette(colors: typeof CANVAS) {
   }
 }
 
-export type GraphPalette = ReturnType<typeof graphPalette>
+export type GraphPalette = ReturnType<typeof graphPalette> & { colorByIntent?: boolean }
+
+export function intentHue(id: string): string {
+  let hash = 2166136261
+  for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 16777619)
+  return `hsl(${(hash >>> 0) % 360} 73% 68%)`
+}
 export const DEFAULT_GRAPH_PALETTE = graphPalette(CANVAS)

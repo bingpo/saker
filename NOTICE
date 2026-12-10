@@ -21,12 +21,10 @@ recorded in go.mod and go.sum.
 
 Wall theme (agent-display)
 --------------------------
-The wall's OPS theme (web/wall/themes/ops) and the theme panel of the wall
-shell (web/wall/wall.css) are ports of agent-display
+The wall's OPS, SPIDER and NEURAL themes and parts of the wall shell
+are adapted from agent-display
 (https://github.com/cyberdaddyleo/agent-display) at commit b2f6cec (release
-v4.0): the template and mount function of its OPS theme, and the series
-shell's theme panel. That release carries the licence below, and the port is
-made under it:
+v4.0). That release carries the licence below:
 
 MIT License
 
@@ -49,6 +47,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-The OPS code ported here is byte-identical at the repository's later commit
-ff44824, where the project is licensed under PolyForm Noncommercial 1.0.0.
-The port is made from the code as published at b2f6cec.
+The wall uses the MIT-licensed source published at b2f6cec.
+
+NEURAL renderer (three.js)
+-------------------------
+The NEURAL theme bundles three.js r147 and its postprocessing modules.
+https://github.com/mrdoob/three.js/tree/r147
+
+Copyright (c) 2010-2022 three.js authors
+
+The three.js copyright notice and the full MIT License are included in
+web/node_modules/three/LICENSE when the locked dependency is installed.
+The MIT terms reproduced above also apply to three.js.

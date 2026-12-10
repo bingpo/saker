@@ -40,7 +40,9 @@ export function hms(d: Date): string {
 }
 
 /** The wall clock, advanced once a second while the page is visible. */
-export function useClock(): string {
+export function useClock(): string
+export function useClock(withDate: true): { date: string; time: string }
+export function useClock(withDate?: true) {
   const [now, setNow] = useState(() => new Date())
   useEffect(() => {
     const tick = () => {
@@ -49,7 +51,7 @@ export function useClock(): string {
     const id = window.setInterval(tick, 1000)
     return () => window.clearInterval(id)
   }, [])
-  return hms(now)
+  return withDate ? { date: now.toLocaleDateString('zh-CN'), time: hms(now) } : hms(now)
 }
 
 export interface Fullscreen {

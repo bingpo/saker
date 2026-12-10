@@ -1464,6 +1464,7 @@ export interface BoardView {
     total: number
     with_evidence: number
     with_refs?: number
+    with_refs_only?: number
     /** Rows the author/operator withdrew: audit material, not work. */
     withdrawn?: number
     by_kind: Record<string, number>

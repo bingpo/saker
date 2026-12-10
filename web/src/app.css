@@ -703,13 +703,63 @@
    * click feel slower than it was (the content was already there, it just spent
    * 200–260ms sliding in) and they buried the moment the data actually changed.
    *
-   * What remains is feedback for a real, in-flight state — a pending destructive
-   * action's progress bar — plus the design system's own loading blocks and
+   * Status motion signals a pending action or a running executor, alongside
+   * the design system's loading blocks and
    * spinners (`animate-pulse` / `animate-spin`, which live in web/packages/ui).
    *
    * The graph canvas keeps its own motion (simulation settle, marching dashes,
    * ripples, minimap live rings): there the movement *is* the information.
    */
+
+  .saker-metric-head {
+    display: inline-flex;
+    align-items: baseline;
+    gap: .375rem;
+    color: var(--ink-3);
+    font-size: .75rem;
+  }
+
+  .saker-metric-head b {
+    color: var(--ink-1);
+    font: 700 1.25rem/1 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .saker-worker-card[data-running="true"] {
+    animation: saker-worker-live 3s ease-in-out infinite;
+  }
+
+  @keyframes saker-worker-live {
+    50% { box-shadow: inset 3px 0 13px color-mix(in srgb, var(--info) 18%, transparent); }
+  }
+
+  .saker-actor {
+    flex: none;
+    padding: 0 .375rem;
+    border: 1px solid currentColor;
+    border-radius: .25rem;
+    color: var(--ai);
+    font-size: .625rem;
+  }
+
+  .saker-actor[data-actor="真人"] { color: var(--warning); }
+
+  .saker-context-progress { appearance: none; display: block; width: 100%; height: .5rem; background: var(--hairline); }
+  .saker-context-progress::-webkit-progress-bar { background: var(--hairline); }
+  .saker-context-progress::-webkit-progress-value { background: var(--info); }
+  .saker-context-progress::-moz-progress-bar { background: var(--info); }
+  .saker-context-progress[hidden] { display: none; }
+
+  .saker-context-bin {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: .25rem .125rem;
+    border: 1px solid var(--hairline);
+    border-radius: .25rem;
+    color: var(--ink-2);
+    text-align: center;
+    font: .625rem var(--font-mono);
+  }
 
   @keyframes saker-progress {
     from { transform: translateX(-100%); }
@@ -741,6 +791,9 @@
     .saker-progress-indeterminate {
       animation: none;
       transform: translateX(100%);
+    }
+    .saker-worker-card[data-running="true"] {
+      animation: none;
     }
     /*
      * Global backstop for any remaining *persistent* motion (a loading block's

@@ -141,10 +141,10 @@ test('navigation and page bodies are not animated', () => {
   ]) {
     assert.equal(css.includes(`.${legacy}`), false, `.${legacy} must stay removed`)
   }
-  // One animation is left, and it reports a real in-flight state: the progress
-  // bar of a pending destructive action.
+  // Status motion reports a running executor or a pending action.
   const animations = [...css.matchAll(/animation:\s*(saker-[\w-]+)/g)].map((match) => match[1])
-  assert.deepEqual(animations, ['saker-progress'], 'the pending-action progress bar is the only keyframe animation')
+  assert.deepEqual(animations, ['saker-worker-live', 'saker-progress'])
   // It still parks under reduced motion.
   assert.match(css, /\.saker-progress-indeterminate\s*\{[^}]*animation:\s*none/)
+  assert.match(css, /\.saker-worker-card\[data-running="true"\]\s*\{[^}]*animation:\s*none/)
 })

@@ -20,7 +20,7 @@ import type { GraphEdge, GraphNode, IntentOrigin } from './model.ts'
 import { edgeKindLabel } from './model.ts'
 import { revealedIn } from './timeline.ts'
 import { MESSAGE_PULSE_MS, type MessagePulse } from './message-pulses.ts'
-import { DEFAULT_GRAPH_PALETTE, type GraphPalette } from './palette.ts'
+import { DEFAULT_GRAPH_PALETTE, intentHue, type GraphPalette } from './palette.ts'
 
 export { CANVAS } from './palette.ts'
 export const { facts: FACT_COLORS, intents: INTENT_COLORS, edges: EDGE_COLORS } = DEFAULT_GRAPH_PALETTE
@@ -307,7 +307,11 @@ export function originMarker(origin: IntentOrigin | undefined): OriginMarker {
   }
 }
 
-export function nodeColor(n: GraphNode, palette = DEFAULT_GRAPH_PALETTE): string {
+export function nodeColor(n: GraphNode, palette: GraphPalette = DEFAULT_GRAPH_PALETTE): string {
+  if (palette.colorByIntent) {
+    const intentID = n.type === 'fact' ? n.meta?.fact?.intent_id : n.meta?.intent?.id
+    if (intentID) return intentHue(intentID)
+  }
   if (n.type === 'ghost' || n.type === 'step' || n.type === 'intent') {
     if (n.stopped) return palette.intents.stopped
     return palette.intents[n.status ?? ''] ?? palette.colors.ink3
@@ -329,6 +333,7 @@ export function nodeColor(n: GraphNode, palette = DEFAULT_GRAPH_PALETTE): string
 function edgeColor(e: GraphEdge, palette: GraphPalette): string {
   const kind = e.kind
   if (kind === 'intent') {
+    if (palette.colorByIntent && e.intent?.id) return intentHue(e.intent.id)
     if (e.stopped) return palette.intents.stopped
     return palette.intents[e.status ?? ''] ?? palette.colors.ink3
   }
@@ -378,7 +383,7 @@ export interface EdgeStyle {
  *     dashed produced edge;
  *   - references and goal support are dashed families of their own.
  */
-export function edgeStyle(e: GraphEdge, palette = DEFAULT_GRAPH_PALETTE): EdgeStyle {
+export function edgeStyle(e: GraphEdge, palette: GraphPalette = DEFAULT_GRAPH_PALETTE): EdgeStyle {
   const intentEdge = e.kind === 'intent'
   const dashed =
     (intentEdge &&

@@ -169,6 +169,19 @@ function eventTime(iso: string | undefined): number {
  * The run the panel follows: the one it already shows while that run is live and
  * recent, otherwise the running worker whose last event is the newest.
  */
+export function latestFinishedRun(runs: readonly Pick<import('../../src/lib/types.ts').Run, 'id' | 'ended_at'>[] | undefined) {
+  let id: string | undefined
+  let latest = -Infinity
+  for (const run of runs ?? []) {
+    const ended = Date.parse(run.ended_at ?? '')
+    if (ended > latest) {
+      latest = ended
+      id = run.id
+    }
+  }
+  return id
+}
+
 export function activeRunID(
   workers: readonly WorkerView[] | undefined,
   current: string | undefined,

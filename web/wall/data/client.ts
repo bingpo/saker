@@ -3,7 +3,7 @@
 // `error` field, a 401 that sends the browser to the login page) is the
 // console's own (web/src/lib/api.ts); the client is separate because the wall
 // takes its project from `/p/<id>/wall`, or from `?p=<id>` under the dev server.
-import type { BoardResponse, ProjectInfo, WorkerView } from '../../src/lib/types.ts'
+import type { BoardResponse, ProjectInfo, Run, WorkerView } from '../../src/lib/types.ts'
 import type { RunEvents } from './types.ts'
 
 /** Events read per poll. The panel shows about a dozen and types out the newest. */
@@ -67,6 +67,7 @@ async function getJSON(url: string): Promise<unknown> {
 export interface WallClient {
   board(): Promise<BoardResponse>
   workers(): Promise<WorkerView[]>
+  runs(): Promise<Run[]>
   /** The newest events of one run, oldest first, with the journal's whole length. */
   runEvents(runID: string): Promise<RunEvents>
   /** The project's name, or undefined when the list does not carry the project. */
@@ -89,6 +90,11 @@ export function wallClient(projectID: string): WallClient {
       const body = (await getJSON(`${base}/api/workers`)) as { workers?: unknown } | null
       shape(Array.isArray(body?.workers), '执行者名单响应格式异常')
       return body!.workers as WorkerView[]
+    },
+    runs: async () => {
+      const body = (await getJSON(`${base}/api/runs`)) as { runs?: unknown } | null
+      shape(Array.isArray(body?.runs), '运行列表响应格式异常')
+      return body!.runs as Run[]
     },
     runEvents: async (runID) => {
       const body = (await getJSON(`${base}/api/runs/${encodeURIComponent(runID)}/events?limit=${EVENT_WINDOW}`)) as {

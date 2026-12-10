@@ -11,6 +11,7 @@ import {
   HUB_COUNT,
   bandItems,
   blockedDirections,
+  completedWorkers,
   diffFeed,
   executorRows,
   factCategory,
@@ -422,20 +423,29 @@ test('between two boards only additions are events', () => {
   })
   const next = board({
     running_intents: [item('in_2', '新派的方向')],
-    recent_facts: [item('f_2', '新事实')],
-    done_intents: ['做完的新方向', '做完的旧方向'],
+    recent_facts: [item('f_2', '新事实', { intent_id: 'in_2', kind: 'service' })],
+    stopped_intents: [item('in_1', '一直在跑')],
+    done_intents: ['做完的新意图', '做完的旧方向'],
     goals: { total: 3, met: 1, open: [goal('g2'), goal('g3')] },
   })
   assert.deepEqual(diffFeed(prev, next), [
-    { verb: '派发', text: '新派的方向' },
-    { verb: '落账', text: '新事实' },
-    { verb: '完成', text: '做完的新方向' },
-    { verb: '目标达成', text: '目标 g1' },
+    { verb: '派发', text: '新派的方向', intentID: 'in_2' },
+    { verb: '落账', text: '新事实', intentID: 'in_2', factKind: 'service' },
+    { verb: '停止', text: '一直在跑', intentID: 'in_1' },
+    { verb: '目标达成', text: '已达成 1 / 3' },
   ])
   // Two boards that differ in nothing the feed reads: no events.
   assert.deepEqual(diffFeed(prev, board({ ...prev, generated_at: at(31) })), [])
   // The first board is not a difference.
   assert.deepEqual(diffFeed(undefined, next), [])
+})
+
+test('a second intent with the same title still emits its own completion', () => {
+  const one = worker('in_1', { title: '重复标题', status: 'done' })
+  const two = worker('in_2', { title: one.title, status: 'running' })
+  const after = [one, { ...two, status: 'done' }]
+  assert.deepEqual(completedWorkers([one, two], after), [{ verb: '完成', text: two.title, intentID: 'in_2' }])
+  assert.deepEqual(completedWorkers(undefined, after), [])
 })
 
 test('a met goal that was never in the open list is reported by the count', () => {

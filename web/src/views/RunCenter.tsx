@@ -10,15 +10,17 @@
 // page chrome.
 
 import { TabBar, type TabItem } from '@/components/TabBar'
+import { ContextWall } from './ContextWall'
 import { ExternalActions } from './ExternalActions'
 import { Runs } from './Runs'
 import { Workers } from './Workers'
 
-export type RunTab = 'runs' | 'workers' | 'actions'
+export type RunTab = 'runs' | 'workers' | 'context' | 'actions'
 
 const RUN_TABS: readonly TabItem<RunTab>[] = [
   { id: 'runs', label: '运行记录' },
   { id: 'workers', label: '执行者' },
+  { id: 'context', label: '上下文' },
   { id: 'actions', label: '外部动作' },
 ]
 
@@ -46,6 +48,8 @@ export function RunCenter({
           <Runs onOpenIntent={onOpenIntent} onOpenGraphIntent={onOpenGraphIntent} />
         ) : tab === 'workers' ? (
           <Workers onOpenGraphIntent={onOpenGraphIntent} onOpenRun={onOpenRun} />
+        ) : tab === 'context' ? (
+          <ContextWall onOpenGraphIntent={onOpenGraphIntent} />
         ) : (
           <ExternalActions />
         )}

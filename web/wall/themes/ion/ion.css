@@ -1,0 +1,44 @@
+.ion-theme {
+  position: absolute; inset: 0; background: #0d0812; color: var(--scene-ink); font: 14px var(--wall-font);
+  --scene-panel: #140e20; --scene-line: #4a314b; --scene-ink: #fff2e4; --scene-muted: #c2a9bf;
+  --scene-accent: #ffbf77; --scene-stop: #ff6c78; --scene-done: #90efbf;
+  --ion-signal: #e865ff;
+}
+.ion-theme[data-signal=停止] { --ion-signal: var(--scene-stop); }
+.ion-theme[data-signal=完成] { --ion-signal: var(--scene-done); }
+.ion-layout { position: absolute; inset: 20px; display: grid; grid-template-rows: 72px minmax(0,1fr) 256px; gap: 13px; }
+.ion-status { display: grid; gap: 2px; max-width: 390px; }
+.ion-status b { color: var(--scene-accent); }
+.ion-status span { color: var(--scene-muted); text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.ion-stage { position: relative; display: grid; align-items: center; min-height: 0; overflow: hidden; perspective: 1100px;
+  background: radial-gradient(ellipse at 62% 45%, #311831, transparent 64%), #100b17; border-block: 1px solid var(--scene-line); }
+.ion-circuit { position: absolute; inset: -20% -7%; transform: rotateX(48deg) rotateZ(-13deg);
+  background: repeating-linear-gradient(90deg, transparent 0 93px, #68436f 94px 95px, transparent 96px 187px),
+    repeating-linear-gradient(0deg, transparent 0 31px, #392542 32px 33px, transparent 34px 66px); opacity: .65; pointer-events: none; }
+.ion-circuit::after { content: ''; position: absolute; inset: 0;
+  background: linear-gradient(105deg, transparent 25%, var(--ion-signal) 47%, transparent 64%); opacity: .14;
+  mask-image: repeating-linear-gradient(90deg, #000 0 2px, transparent 2px 15px);
+  animation: ion-plasma 11s ease-in-out infinite alternate; }
+.ion-plasma { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; mix-blend-mode: screen; }
+@keyframes ion-plasma { from { transform: translateX(-35%); } to { transform: translateX(35%); } }
+.ion-cards { position: relative; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 14px; height: 530px; padding: 0 54px;
+  transform: scale(.87) rotateX(19deg) rotateY(-9deg) rotateZ(-3deg); transition: transform .35s; }
+.ion-stage[data-flat=true] .ion-cards { transform: none; }
+.ion-column { min-width: 0; overflow: hidden; display: flex; flex-direction: column; border-top: 2px solid var(--scene-accent); }
+.ion-column h2 { font: 700 15px var(--wall-font); margin: 0; padding: 11px 10px; background: #251735; color: var(--scene-accent); }
+.ion-column ul { margin: 0; padding: 8px 4px; overflow: auto; display: grid; align-content: start; gap: 7px; scrollbar-color: var(--scene-line) transparent; }
+.ion-column li { display: grid; min-height: 35px; gap: 3px; padding: 7px 10px; list-style: none; background: #191121eb; border: 1px solid #573a5b; }
+.ion-column li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ion-column li small { color: var(--scene-muted); }
+.ion-lower { min-height: 0; display: grid; grid-template-columns: minmax(0,1.3fr) repeat(2,minmax(0,1fr)); gap: 12px; }
+.ion-workers { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
+.ion-lower p { color: var(--scene-muted); margin: 6px 0 0; }
+.ion-lower .ops-panel {
+  height: 100%; --panel: var(--scene-panel); --hair: var(--scene-line); --hair2: var(--scene-line); --ink: var(--scene-ink);
+  --ink2: var(--scene-accent); --mute: var(--scene-muted); --cjk: var(--wall-display);
+}
+.ion-lower .ops-ph h2 { color: var(--scene-accent); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) {
+  .ion-circuit::after { animation: none; }
+  .ion-cards { transition: none; }
+}

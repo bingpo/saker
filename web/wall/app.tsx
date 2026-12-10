@@ -1,11 +1,13 @@
 // The wall shell: reads the project, polls its data, and mounts the chosen theme.
 // Themes never fetch on their own; they get one WallData per render.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { BoardResponse, WorkerView } from '../src/lib/types.ts'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { BoardResponse, Run, WorkerView } from '../src/lib/types.ts'
 import { usePoll } from '../src/lib/hooks.ts'
-import { equalIgnoring } from '../src/lib/equal.ts'
+import { completedWorkers, diffFeed, pushFeed, seedFeed, type FeedRow } from './data/adapt.ts'
+import { appendContextSample, type ContextSample } from '../src/lib/context-history.ts'
+import { EMPTY_SLOTS, reconcileWorkers } from './data/scene.ts'
 import { wallClient, wallProjectID } from './data/client.ts'
-import { activeRunID } from './data/typer.ts'
+import { activeRunID, latestFinishedRun } from './data/typer.ts'
 import type { RunEvents, WallData } from './data/types.ts'
 import {
   DEFAULT_THEME,
@@ -22,8 +24,6 @@ const POLL_MS = 5000
 const NAME_MS = 60000
 const NO_PROJECT = '地址里没有项目 id：用 /p/<id>/wall 打开大屏'
 
-/** The board carries `generated_at`, the server's timestamp for that one response. */
-const sameBoard = (a: BoardResponse, b: BoardResponse) => equalIgnoring(a, b, 'generated_at')
 /** Without a project in the address there is nothing to read; the read says so instead of guessing a project. */
 const noProject = () => Promise.reject(new Error(NO_PROJECT))
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -32,21 +32,57 @@ export function WallApp() {
   const projectID = useMemo(() => wallProjectID(window.location), [])
   const client = useMemo(() => (projectID ? wallClient(projectID) : undefined), [projectID])
 
-  const board = usePoll<BoardResponse>(() => (client ? client.board() : noProject()), client ? POLL_MS : 0, [client], sameBoard)
+  const board = usePoll<BoardResponse>(() => (client ? client.board() : noProject()), client ? POLL_MS : 0, [client])
   const workers = usePoll<WorkerView[]>(() => (client ? client.workers() : noProject()), client ? POLL_MS : 0, [client])
   const name = usePoll<string | undefined>(() => (client ? client.projectName() : noProject()), client ? NAME_MS : 0, [client])
 
   // The panel follows one run at a time: the one it shows while that run is live
   // and recent, otherwise the running worker that last emitted an event.
   const [followed, setFollowed] = useState<string | undefined>(undefined)
-  const runID = activeRunID(workers.data, followed, Date.now())
-  if (runID !== followed) setFollowed(runID)
+  const liveRun = activeRunID(workers.data, followed, Date.now())
+  if (liveRun !== followed) setFollowed(liveRun)
+  const readHistory = Boolean(client && workers.data && !workers.data.some((worker) => worker.running))
+  const runs = usePoll<Run[] | undefined>(
+    () => readHistory ? client?.runs() ?? Promise.resolve(undefined) : Promise.resolve(undefined),
+    readHistory ? NAME_MS : 0,
+    [client, readHistory, board.data?.runs.total, board.data?.runs.done, board.data?.runs.failed, board.data?.runs.canceled],
+  )
+  const historicalRun = readHistory ? latestFinishedRun(runs.data) : undefined
+  const runID = liveRun ?? historicalRun
+
+  const [feed, setFeed] = useState<readonly FeedRow[]>([])
+  const [slots, setSlots] = useState(EMPTY_SLOTS)
+  const [contextHistory, setContextHistory] = useState<readonly ContextSample[]>([])
+  const previousBoard = useRef<BoardResponse>()
+  const previousWorkers = useRef<WorkerView[]>()
+  useEffect(() => {
+    const next = board.data
+    if (!next || previousBoard.current === next) return
+    const previous = previousBoard.current
+    previousBoard.current = next
+    const changes = previous ? diffFeed(previous, next) : seedFeed(next)
+    if (changes.length) setFeed((rows) => pushFeed(rows, changes))
+    setContextHistory((history) => appendContextSample(history, previous, next))
+  }, [board.data])
+  useEffect(() => {
+    const next = workers.data
+    if (!next || previousWorkers.current === next) return
+    const changes = completedWorkers(previousWorkers.current, next)
+    previousWorkers.current = next
+    if (changes.length) setFeed((rows) => pushFeed(rows, changes))
+    setSlots((current) => reconcileWorkers(current, next))
+  }, [workers.data])
 
   const events = usePoll<RunEvents | undefined>(
     () => (client && runID ? client.runEvents(runID) : Promise.resolve(undefined)),
     client && runID ? POLL_MS : 0,
     [client, runID],
   )
+
+  const runEvents = useMemo(() => {
+    // Events of the run just left never bleed into the next one's panel.
+    return events.data && events.data.runID === runID ? { ...events.data, historical: !liveRun } : undefined
+  }, [events.data, runID, liveRun])
 
   // A failed read is said once, at the top; the picture keeps the last good data.
   const failures: string[] = []
@@ -56,6 +92,7 @@ export function WallApp() {
   if (projectID) {
     note('项目指标', board.error)
     note('执行者名单', workers.error)
+    if (readHistory) note('运行列表', runs.error)
     if (runID) note('运行事件', events.error)
     note('项目名（暂以项目 id 显示）', name.error)
   }
@@ -71,8 +108,10 @@ export function WallApp() {
     projectName: name.data ?? projectID,
     board: board.data,
     workers: workers.data,
-    // Events of the run just left never bleed into the next one's panel.
-    runEvents: events.data?.runID === runID ? events.data : undefined,
+    runEvents,
+    feed,
+    slots,
+    contextHistory,
   }
 
   useEffect(() => {
@@ -136,7 +175,9 @@ export function WallApp() {
         </div>
       )}
       <div className="wall-theme" data-wall-theme={theme.id}>
-        <theme.Component data={data} onPickTheme={openPicker} />
+        <Suspense fallback={<p className="wall-loading" role="status">正在加载主题…</p>}>
+          <theme.Component data={data} onPickTheme={openPicker} />
+        </Suspense>
       </div>
       {picker && (
         <div
@@ -178,7 +219,7 @@ export function WallApp() {
             </div>
             <div className="wall-pk-f">
               <span>按 T 键直接轮换主题 · 选择会被记住</span>
-              <span>画面主题：agent-display（MIT）</span>
+              <span>OPS / SPIDER / NEURAL · agent-display（MIT）</span>
             </div>
           </div>
         </div>

@@ -143,7 +143,11 @@ function Hint({ children }: { children: React.ReactNode }) {
   return <div className="mt-1.5 text-[11px] leading-relaxed text-ink-3">{children}</div>
 }
 
-export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { className?: string; palette?: GraphPalette }) {
+export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE, onToggleIntentColor }: {
+  className?: string
+  palette?: GraphPalette
+  onToggleIntentColor?: () => void
+}) {
   const { colors, boundaries, edges, facts, goals, intents, rings } = palette
   const [open, setOpen] = useSessionState('graph.legendOpen', false)
   const bodyID = useId()
@@ -184,6 +188,11 @@ export function GraphLegend({ className, palette = DEFAULT_GRAPH_PALETTE }: { cl
 
       {open && (
         <div id={bodyID} className="saker-scroll saker-graph-legend-body min-h-0 flex-1 overflow-y-auto border-t border-hairline px-3 py-2.5">
+          {onToggleIntentColor && <button type="button" onClick={onToggleIntentColor} aria-pressed={Boolean(palette.colorByIntent)}
+            className="mb-2 rounded border border-hairline px-2 py-1 text-ink-2 hover:text-ink">
+            按意图着色
+          </button>}
+          {palette.colorByIntent && <Hint>同一意图与其产出事实、连线同色。其余节点与关系保留原图例。</Hint>}
           <GroupTitle>事实（节点）</GroupTitle>
           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
             {FACT_KINDS.map((name) => (

@@ -13,9 +13,10 @@ import type {
   RunPulse,
   WorkerView,
 } from '../../src/lib/types.ts'
-import { intentStopLabel, isIntentStopped, oneLine, statusLabel } from '../../src/lib/format.ts'
+import { intentStopLabel, oneLine, statusLabel } from '../../src/lib/format.ts'
 import { PHASE_LABEL, isPhaseActive, phaseDetail, phaseOf } from '../../src/lib/decider.ts'
 import { projectStatusSummary } from '../../src/lib/project-status.ts'
+import { sortWorkers } from '../../src/lib/worker-order.ts'
 
 function ratioOf(tokens: number | undefined, window: number | undefined): number {
   if (!window || window <= 0 || !tokens || tokens <= 0) return 0
@@ -260,16 +261,6 @@ function workerRow(w: WorkerView, code: string, pulses: Map<string, RunPulse | u
   }
 }
 
-/** The roster's order (web/src/views/Workers.tsx): running first, then stopped, waiting, queued, parked, done. */
-const STATUS_ORDER: Record<string, number> = { running: 0, waiting: 2, pending: 3, parked: 4, done: 5 }
-
-function workerRank(w: WorkerView): number {
-  if (isIntentStopped({ status: w.status as IntentStatus, stopped_by: w.stopped_by, stopped_reason: w.stopped_reason })) {
-    return 1
-  }
-  return STATUS_ORDER[w.status] ?? 6
-}
-
 /** The commander, then the roster running first. Beyond the panel's rows the rest fold into one 「另有」 line. */
 export function executorRows(
   board: BoardResponse | undefined,
@@ -283,9 +274,7 @@ export function executorRows(
   const rows: ExecutorRow[] = board ? [commanderRow(board)] : []
   const room = Math.max(0, limit - rows.length)
   // Array.prototype.sort is stable, so equally ranked workers keep the roster's own order.
-  const ordered = list.toSorted(
-    (a, b) => workerRank(a) - workerRank(b) || (b.created_at > a.created_at ? 1 : b.created_at < a.created_at ? -1 : 0),
-  )
+  const ordered = sortWorkers(list)
   // The fold row takes the panel's last cell, so it costs one worker row: the
   // count it shows is everyone past the rows that are on screen.
   const fold = ordered.length > room
@@ -298,11 +287,13 @@ export function executorRows(
 
 // ---- ledger feed --------------------------------------------------------------
 
-export type FeedVerb = '派发' | '落账' | '完成' | '目标达成'
+export type FeedVerb = '派发' | '落账' | '完成' | '停止' | '目标达成'
 
 export interface FeedEvent {
   verb: FeedVerb
   text: string
+  intentID?: string
+  factKind?: string
 }
 
 export interface FeedRow extends FeedEvent {
@@ -334,23 +325,34 @@ export function seedFeed(board: BoardResponse): FeedEvent[] {
 export function diffFeed(prev: BoardResponse | undefined, next: BoardResponse): FeedEvent[] {
   if (!prev) return []
   const out: FeedEvent[] = []
-  const wasRunning = new Set(prev.running_intents.map((it) => it.id))
-  for (const it of next.running_intents) if (!wasRunning.has(it.id)) out.push({ verb: '派发', text: it.title })
-  const wasListed = new Set(prev.recent_facts.map((f) => f.id))
-  for (const f of next.recent_facts) if (!wasListed.has(f.id)) out.push({ verb: '落账', text: f.title })
-  const wasDone = new Set(prev.done_intents)
-  for (const title of next.done_intents) if (!wasDone.has(title)) out.push({ verb: '完成', text: title })
-  const gained = Math.max(0, next.goals.met - prev.goals.met)
-  if (gained > 0) {
-    // A met goal leaves the open list. Name the ones that left; a goal that was
-    // never in the bounded list is still counted, and the count is what is shown.
-    const stillOpen = new Set(next.goals.open.map((g) => g.id))
-    const left = prev.goals.open.filter((g) => !stillOpen.has(g.id))
-    for (let i = 0; i < gained; i++) {
-      out.push({ verb: '目标达成', text: left[i]?.statement ?? `已达成 ${next.goals.met} / ${next.goals.total}` })
+  const wasRunning = new Map(prev.running_intents.map((it) => [it.id, it.pulse?.run]))
+  for (const it of next.running_intents) {
+    const oldRun = wasRunning.get(it.id)
+    if (!wasRunning.has(it.id) || (oldRun && it.pulse?.run && oldRun !== it.pulse.run)) {
+      out.push({ verb: '派发', text: it.title, intentID: it.id })
     }
   }
+  const wasListed = new Set(prev.recent_facts.map((f) => f.id))
+  for (const f of next.recent_facts) {
+    if (!wasListed.has(f.id)) out.push({ verb: '落账', text: f.title, intentID: f.intent_id, factKind: f.kind })
+  }
+  const wasStopped = new Set(prev.stopped_intents?.map((it) => it.id))
+  for (const it of next.stopped_intents ?? []) {
+    if (!wasStopped.has(it.id)) out.push({ verb: '停止', text: it.title, intentID: it.id })
+  }
+  const gained = Math.max(0, next.goals.met - prev.goals.met)
+  if (gained > 0) {
+    // A bounded open list cannot identify which goals were met or closed.
+    out.push({ verb: '目标达成', text: `已达成 ${next.goals.met} / ${next.goals.total}` })
+  }
   return out
+}
+
+export function completedWorkers(previous: readonly WorkerView[] | undefined, next: readonly WorkerView[]): FeedEvent[] {
+  if (!previous) return []
+  const states = new Map(previous.map((worker) => [worker.intent_id, worker.status]))
+  return next.filter((worker) => states.has(worker.intent_id) && states.get(worker.intent_id) !== 'done' && worker.status === 'done')
+    .map((worker) => ({ verb: '完成', text: worker.title, intentID: worker.intent_id }))
 }
 
 export function pushFeed(rows: readonly FeedRow[], events: readonly FeedEvent[]): FeedRow[] {
