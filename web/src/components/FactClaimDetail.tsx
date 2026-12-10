@@ -63,10 +63,14 @@ export function FactClaimDetail({
         </Badge>
       </div>
 
+      {/* No `saker-reading-copy` in this record: it renders only inside the
+          graph's node panel, a 360px column with a 12px body, and the page's
+          14px reading size made its explanation larger than every row around
+          it. The classes below take the panel's size. */}
       {needsAttention ? (
         <Callout tone="warning">{summary.detail}</Callout>
       ) : summary.detail ? (
-        <div className="saker-reading-copy text-[12px] leading-relaxed text-ink-2">{summary.detail}</div>
+        <div className="text-[12px] leading-relaxed text-ink-2">{summary.detail}</div>
       ) : null}
 
       {fact.withdrawn && (
@@ -120,7 +124,7 @@ export function FactClaimDetail({
                   </span>
                 </div>
                 {review.notes && (
-                  <div className="saker-reading-copy saker-break mt-1 text-[12px] leading-relaxed text-ink-2">
+                  <div className="saker-break mt-1 text-[12px] leading-relaxed text-ink-2">
                     {review.notes}
                   </div>
                 )}
