@@ -328,7 +328,7 @@ test('the bar is the run\'s context occupancy, and nothing without a pulse', () 
       item('in_OPULSEN', '没有脉冲'),
     ],
   })
-  const live = { status: 'running', running: true }
+  const live = { status: 'running', running: true, run_id: 'r' }
   const rows = executorRows(b, [
     worker('in_OPULSEN', { ...live, run_status: 'running' }),
     worker('in_NOWINWW', live),
@@ -348,7 +348,7 @@ test('the bar is the run\'s context occupancy, and nothing without a pulse', () 
 
 test('the small line says what the run is doing, in the order the sources are trusted', () => {
   const pulse = (extra: object) => ({ run: 'r', started_at: at(0), idle_seconds: 0, events: 1, ...extra })
-  const live = (intent: string, extra: object = {}) => worker(intent, { status: 'running', running: true, ...extra })
+  const live = (intent: string, extra: object = {}) => worker(intent, { status: 'running', running: true, run_id: 'r', ...extra })
   const stages = (b: BoardResponse, workers: WorkerView[]) =>
     (executorRows(b, workers).rows as Executor[]).slice(1).map((row) => row.stage)
   // The pulse's last tool outranks its last event kind, which outranks the worker's.
@@ -423,7 +423,8 @@ test('between two boards only additions are events', () => {
   })
   const next = board({
     running_intents: [item('in_2', '新派的方向')],
-    recent_facts: [item('f_2', '新事实', { intent_id: 'in_2', kind: 'service' })],
+    generated_at: at(31),
+    recent_facts: [item('f_2', '新事实', { created_at: at(30, 15), intent_id: 'in_2', kind: 'service' })],
     stopped_intents: [item('in_1', '一直在跑')],
     done_intents: ['做完的新意图', '做完的旧方向'],
     goals: { total: 3, met: 1, open: [goal('g2'), goal('g3')] },
@@ -438,6 +439,20 @@ test('between two boards only additions are events', () => {
   assert.deepEqual(diffFeed(prev, board({ ...prev, generated_at: at(31) })), [])
   // The first board is not a difference.
   assert.deepEqual(diffFeed(undefined, next), [])
+})
+
+test('a bounded fact window can admit older rows without reporting a new ledger entry', () => {
+  const prev = board({ generated_at: at(30), recent_facts: [item('f_visible', '已显示')] })
+  const next = board({
+    generated_at: at(31),
+    recent_facts: [
+      item('f_backfill', '先前排在窗口之外', { created_at: at(29) }),
+      item('f_new', '刚入账', { created_at: at(30, 10), kind: 'note' }),
+    ],
+  })
+  // A withdrawal freed a slot while another fact was recorded in the same poll.
+  assert.deepEqual(diffFeed(prev, next), [{ verb: '落账', text: '刚入账', intentID: undefined, factKind: 'note' }])
+  assert.deepEqual(diffFeed(prev, { ...next, recent_facts: [next.recent_facts[0]] }), [])
 })
 
 test('a second intent with the same title still emits its own completion', () => {

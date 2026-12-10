@@ -54,7 +54,7 @@ export default function SpiderTheme(props: WallThemeProps) {
               <h2>账本飞轮</h2>
               <OpsStageView goals={board?.goals.open ?? []} caption={hubCaption(board)} band={bandItems(board)} />
             </div>
-            <ScenePanel title="账本事件"><SceneFeed rows={data.feed} limit={5} /></ScenePanel>
+            <ScenePanel title="账本事件" className="spider-feed"><SceneFeed rows={data.feed} limit={5} /></ScenePanel>
           </div>
         </section>
         <section className="spider-details">

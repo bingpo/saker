@@ -38,6 +38,17 @@
   --ink2: var(--scene-accent); --mute: var(--scene-muted); --cjk: var(--wall-display);
 }
 .ion-lower .ops-ph h2 { color: var(--scene-accent); font-size: 13px; }
+.ion-feed { overflow-y: auto; }
+@media (max-width: 960px) {
+  .ion-layout { position: relative; inset: auto; padding: 12px; grid-template-rows: none; }
+  .ion-status { flex: 1 1 100%; max-width: none; }
+  .ion-perspective { display: none; }
+  .ion-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); height: auto; padding: 10px; transform: none; }
+  .ion-column ul { max-height: 16rem; }
+  .ion-lower { grid-template-columns: minmax(0,1fr); }
+  .ion-workers { grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); }
+  .ion-lower .ops-panel { height: 230px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .ion-circuit::after { animation: none; }
   .ion-cards { transition: none; }

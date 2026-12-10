@@ -41,7 +41,7 @@ export const OpsTyperPanel = memo(function OpsTyperPanel({ events, meta }: { eve
     view.current = typer
     settled.current = matchMedia('(prefers-reduced-motion: reduce)').matches
     const measure = () => {
-      fit.current = Math.max(4, Math.floor(el.clientHeight / 13))
+      fit.current = Math.max(4, Math.floor(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight)))
       typer.render(state.current, fit.current, idle.current)
     }
     measure()

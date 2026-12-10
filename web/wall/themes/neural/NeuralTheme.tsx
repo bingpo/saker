@@ -98,7 +98,7 @@ export default function NeuralTheme(props: WallThemeProps) {
   const active = isPhaseActive(phase)
   const tokens = active ? commander?.context_tokens : undefined
   const window = active ? commander?.context_window : undefined
-  const heat = slots.map((slot) => contextHeat(data.contextHistory, slot?.worker.intent_id ?? null, slot?.worker.running ?? false, Date.parse(board?.generated_at ?? '')))
+  const heat = slots.map((slot) => contextHeat(data.contextHistory, slot?.pulse?.run, Date.parse(board?.generated_at ?? '')))
   const peak = Math.max(1, ...heat.flat())
   const factCounts = [
     ['事实', board?.facts.total], ['带证据', board?.facts.with_evidence], ['仅引用', board?.facts.with_refs_only], ['已撤回', board?.facts.withdrawn],
@@ -110,7 +110,6 @@ export default function NeuralTheme(props: WallThemeProps) {
   ] as const
   return <main className="neural-theme">
     <FixedBoard>
-      <canvas className="neural-gl" ref={canvas} aria-label="神经星环，拖动环绕，滚轮缩放" />
       <div className="neural-hud">
         <SceneHeader {...props} name="NEURAL">
           <button type="button" onClick={rotateView}>视角 · {VIEW_NAMES[view]} [V]</button>
@@ -126,16 +125,19 @@ export default function NeuralTheme(props: WallThemeProps) {
             selected={Boolean(slot && i + 1 === focused)} onSelect={slot ? () => toggle(slot.worker.intent_id) : undefined} />)}
           {workers.length > SLOT_COUNT && <p>另有 {workers.length - SLOT_COUNT} 个执行者</p>}
         </section>
-        {!unavailable && [null, ...slots].map((slot, i) => <button type="button" key={i}
-          ref={(element) => { labels.current[i] = element }}
-          className="neural-anchor" title={slot?.worker.title} disabled={i > 0 && !slot}
-          aria-pressed={Boolean(i > 0 && focused === i)}
-          onClick={() => slot ? toggle(slot.worker.intent_id) : setSelected(undefined)}>
-          <span>{slot ? workerTag(slot.worker) : i === 0 ? '指挥官' : '空位'}</span>
-          {slot?.ratio != null && <progress aria-label="上下文占用" value={slot.ratio} max={1} />}
-          {slot?.state === 'stopped' && <small>已停止</small>}
-        </button>)}
-        {unavailable && <p className="neural-unavailable" role="status">当前浏览器无法显示 WebGL 星环</p>}
+        <div className="neural-stage">
+          <canvas className="neural-gl" ref={canvas} aria-label="神经星环，拖动环绕，滚轮缩放" />
+          {!unavailable && [null, ...slots].map((slot, i) => <button type="button" key={i}
+            ref={(element) => { labels.current[i] = element }}
+            className="neural-anchor" title={slot?.worker.title} disabled={i > 0 && !slot}
+            aria-pressed={Boolean(i > 0 && focused === i)}
+            onClick={() => slot ? toggle(slot.worker.intent_id) : setSelected(undefined)}>
+            <span>{slot ? workerTag(slot.worker) : i === 0 ? '指挥官' : '空位'}</span>
+            {slot?.ratio != null && <progress aria-label="上下文占用" value={slot.ratio} max={1} />}
+            {slot?.state === 'stopped' && <small>已停止</small>}
+          </button>)}
+          {unavailable && <p className="neural-unavailable" role="status">当前浏览器无法显示 WebGL 星环</p>}
+        </div>
         <aside className="neural-aside">
           <ScenePanel title="上下文增长 · 近 30 秒">
             <div className="neural-heat">

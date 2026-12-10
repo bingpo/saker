@@ -166,6 +166,20 @@ test('two Vite entries, two React roots: the wall mounts no part of the console 
   assert.doesNotMatch(read(join(webRoot, 'src/main.tsx')), /wall/)
 })
 
+test('the wall keeps its controls and ledger rows readable after changing viewport size', () => {
+  const shared = read(join(webRoot, 'wall/themes/shared/scene.css'))
+  const compact = shared.slice(shared.indexOf('@media (max-width: 960px)'))
+  // Scaling the full board at phone widths produced seven-pixel-high controls.
+  assert.match(compact, /\.scene-frame\s*\{[^}]*overflow:\s*auto/)
+  assert.match(compact, /\.scene-board\s*\{[^}]*width:\s*auto[^}]*transform:\s*none/)
+  assert.match(compact, /\.scene-header button\s*\{[^}]*min-height:\s*44px/)
+  // SPIDER's fixed event row left the fifth item below a clipped panel.
+  const spider = read(join(webRoot, 'wall/themes/spider/spider.css'))
+  assert.match(spider, /\.spider-side\s*\{[^}]*grid-template-rows:\s*minmax\(0,1fr\) auto/)
+  const ops = read(join(webRoot, 'wall/themes/ops/ops.css'))
+  assert.match(ops, /\.ops-stat \.ops-k\s*\{[^}]*font-size:\s*11px/)
+})
+
 test('the embedded wall shell loads the built bundle and is served to revalidate', () => {
   const html = read(join(repoRoot, 'internal/web/static/wall/index.html'))
   assert.match(html, /<html lang="zh-CN">/)

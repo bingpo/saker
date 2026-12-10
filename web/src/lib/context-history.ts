@@ -11,19 +11,19 @@ export function appendContextSample(history: readonly ContextSample[], previous:
   const growth: Record<string, number> = {}
   for (const { id, pulse } of next.running_intents) {
     const prior = before.get(id)
-    if (pulse && prior?.run === pulse.run && pulse.context_tokens != null && prior.context_tokens != null) {
-      growth[id] = Math.max(0, pulse.context_tokens - prior.context_tokens)
+    if (pulse?.run && prior?.run === pulse.run && pulse.context_tokens != null && prior.context_tokens != null) {
+      growth[pulse.run] = Math.max(0, pulse.context_tokens - prior.context_tokens)
     }
   }
   return [...history.filter((sample) => sample.at > at - WINDOW_MS), { at, growth }]
 }
 
-export function contextHeat(history: readonly ContextSample[], id: string | null, running: boolean, at: number) {
+export function contextHeat(history: readonly ContextSample[], runID: string | undefined, at: number) {
   const bins: number[] = Array(6).fill(0)
-  if (id && running) {
+  if (runID) {
     for (const sample of history) {
       const column = 5 - Math.floor((at - sample.at) / 5000)
-      if (column >= 0 && column < bins.length) bins[column] += sample.growth[id] ?? 0
+      if (column >= 0 && column < bins.length) bins[column] += sample.growth[runID] ?? 0
     }
   }
   return bins

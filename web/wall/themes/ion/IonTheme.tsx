@@ -28,7 +28,7 @@ export default function IonTheme(props: WallThemeProps) {
       <div className="ion-layout">
         <SceneHeader {...props} name="ION">
           <div className="ion-status"><b>{status?.main}</b><span title={status?.sub}>{status?.sub}</span></div>
-          <button type="button" aria-pressed={flat} onClick={() => setFlat((previous) => !previous)}>
+          <button className="ion-perspective" type="button" aria-pressed={flat} onClick={() => setFlat((previous) => !previous)}>
             {flat ? '透视视图' : '平面视图'}
           </button>
         </SceneHeader>
@@ -48,7 +48,7 @@ export default function IonTheme(props: WallThemeProps) {
             <div className="ion-workers">{workers.slice(0, 8).map((worker, i) => <WorkerCard key={worker.worker.intent_id} slot={worker} number={i + 1} />)}</div>
             {(data.workers?.length ?? 0) > 8 && <p>另有 {(data.workers?.length ?? 0) - 8} 个执行者</p>}
           </ScenePanel>
-          <ScenePanel title="账本事件"><SceneFeed rows={data.feed} limit={8} /></ScenePanel>
+          <ScenePanel title="账本事件" className="ion-feed"><SceneFeed rows={data.feed} limit={8} /></ScenePanel>
           <OpsTyperPanel events={data.runEvents} meta={data.runEvents?.runID ?? ''} />
         </div>
       </div>

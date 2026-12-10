@@ -1,6 +1,6 @@
 import type { BoardResponse, WorkerView } from '../../src/lib/types.ts'
 import { sortWorkers, workerStopped } from '../../src/lib/worker-order.ts'
-import type { FeedRow } from './adapt.ts'
+import { matchingRunPulse, type FeedRow } from './adapt.ts'
 
 export const SLOT_COUNT = 12
 export const FACT_KINDS = ['vuln', 'cred', 'host', 'service', 'loot', 'artifact', 'note'] as const
@@ -20,7 +20,7 @@ export function sceneWorkers(board: BoardResponse | undefined, workers: readonly
   return slots.map((id) => {
     const worker = id ? roster.get(id) : undefined
     if (!worker) return null
-    const pulse = worker.running ? running.get(worker.intent_id) : undefined
+    const pulse = matchingRunPulse(worker, running.get(worker.intent_id))
     const tokens = pulse?.context_tokens
     const window = pulse?.context_window
     const state = worker.running ? 'running' : stopped.has(worker.intent_id) || workerStopped(worker) ? 'stopped' : worker.status

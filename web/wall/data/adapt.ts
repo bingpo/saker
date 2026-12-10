@@ -245,8 +245,13 @@ function stageOf(w: WorkerView, pulse: RunPulse | undefined): string {
   )
 }
 
+/** The roster and board poll independently and can briefly describe different runs. */
+export function matchingRunPulse(worker: WorkerView, pulse: RunPulse | undefined): RunPulse | undefined {
+  return worker.running && worker.run_id && pulse?.run === worker.run_id ? pulse : undefined
+}
+
 function workerRow(w: WorkerView, code: string, pulses: Map<string, RunPulse | undefined>): Executor {
-  const pulse = pulses.get(w.intent_id)
+  const pulse = matchingRunPulse(w, pulses.get(w.intent_id))
   const stage = stageOf(w, pulse)
   const title = oneLine(w.title)
   return {
@@ -333,8 +338,15 @@ export function diffFeed(prev: BoardResponse | undefined, next: BoardResponse): 
     }
   }
   const wasListed = new Set(prev.recent_facts.map((f) => f.id))
-  for (const f of next.recent_facts) {
-    if (!wasListed.has(f.id)) out.push({ verb: '落账', text: f.title, intentID: f.intent_id, factKind: f.kind })
+  // A bounded list can admit an older fact when a newer one is withdrawn.
+  // Only report newly visible facts recorded since the prior board snapshot.
+  const previousAt = Date.parse(prev.generated_at)
+  const additions = next.recent_facts
+    .map((fact) => ({ fact, at: Date.parse(fact.created_at) }))
+    .filter(({ fact, at }) => !wasListed.has(fact.id) && at > previousAt)
+    .toSorted((a, b) => a.at - b.at)
+  for (const { fact } of additions) {
+    out.push({ verb: '落账', text: fact.title, intentID: fact.intent_id, factKind: fact.kind })
   }
   const wasStopped = new Set(prev.stopped_intents?.map((it) => it.id))
   for (const it of next.stopped_intents ?? []) {

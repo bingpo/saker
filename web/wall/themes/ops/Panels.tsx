@@ -8,23 +8,26 @@ import type { ExecutorList, ExecutorRow, FeedRow } from '../../data/adapt.ts'
 const pad = (n: number, width: number) => String(n).padStart(width, '0')
 
 /** Upstream shows `floor(height / line)` feed rows and clips the older ones. */
-function useFits(ref: RefObject<HTMLElement | null>, line: number, least: number): number {
+function useFits(ref: RefObject<HTMLElement | null>, least: number): number {
   const [fit, setFit] = useState(least)
   useEffect(() => {
     const el = ref.current
     if (!el) return
-    const measure = () => setFit(Math.max(least, Math.floor(el.clientHeight / line)))
+    const measure = () => {
+      const lineHeight = parseFloat(getComputedStyle(el).lineHeight)
+      setFit(Math.max(least, Math.floor(el.clientHeight / lineHeight)))
+    }
     measure()
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [ref, line, least])
+  }, [ref, least])
   return fit
 }
 
 export const OpsFeedPanel = memo(function OpsFeedPanel({ rows, facts, intents }: { rows: readonly FeedRow[]; facts: number | undefined; intents: number | undefined }) {
   const ref = useRef<HTMLOListElement>(null)
-  const fit = useFits(ref, 13.5, 4)
+  const fit = useFits(ref, 4)
   const shown = rows.slice(Math.max(0, rows.length - fit))
   const meta = facts === undefined || intents === undefined ? '' : `${facts} 事实 · ${intents} 意图`
   return (

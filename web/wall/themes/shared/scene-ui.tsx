@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useClock, useFullscreen } from '../../lib/hooks.ts'
 import { workerTag, type FeedRow } from '../../data/adapt.ts'
 import type { SceneWorker } from '../../data/scene.ts'
@@ -19,7 +19,7 @@ export function FixedBoard({ children }: { children: ReactNode }) {
     return () => observer.disconnect()
   }, [])
   return <div className="scene-frame" ref={frame}>
-    <div className="scene-board" style={{ transform: `translate(-50%, -50%) scale(${scale})` }}>{children}</div>
+    <div className="scene-board" style={{ '--scene-scale': scale } as CSSProperties}>{children}</div>
   </div>
 }
 

@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { appendContextSample, contextHeat } from '../src/lib/context-history.ts'
 import type { BoardResponse, WorkerView } from '../src/lib/types.ts'
-import { EMPTY_SLOTS, reconcileWorkers, scenePulses } from '../wall/data/scene.ts'
+import { EMPTY_SLOTS, reconcileWorkers, scenePulses, sceneWorkers } from '../wall/data/scene.ts'
 import { latestFinishedRun } from '../wall/data/typer.ts'
+import { executorRows, type Executor } from '../wall/data/adapt.ts'
 
 function worker(id: string, running = false): WorkerView {
   return { intent_id: id, participant_id: `pt_${id}`, title: id, created_at: '', status: running ? 'running' : 'pending', running, can_kill: false }
@@ -28,9 +29,28 @@ test('context heat records same-run growth, ages out old readings and blanks ina
   // Compaction and a replacement run must not turn absolute context into growth.
   samples = appendContextSample(samples, at(6, 580), at(11, 5))
   samples = appendContextSample(samples, at(11, 5), at(16, 1500, 'run2'))
-  assert.deepEqual(contextHeat(samples, 'intent', true, 16000), [0, 0, 0, 80, 0, 0])
-  assert.deepEqual(contextHeat(samples, 'intent', false, 16000), [0, 0, 0, 0, 0, 0])
-  assert.deepEqual(contextHeat(samples, 'intent', true, 36000), [0, 0, 0, 0, 0, 0])
+  assert.deepEqual(contextHeat(samples, 'run1', 16000), [0, 0, 0, 80, 0, 0])
+  assert.deepEqual(contextHeat(samples, 'run2', 16000), [0, 0, 0, 0, 0, 0])
+  assert.deepEqual(contextHeat(samples, undefined, 16000), [0, 0, 0, 0, 0, 0])
+  assert.deepEqual(contextHeat(samples, 'run1', 36000), [0, 0, 0, 0, 0, 0])
+})
+
+test('the worker roster and scene omit context from a different run of the same intent', () => {
+  const current = { ...worker('intent', true), run_id: 'new' }
+  const stale = { running_intents: [{ id: 'intent', pulse: {
+    run: 'old', context_tokens: 32000, context_window: 64000, last_kind: 'old event',
+  } }] } as BoardResponse
+  // A newer roster poll can arrive before the board sees the replacement run.
+  const slot = sceneWorkers(stale, [current], ['intent'])[0]
+  assert.deepEqual([slot?.pulse, slot?.tokens, slot?.ratio], [undefined, undefined, null])
+  const row = executorRows(stale, [current]).rows[1] as Executor
+  assert.deepEqual([row.ratio, row.stage], [0, '运行中'])
+
+  const fresh = { ...stale, running_intents: [{ id: 'intent', pulse: {
+    ...stale.running_intents[0].pulse!, run: 'new',
+  } }] } as BoardResponse
+  assert.equal(sceneWorkers(fresh, [current], ['intent'])[0]?.ratio, 0.5)
+  assert.equal((executorRows(fresh, [current]).rows[1] as Executor).ratio, 0.5)
 })
 
 test('a theme mount never replays history and a later stop drives a pulse', () => {
