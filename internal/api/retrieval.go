@@ -27,7 +27,12 @@ func factQuery(r *http.Request) (retrieval.FactQuery, error) {
 	default:
 		return retrieval.FactQuery{}, fmt.Errorf("status 只能是 active 或 withdrawn：事实已没有核验状态")
 	}
-	return retrieval.FactQuery{Session: harnessSession(r), Mode: q.Get("mode"), Q: q.Get("q"), Kind: q.Get("kind"), Intent: q.Get("intent"), Status: status, Tag: q.Get("tag"), Cursor: q.Get("cursor"), Limit: limit, Ascending: q.Get("order") == "oldest", Sort: q.Get("sort")}, nil
+	session := harnessSession(r)
+	run := ""
+	if !session {
+		run = q.Get("run")
+	}
+	return retrieval.FactQuery{Session: session, Mode: q.Get("mode"), Q: q.Get("q"), Kind: q.Get("kind"), Intent: q.Get("intent"), Run: run, Status: status, Tag: q.Get("tag"), Cursor: q.Get("cursor"), Limit: limit, Ascending: q.Get("order") == "oldest", Sort: q.Get("sort")}, nil
 }
 
 // factPageJSON is retrieval.FactPage with each row carrying the derived

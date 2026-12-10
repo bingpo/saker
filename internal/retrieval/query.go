@@ -60,6 +60,7 @@ type FactQuery struct {
 	Q       string `json:"q,omitempty"`
 	Kind    string `json:"kind,omitempty"`
 	Intent  string `json:"intent,omitempty"`
+	Run     string `json:"run,omitempty"`
 	// Status selects by the only state a fact records: active (not withdrawn)
 	// or withdrawn. Empty means every row. An unknown value is a request error,
 	// never an empty page.
@@ -188,7 +189,8 @@ func Facts(s *store.Store, q FactQuery) (FactPage, error) {
 	terms := strings.Fields(strings.ToLower(q.Q))
 	for i := range facts {
 		f := &facts[i]
-		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && original[i].IntentID != q.Intent {
+		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && original[i].IntentID != q.Intent ||
+			q.Run != "" && original[i].SourceRunID != q.Run {
 			continue
 		}
 		if matchStatus != nil && !matchStatus(*f) {

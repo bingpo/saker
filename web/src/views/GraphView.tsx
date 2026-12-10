@@ -216,7 +216,7 @@ const VIEW_ALIASES: Record<string, { view: ViewID; tab?: TabID }> = {
 // authorization request (Access), a stale goal receipt (状态) and one fact's
 // claim/review/evidence panel (图谱). All are the same param-on-existing-view
 // pattern as `run`/`intent` — no new route.
-const RECORD_KEYS = ['run', 'run_group', 'run_status', 'intent', 'vuln', 'call', 'session', 'id', 'handoff', 'goal', 'fact', 'report', 'participant', 'request'] as const
+const RECORD_KEYS = ['run', 'run_group', 'run_status', 'evidence_run', 'intent', 'vuln', 'call', 'session', 'id', 'handoff', 'goal', 'fact', 'report', 'participant', 'request'] as const
 type RecordKey = (typeof RECORD_KEYS)[number]
 
 const RECORD_OWNERS: Record<RecordKey, ViewID> = {
@@ -225,6 +225,7 @@ const RECORD_OWNERS: Record<RecordKey, ViewID> = {
   run_status: 'runs',
   intent: 'state',
   vuln: 'evidence',
+  evidence_run: 'evidence',
   // One exact call to point at, and the session that owns it when the run id is
   // not known yet (an approval names its session, not its run).
   call: 'runs',
@@ -312,6 +313,7 @@ function recordTab(view: ViewID, params: URLSearchParams): TabID | undefined {
   // 一条漏洞记录由漏洞 tab 渲染；`?vuln=` 单独出现时 resolveRoute 也已补上
   // `view=vulns`，这里保证显式 `?view=evidence&vuln=…` 也打开那个 tab。
   if (view === 'evidence' && params.get('vuln')) return 'vulns'
+  if (view === 'evidence' && params.get('evidence_run')) return 'evidence'
   return undefined
 }
 
@@ -581,7 +583,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
       // the panel later must not re-open an approval the operator already read.
       // `fact` is the same: a report/premise link names one record to read now,
       // and a remembered `?fact=` would reopen it after the operator moved on.
-      if (key === 'call' || key === 'session' || key === 'fact' || key === 'handoff' || key === 'request' || key === 'run_status') continue
+      if (key === 'call' || key === 'session' || key === 'fact' || key === 'handoff' || key === 'request' || key === 'run_status' || (key === 'evidence_run' && (returning || tab !== 'evidence'))) continue
       // A link from the graph filters this visit. The communication rail still
       // opens the whole conversation when coming from another page.
       if (key === 'participant' && returning) continue
@@ -765,7 +767,15 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         onOpenFact={openFact}
       />
     ) : view === 'evidence' ? (
-      <EvidenceHub tab={tab as EvidenceTab} onTab={selectTab} lockedProject={current} />
+      <EvidenceHub
+        tab={tab as EvidenceTab}
+        onTab={selectTab}
+        lockedProject={current}
+        evidenceRunID={route.params.get('evidence_run') ?? ''}
+        onClearEvidenceRun={() => openView('evidence', { tab: 'evidence', params: { evidence_run: undefined } })}
+        onOpenRun={openRun}
+        onOpenFact={openFact}
+      />
     ) : view === 'runs' ? (
       <RunCenter
         tab={tab as RunTab}
@@ -773,6 +783,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         onOpenIntent={openIntent}
         onOpenGraphIntent={(id) => openGraphNode(`s:${id}`)}
         onOpenRun={openRun}
+        onOpenEvidence={(id) => openView('evidence', { tab: 'evidence', params: { evidence_run: id, vuln: undefined } })}
       />
     ) : view === 'messages' ? (
       <MessagesView

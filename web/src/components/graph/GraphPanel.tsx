@@ -159,7 +159,7 @@ export function GraphPanel({
   // window: the rail and the dock itself leave far less room than innerWidth.
   const stageWidth = useViewWidth()
   const basePalette = useGraphPalette()
-  const [colorByIntent, setColorByIntent] = useState(false)
+  const [colorByIntent, setColorByIntent] = useSessionState('graph.colorByIntent', false)
   const palette = useMemo(() => ({ ...basePalette, colorByIntent }), [basePalette, colorByIntent])
   const compactMap = stageWidth > 0 && stageWidth < NARROW_MAP_PX
   const [minimapOpen, setMinimapOpen] = useState(false)
@@ -478,6 +478,11 @@ export function GraphPanel({
   // follow their parent only in the drawing gate.
   const { facts, intents, goals } = graph.data ?? {}
   const timeline = useMemo(() => buildTimelineFromSnapshot({ facts, intents, goals }), [facts, intents, goals])
+  const tickerRecords = useMemo(() => new Map<string, { kind: string; title: string }>([
+    ...(facts ?? []).map((f) => [`f:${f.id}`, { kind: '事实', title: f.title }] as const),
+    ...(intents ?? []).map((i) => [`s:${i.id}`, { kind: '意图', title: i.title }] as const),
+    ...(goals ?? []).map((g) => [`g:${g.id}`, { kind: '目标', title: g.statement }] as const),
+  ]), [facts, intents, goals])
   const timelineUsable = timeline.order.length > 1
   const timeCursor = timelineCursor(timeline, timeAnchor)
   const setTimeCursor = useCallback((cursor: number | null) => {
@@ -545,11 +550,12 @@ export function GraphPanel({
     [timeRanks, timelineOpen, timeCursor],
   )
   const relationRoot = node?.meta?.intent ? `s:${node.meta.intent.id}` : node?.id
+  const relationModel = node?.meta?.intent ? fullModel : model
   const relations = useMemo(() => relationRoot ? graphRelations(
-    model,
+    relationModel,
     relationRoot,
     timeGate ? id => revealedIn(timeGate.rank, timeGate.cursor, id) : undefined,
-  ) : [], [model, relationRoot, timeGate])
+  ) : [], [relationModel, relationRoot, timeGate])
   const relationLabels = useMemo(() => new Set(relations.flatMap(group => group.nodes.map(node => node.id))), [relations])
 
   // Locate one search hit: a boundary is a reference the snapshot does not
@@ -604,6 +610,24 @@ export function GraphPanel({
   const timelineAt = timeline.order.length
     ? timeline.times[Math.min(timeline.order.length - 1, timeCursor ?? timeline.order.length - 1)]
     : ''
+
+  const timelineRecord = timelineOpen ? timeline.order[timeCursor ?? timeline.order.length - 1] : undefined
+  const timedRecord = useMemo(() => {
+    if (!timelineRecord) return undefined
+    const entry = tickerRecords.get(timelineRecord)
+    if (!entry) return undefined
+    return { ...entry, visible: model.byId.has(timelineRecord) }
+  }, [timelineRecord, tickerRecords, model])
+  const [replayMark, setReplayMark] = useState<string>()
+  useEffect(() => {
+    if (!timelineRecord) {
+      setReplayMark(undefined)
+      return
+    }
+    setReplayMark(timelineRecord)
+    const timer = window.setTimeout(() => setReplayMark(undefined), 1400)
+    return () => window.clearTimeout(timer)
+  }, [timelineRecord])
 
   const toggleTimeline = () => {
     if (timelinePlaying) {
@@ -697,7 +721,7 @@ export function GraphPanel({
     }
     // A boundary node is a not-yet-loaded reference: ask the snapshot for its
     // neighborhood instead of pinning a node the model does not have.
-    const picked = model.byId.get(id)
+    const picked = model.byId.get(id) ?? fullModel.byId.get(id)
     if (picked?.boundary) {
       void graph.focus(picked.boundary)
       return
@@ -849,6 +873,7 @@ export function GraphPanel({
         ready={graphReady}
         showHelpers={filters.showHelpers}
         timeGate={timeGate}
+        replayMark={replayMark}
         hoverPreview={hoverPreview}
         coldDim={coldDim}
         onSelect={handleCanvasSelect}
@@ -918,6 +943,12 @@ export function GraphPanel({
         pending={timeline.order.length - timelineRevealed}
         untimed={timeline.untimed.length}
         atLabel={timelineAt ? fmtTime(timelineAt) : '—'}
+        record={timedRecord}
+        onOpenRecord={timelineRecord && timedRecord?.visible ? () => {
+          setTimelinePlaying(false)
+          handleCanvasSelect(timelineRecord)
+          canvas.current?.focusNode(timelineRecord, { rightInset: dock.width })
+        } : undefined}
         firstLabel={timelineUsable ? fmtTime(timeline.times[0]) : undefined}
         lastLabel={timelineUsable ? fmtTime(timeline.times[timeline.times.length - 1]) : undefined}
         onCursor={(next) => {
@@ -938,6 +969,8 @@ export function GraphPanel({
       />
 
       <GraphToolbar
+        colorByIntent={colorByIntent}
+        onToggleIntentColor={() => setColorByIntent(!colorByIntent)}
         chatDock={chatDock}
         onToggleChatDock={() => {
           setChatDock((open) => !open)
@@ -1030,7 +1063,7 @@ export function GraphPanel({
             </div>
           )}
 
-          <GraphLegend palette={palette} onToggleIntentColor={() => setColorByIntent((previous) => !previous)} />
+          <GraphLegend palette={palette} />
 
           <CommanderCard board={board} key={String(compactMap)} compact={compactMap} onOpen={() => onNavigate('decisions')} />
         </div>
@@ -1065,9 +1098,11 @@ export function GraphPanel({
           <GraphNodePanel
             node={node}
             relations={relations}
+            path={node.meta?.intent ? chain?.hops.filter(hop =>
+              hop.type !== 'ghost' && (!timeGate || revealedIn(timeGate.rank, timeGate.cursor, hop.id))) : undefined}
             onSelectRelation={id => {
               handleCanvasSelect(id)
-              if (!model.byId.get(id)?.boundary) canvas.current?.focusNode(id, { rightInset: dock.width })
+              if (model.byId.has(id) && !model.byId.get(id)?.boundary) canvas.current?.focusNode(id, { rightInset: dock.width })
             }}
             facts={graph.data?.facts ?? []}
             runs={runs.data ?? []}

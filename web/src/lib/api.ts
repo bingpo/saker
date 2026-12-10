@@ -717,7 +717,7 @@ export const api = {
   // are `active|withdrawn` (internal/api/retrieval.go factQuery): withdrawn rows
   // are audit material, active rows are everything still in the ledger. There is
   // no verification-status filter any more.
-  factsPage: (params: {mode?:string;q?:string;kind?:string;intent?:string;status?:'active'|'withdrawn';tag?:string;cursor?:string;limit?:number} = {}, options?: RequestOptions) =>
+  factsPage: (params: {mode?:string;q?:string;kind?:string;intent?:string;run?:string;status?:'active'|'withdrawn';tag?:string;cursor?:string;limit?:number} = {}, options?: RequestOptions) =>
     get<FactRead>(`${pbase()}/api/facts${queryString(params)}`, options),
   facts: (params: { q?: string; kind?: string; intent?: string; limit?: number } = {}) => {
     const suffix = queryString({

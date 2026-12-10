@@ -449,6 +449,8 @@ export interface Fact {
   claim_hash?: string
   /** When the observation happened (not when it was recorded). */
   observed_at?: string
+  /** Run that supplied the recorded fact, when the ledger has that provenance. */
+  source_run_id?: string
   /** Execution-site reference the observation came from (context, not a hash). */
   execution_context_ref?: string
   id: string

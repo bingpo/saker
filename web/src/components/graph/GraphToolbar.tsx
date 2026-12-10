@@ -1,7 +1,7 @@
 // The graph canvas toolbar (T6, docs/33 §4.6): the draw controls plus the view popover.
 // Buttons only report intent; the page owns the state and the canvas ref.
 //
-// 这排只留在画布上真正高频的六个动作：下发 →（放大 / 缩小 / 适配 / 重新布局）→ 视图。
+// 绘图工具栏提供下发、缩放、适配、重新布局、着色和视图。
 // 时间轴与悬停预览是低频开关，收进「视图」的「显示」段——条上不再既有时针又有箭头，
 // 也不再有第三条分隔线（291px 宽里三条线全是噪点）。
 //
@@ -14,6 +14,7 @@ import {
   MessageSquare,
   MousePointer,
   Network,
+  Palette,
   RotateCcw,
   SlidersHorizontal,
   Tags,
@@ -44,6 +45,8 @@ export interface GraphToolbarProps {
   onFit: () => void
   /** Discard manual node drops and restore the computed layout. */
   onRelayout: () => void
+  colorByIntent?: boolean
+  onToggleIntentColor?: () => void
   /** The time axis strip at the map footer; off means it takes no height. */
   timelineOpen: boolean
   onToggleTimeline: () => void
@@ -202,6 +205,8 @@ export function GraphToolbar({
   onZoom,
   onFit,
   onRelayout,
+  colorByIntent,
+  onToggleIntentColor,
   timelineOpen,
   onToggleTimeline,
   timelineCounts,
@@ -270,6 +275,20 @@ export function GraphToolbar({
       >
         <RotateCcw className={ICON} />
       </Button>
+      {onToggleIntentColor && (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          className={`saker-graph-tool-text ${BOX} ${colorByIntent ? ON : ''}`}
+          aria-label="按意图着色"
+          aria-pressed={Boolean(colorByIntent)}
+          title={colorByIntent ? '当前按意图着色，点击切换为类别与状态' : '当前按类别与状态着色，点击切换为意图'}
+          onClick={onToggleIntentColor}
+        >
+          <Palette className={ICON} />
+          <span>{colorByIntent ? '意图' : '类别与状态'}</span>
+        </Button>
+      )}
       <Popover open={viewOpen} onOpenChange={setViewOpen}>
         <PopoverTrigger asChild>
           <Button

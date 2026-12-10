@@ -75,6 +75,25 @@ function timelineSwitch(): any {
   return buttons().find((node: any) => node.props['aria-label'] === '时间轴')
 }
 
+test('a timeline position names the ledger record and only offers to open a visible node', async () => {
+  let opened = 0
+  const position = { kind: '事实', title: '同一事实的完整标题', visible: true }
+  await act(async () => {
+    renderer = create(React.createElement(GraphTimeline, { ...axis, record: position, onOpenRecord: () => { opened++ } }))
+  })
+  const link = buttons().find(button => button.props.title === position.title)
+  assert.ok(link)
+  link.props.onClick()
+  assert.equal(opened, 1)
+
+  // A record excluded by the current graph filters still has a timeline position.
+  await act(async () => {
+    renderer!.update(React.createElement(GraphTimeline, { ...axis, record: { ...position, visible: false } }))
+  })
+  assert.equal(buttons().some(button => button.props.title === position.title), false)
+  assert.match(JSON.stringify(renderer!.toJSON()), /当前视图未显示/)
+})
+
 test('closed: the axis renders nothing, not even a summary line', async () => {
   await act(async () => {
     renderer = create(React.createElement(GraphTimeline, { ...axis, open: false }))

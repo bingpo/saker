@@ -884,7 +884,7 @@
   --graph-tool-size: clamp(32px, 2.1cqi, 40px);
   --graph-tool-row: calc(var(--graph-tool-size) + 10px);
   --graph-filter-offset: 0px;
-  --graph-timeline-height: 5.25rem;
+  --graph-timeline-height: 6.5rem;
   --graph-footer-space: 0px;
   --graph-overlay-height: calc(100cqb - var(--graph-top) - var(--graph-bottom) - var(--graph-gutter) - var(--graph-footer-space));
 }
@@ -1070,7 +1070,7 @@
 }
 @container graph (inline-size < 40rem) {
   .saker-graph-stage > * {
-    --graph-timeline-height: 6.75rem;
+    --graph-timeline-height: 8rem;
   }
 }
 
@@ -1103,7 +1103,7 @@
   max-inline-size: 70rem;
   block-size: var(--graph-timeline-height);
   display: grid;
-  grid-template: 'heading counts actions' auto 'track track track' auto / auto minmax(0, 1fr) auto;
+  grid-template: 'heading counts actions' auto 'record record record' auto 'track track track' auto / auto minmax(0, 1fr) auto;
   align-content: center;
   align-items: center;
   gap: 2px 14px;
@@ -1122,6 +1122,9 @@
 }
 .saker-graph-timeline-track {
   grid-area: track;
+}
+.saker-graph-timeline-record {
+  grid-area: record;
 }
 .saker-graph-timeline-range {
   appearance: none;
@@ -1161,7 +1164,7 @@
 }
 @container graph (inline-size < 40rem) {
   .saker-graph-timeline {
-    grid-template: 'heading actions' auto 'track track' auto 'counts counts' auto / minmax(0, 1fr) auto;
+    grid-template: 'heading actions' auto 'record record' auto 'track track' auto 'counts counts' auto / minmax(0, 1fr) auto;
     gap: 2px 8px;
     padding-inline: 10px;
   }

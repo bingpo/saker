@@ -9,6 +9,7 @@ import {
 import { Page, Panel, pageGutter } from '@/components/Page'
 import { WorkspaceSidebar } from '@/components/WorkspaceSidebar'
 import { RunEvidenceView } from '@/components/RunEvidenceView'
+import { RunOutputs } from '@/components/RunOutputs'
 import { RunCase } from '@/components/RunCase'
 import { RunReview } from '@/components/RunReview'
 import { GuardrailCard } from '@/components/GuardrailCard'
@@ -125,8 +126,10 @@ function PurposeBadge({ purpose }: { purpose: string }) {
 export function Runs({
   onOpenIntent,
   onOpenGraphIntent,
+  onOpenEvidence,
 }: {
   onOpenIntent?: (id: string) => void
+  onOpenEvidence?: (runID: string) => void
   /** Cross-page link (docs/34 §4): open the run's direction on the graph as
    *  `s:<intent id>`. Optional — without it no graph entry is rendered. */
   onOpenGraphIntent?: (intentID: string) => void
@@ -625,7 +628,9 @@ export function Runs({
         <Panel
           className="flex min-h-0 min-w-0 shrink-0 flex-col"
           bodyClassName="flex min-h-0 flex-1 flex-col p-0 @3xl:overflow-y-auto @3xl:overscroll-contain"
-          title={currentIntent?.title || (current ? purposeLabel(current.purpose || '') || '运行详情' : '运行详情')}
+          title={currentIntent?.title
+            ? <h2 className="truncate" title={currentIntent.title}>{currentIntent.title}</h2>
+            : (current && purposeLabel(current.purpose || '')) || '运行详情'}
           extra={
             current && (
               <>
@@ -769,6 +774,7 @@ export function Runs({
                 ) : reviewFocus !== null ? (
                   <span className="text-[11px] text-primary">已在下方定位审查条目 #{reviewFocus + 1}</span>
                 ) : null}
+                {onOpenEvidence && <Button size="xs" variant="outline" onClick={() => onOpenEvidence(current.id)}>本次运行的证据</Button>}
                 <FreshnessPill
                   className="ml-auto"
                   state={{
@@ -834,6 +840,9 @@ export function Runs({
                 </div>
               </ScrollArea>
               <section aria-label="来源与运行参数" className="saker-detail-footer shrink-0 border-t border-hairline">
+                <div className="max-h-48 overflow-y-auto border-b border-hairline">
+                  <RunOutputs key={current.id} run={current} onOpenFact={openFactInGraph} onOpenEvidence={onOpenEvidence} />
+                </div>
                 {/* Reference material, not the stream the operator watches:
                     configuration/evidence, tool approvals, the native session and
                     the project token split sit behind one default-collapsed

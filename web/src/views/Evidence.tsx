@@ -19,12 +19,18 @@ import { useLoad } from '@/lib/hooks'
  */
 const PAGE_ROWS = 50
 
-export function EvidenceView() {
+export function EvidenceView({ sourceRunID = '', onClearSourceRun, onOpenRun, onOpenFact }: {
+  sourceRunID?: string
+  onClearSourceRun?: () => void
+  onOpenRun?: (id: string) => void
+  onOpenFact?: (id: string) => void
+} = {}) {
   const [preview, setPreview] = useState<PreviewFile | null>(null)
   const [filters, setFilters] = useState({ intent: '', run: '', referenced: '' })
   const [cursors, setCursors] = useState([''])
   const cursor = cursors.at(-1)
-  const { intent, run, referenced } = filters
+  const { intent, referenced } = filters
+  const run = sourceRunID || filters.run
   const queryKey = JSON.stringify([intent, run, referenced, cursor])
   const list = useLoad(async () => ({
     queryKey,
@@ -59,6 +65,11 @@ export function EvidenceView() {
         </Callout>
       )}
 
+      {sourceRunID && <div className="mb-3 flex flex-wrap items-center gap-2 text-caption">
+        <span className="text-ink-3">来源运行</span>
+        <Button size="xs" variant="outline" onClick={() => onOpenRun?.(sourceRunID)} disabled={!onOpenRun}>{sourceRunID} ↗</Button>
+        {onClearSourceRun && <Button size="xs" variant="ghost" onClick={onClearSourceRun}>查看全部证据</Button>}
+      </div>}
       <Panel
         title="证据文件"
         extra={page && (
@@ -78,7 +89,7 @@ export function EvidenceView() {
             const data = new FormData(event.currentTarget)
             setFilters({
               intent: String(data.get('intent') ?? '').trim(),
-              run: String(data.get('run') ?? '').trim(),
+              run: sourceRunID ? '' : String(data.get('run') ?? '').trim(),
               referenced: String(data.get('referenced') ?? ''),
             })
             setCursors([''])
@@ -89,7 +100,7 @@ export function EvidenceView() {
             </label>
             <label className="min-w-0 text-caption text-ink-2">
               来源运行 ID
-              <Input name="run" className="mt-1" />
+              <Input name="run" className="mt-1" defaultValue={run} readOnly={Boolean(sourceRunID)} />
             </label>
             <label className="min-w-0 text-caption text-ink-2">
               事实引用
@@ -101,7 +112,7 @@ export function EvidenceView() {
             </label>
             <div className="flex flex-wrap items-center gap-1.5">
               <Button type="submit" variant="outline">筛选</Button>
-              {(intent || run || referenced) && (
+              {(intent || filters.run || referenced) && (
                 <Button type="reset" variant="ghost" onClick={() => {
                   setFilters({ intent: '', run: '', referenced: '' })
                   setCursors([''])
@@ -207,6 +218,11 @@ export function EvidenceView() {
                         {e.run_id && (
                           <a
                             href={`?view=runs&run=${encodeURIComponent(e.run_id)}`}
+                            onClick={(event) => {
+                              if (!onOpenRun || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                              event.preventDefault()
+                              onOpenRun(e.run_id)
+                            }}
                             title={`查看来源运行 ${e.run_id}`}
                             className="saker-break text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                           >
@@ -224,6 +240,11 @@ export function EvidenceView() {
                                 <a
                                   key={id}
                                   href={`?view=graph&fact=${encodeURIComponent(id)}`}
+                                  onClick={(event) => {
+                                    if (!onOpenFact || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                                    event.preventDefault()
+                                    onOpenFact(id)
+                                  }}
                                   title={`查看事实 ${id}`}
                                   className="font-mono text-ink-2 underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                                 >
