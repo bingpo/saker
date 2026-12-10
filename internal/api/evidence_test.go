@@ -19,39 +19,6 @@ import (
 	"github.com/kksty/saker/internal/store"
 )
 
-// Two attempts of the same intent can produce independent facts and originals.
-// The read-only run drill-down must use the exact recorded run for both lists.
-func TestRunOutputsUseRecordedRunAcrossFactsAndEvidence(t *testing.T) {
-	st, mux, _ := newEvidenceTestMux(t)
-	for _, run := range []string{"r1", "r2", ""} {
-		ev, err := st.AddEvidence(model.Evidence{URI: "proof-" + run + ".txt", IntentID: "in_1", RunID: run})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := st.AddFact(model.Fact{
-			Kind: "note", Title: "record " + run, IntentID: "in_1", SourceRunID: run, EvidenceIDs: []string{ev.ID},
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var facts factPageJSON
-	res := evidenceGET(t, mux, "/api/facts?run=r1")
-	defer res.Body.Close()
-	if err := json.NewDecoder(res.Body).Decode(&facts); err != nil || res.StatusCode != http.StatusOK ||
-		facts.Total != 1 || len(facts.Facts) != 1 || facts.Facts[0].SourceRunID != "r1" {
-		t.Fatalf("facts for r1: %d %+v %v", res.StatusCode, facts, err)
-	}
-	var originals struct {
-		Evidence []model.Evidence `json:"evidence"`
-	}
-	res = evidenceGET(t, mux, "/api/evidence?run=r1")
-	defer res.Body.Close()
-	if err := json.NewDecoder(res.Body).Decode(&originals); err != nil || res.StatusCode != http.StatusOK ||
-		len(originals.Evidence) != 1 || !slices.Equal(facts.Facts[0].EvidenceIDs, []string{originals.Evidence[0].ID}) {
-		t.Fatalf("originals for r1: %d %+v %v", res.StatusCode, originals, err)
-	}
-}
-
 // The old list returned every row. Traversal must stay stable across equal
 // timestamps and a new admission ahead of the cursor, including old rows
 // without a source run or digest.

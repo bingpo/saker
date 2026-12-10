@@ -30,7 +30,6 @@ export function RunCenter({
   onOpenIntent,
   onOpenGraphIntent,
   onOpenRun,
-  onOpenEvidence,
 }: {
   tab: RunTab
   onTab: (tab: RunTab) => void
@@ -40,14 +39,13 @@ export function RunCenter({
   onOpenGraphIntent: (intentID: string) => void
   /** → 运行页该 run（T4 cross-links 的可选 prop）。 */
   onOpenRun?: (runID: string) => void
-  onOpenEvidence?: (runID: string) => void
 }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       <TabBar tabs={RUN_TABS} tab={tab} onTab={onTab} ariaLabel="运行" />
       <div className="isolate min-h-0 min-w-0 flex-1 overflow-hidden">
         {tab === 'runs' ? (
-          <Runs onOpenIntent={onOpenIntent} onOpenGraphIntent={onOpenGraphIntent} onOpenEvidence={onOpenEvidence} />
+          <Runs onOpenIntent={onOpenIntent} onOpenGraphIntent={onOpenGraphIntent} />
         ) : tab === 'workers' ? (
           <Workers onOpenGraphIntent={onOpenGraphIntent} onOpenRun={onOpenRun} />
         ) : tab === 'context' ? (

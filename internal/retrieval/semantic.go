@@ -271,8 +271,7 @@ func SemanticFacts(ctx context.Context, s *store.Store, q FactQuery, e Embedder)
 		if q.Session && f.ClaimHash == "" {
 			continue
 		}
-		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && f.IntentID != q.Intent ||
-			q.Run != "" && f.SourceRunID != q.Run {
+		if q.Kind != "" && f.Kind != q.Kind || q.Intent != "" && f.IntentID != q.Intent {
 			continue
 		}
 		if matchStatus != nil && !matchStatus(f) {

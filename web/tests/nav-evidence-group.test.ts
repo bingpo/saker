@@ -40,7 +40,7 @@ test('project evidence group starts with vulns and keeps evidence as its default
   assert.match(graph, /evidence: \{ tabs: EVIDENCE_TABS, default: 'evidence' \}/, 'default tab stays evidence')
   assert.match(
     graph,
-    /<EvidenceHub\s+tab=\{tab as EvidenceTab\}\s+onTab=\{selectTab\}\s+lockedProject=\{current\}/,
+    /<EvidenceHub tab=\{tab as EvidenceTab\} onTab=\{selectTab\} lockedProject=\{current\} \/>/,
     'the shell must pass the open project through the evidence group',
   )
   assert.doesNotMatch(graph, /id: 'vulns'/, 'vulns is a tab now, not a rail row')
@@ -57,8 +57,6 @@ test('project deep links: ?view=vulns opens the vulns tab and leaves ?view=evide
   assert.match(graph, /const raw = params\.get\('view'\) \?\? \(params\.get\('vuln'\) \? 'vulns' : ''\)/)
   // The record owner follows the merged view so the parameter survives navigation.
   assert.match(graph, /vuln: 'evidence'/)
-  assert.match(graph, /evidence_run: 'evidence'/)
-  assert.match(graph, /if \(view === 'evidence' && params\.get\('evidence_run'\)\) return 'evidence'/)
 })
 
 test('global vuln library leaves the rail but /g/?view=vulns stays reachable', async () => {

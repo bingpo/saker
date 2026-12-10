@@ -22,20 +22,12 @@ export function EvidenceHub({
   tab,
   onTab,
   lockedProject,
-  evidenceRunID,
-  onClearEvidenceRun,
-  onOpenRun,
-  onOpenFact,
 }: {
   tab: EvidenceTab
   onTab: (t: EvidenceTab) => void
   /** The open project, passed through to the shared vulnerability library so the
    *  tab reads that project's slice instead of the instance-wide list. */
   lockedProject: string
-  evidenceRunID?: string
-  onClearEvidenceRun?: () => void
-  onOpenRun?: (id: string) => void
-  onOpenFact?: (id: string) => void
 }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
@@ -44,8 +36,7 @@ export function EvidenceHub({
         {tab === 'vulns' ? (
           <Vulns lockedProject={lockedProject} />
         ) : tab === 'evidence' ? (
-          <EvidenceView key={evidenceRunID ?? ''} sourceRunID={evidenceRunID} onClearSourceRun={onClearEvidenceRun}
-            onOpenRun={onOpenRun} onOpenFact={onOpenFact} />
+          <EvidenceView />
         ) : tab === 'traffic' ? (
           <Traffic />
         ) : (

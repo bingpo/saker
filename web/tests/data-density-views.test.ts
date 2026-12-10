@@ -76,15 +76,22 @@ test('P1-10 Workers moves peer policy into a collapsed 协作策略 details at t
   assert.match(workers, /保存策略/)
 })
 
-test('Evidence keeps a named catalog and reads the selected original’s links from fact_ids', async () => {
+test('P1-7 Evidence renders rows as a table-style list and fact links once the server supplies fact_ids', async () => {
   const evidence = await source('views', 'Evidence.tsx')
   const types = await source('lib', 'types.ts')
   const api = await source('lib', 'api.ts')
   assert.match(types, /fact_ids\?: string\[\]/)
   assert.match(api, /row\.fact_ids === undefined/)
+  // The header + every row share one grid template; the list contract stays.
+  assert.match(evidence, /saker-evidence-list[\s\S]*?data-facts=\{showFacts\}/)
+  assert.match(evidence, /<span>文件<\/span>[\s\S]*?<span>类型<\/span>[\s\S]*?<span>大小<\/span>[\s\S]*?<span>来源<\/span>/)
   assert.match(evidence, /<ul role="list" aria-label="证据文件"/)
-  assert.match(evidence, /<EvidenceFileDetails item=\{selection\}/)
-  assert.match(evidence, /item\.fact_ids\?\.map/)
+  // The column appears only when at least one row carries the derived index.
+  assert.match(evidence, /const showFacts = page\.evidence\.some\(\(row\) => \(row\.fact_ids\?\.length \?\? 0\) > 0\)/)
   assert.match(evidence, /href=\{`\?view=graph&fact=\$\{encodeURIComponent\(id\)\}`\}/)
-  assert.doesNotMatch(evidence, /api\.facts/)
+  // The server derives the index per response; the view never joins a paged
+  // fact list client-side.
+  assert.match(evidence, /The server derives `fact_ids`/)
+  // The old three-line <li> body is gone: metadata has its own cells.
+  assert.doesNotMatch(evidence, /意图 \{shortID\(e\.intent_id\)\}/)
 })

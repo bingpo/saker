@@ -277,15 +277,12 @@ export function Overview({
         )}
 
         {board && !fresh && (
-          <div className="saker-overview-briefing">
-            <ProjectStatusSection
-              board={board}
-              boardRead={boardRead}
-              staleReceipts={openGoals.filter((goal) => !goal.closed && goal.receipt_stale).length}
-              onOpenFailedRuns={onOpenFailedRuns ?? (onNavigate ? () => onNavigate('runs') : undefined)}
-            />
-            <KeyMetrics board={board} project={project} frontier={frontier} onNavigate={onNavigate} />
-          </div>
+          <ProjectStatusSection
+            board={board}
+            boardRead={boardRead}
+            staleReceipts={openGoals.filter((goal) => !goal.closed && goal.receipt_stale).length}
+            onOpenFailedRuns={onOpenFailedRuns ?? (onNavigate ? () => onNavigate('runs') : undefined)}
+          />
         )}
         {boardRead?.error && (
           <Callout tone="warning">
@@ -297,51 +294,17 @@ export function Overview({
           </Callout>
         )}
 
-        <div className={cn('grid shrink-0 items-start gap-3', board && !fresh && '@4xl:grid-cols-2')}>
-          <div className="grid min-w-0 gap-3">
-            <PendingSection
-              inbox={inbox}
-              focusedRequestID={focusedRequestID}
-              onNavigate={onNavigate}
-              onLocateGuardrail={onLocateGuardrail}
-              onOpenIntent={onOpenIntent}
-              onOpenHandoff={onOpenHandoff}
-              onOpenRun={onOpenRun}
-              onOpenAuthorization={onOpenAuthorization}
-              onOpenGoal={onOpenGoal}
-            />
-            {board && !fresh && (
-              <GoalsPanel
-                goals={openGoals}
-                paused={paused}
-                onEdit={setEditingGoal}
-                onNew={() => setNewGoal(true)}
-                onPick={setMetGoal}
-                onOpenNode={onOpenNode}
-                onOpenFact={onOpenFact}
-                className="max-h-[28rem]"
-              />
-            )}
-          </div>
-          {board && !fresh && (
-            <div className="grid min-w-0 gap-3">
-              <RecentFacts
-                items={board.recent_facts ?? []}
-                onOpen={() => onNavigate?.('graph')}
-                onOpenNode={onOpenNode}
-              />
-              <FrontierPanel
-                items={frontier}
-                waiting={board.waiting_intents ?? []}
-                onOpen={() => onNavigate?.('graph')}
-                onOpenNode={onOpenNode}
-                onOpenIntent={onOpenIntent}
-                onStop={setStopTarget}
-                className="max-h-[28rem]"
-              />
-            </div>
-          )}
-        </div>
+        <PendingSection
+          inbox={inbox}
+          focusedRequestID={focusedRequestID}
+          onNavigate={onNavigate}
+          onLocateGuardrail={onLocateGuardrail}
+          onOpenIntent={onOpenIntent}
+          onOpenHandoff={onOpenHandoff}
+          onOpenRun={onOpenRun}
+          onOpenAuthorization={onOpenAuthorization}
+          onOpenGoal={onOpenGoal}
+        />
 
         {!board ? (
           <div className="space-y-4" aria-busy="true">
@@ -368,12 +331,48 @@ export function Overview({
           </div>
         ) : (
           <>
-            <details className="saker-panel shrink-0 rounded-xl">
-              <summary className="flex cursor-pointer items-center gap-2 px-4 py-3 text-caption text-ink-2">
-                <Send className="size-4 shrink-0 text-ink-3" aria-hidden="true" /> 下发
-              </summary>
-              <ChatComposer paused={paused} runningExecutors={board.runs.running} onSent={refreshAll} />
-            </details>
+            <KeyMetrics board={board} project={project} frontier={frontier} onNavigate={onNavigate} />
+
+            <div className="grid shrink-0 items-start gap-4 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+              <div className="grid min-w-0 gap-4">
+                <GoalsPanel
+                  goals={openGoals}
+                  paused={paused}
+                  onEdit={setEditingGoal}
+                  onNew={() => setNewGoal(true)}
+                  onPick={setMetGoal}
+                  onOpenNode={onOpenNode}
+                  onOpenFact={onOpenFact}
+                  className="max-h-[28rem]"
+                />
+                <FrontierPanel
+                  items={frontier}
+                  waiting={board.waiting_intents ?? []}
+                  onOpen={() => onNavigate?.('graph')}
+                  onOpenNode={onOpenNode}
+                  onOpenIntent={onOpenIntent}
+                  onStop={setStopTarget}
+                  className="max-h-[28rem]"
+                />
+              </div>
+              <div className="grid min-w-0 gap-4">
+                <Panel
+                  title={
+                    <span className="flex items-center gap-1.5">
+                      <Send className="h-3.5 w-3.5 text-ink-3" /> 下发
+                    </span>
+                  }
+                  bodyClassName="p-0"
+                >
+                  <ChatComposer paused={paused} runningExecutors={board.runs.running} onSent={refreshAll} />
+                </Panel>
+                <FactsDisclosure
+                  items={board.recent_facts ?? []}
+                  onOpen={() => onNavigate?.('graph')}
+                  onOpenNode={onOpenNode}
+                />
+              </div>
+            </div>
 
             {/* Reference material, not the console's foreground: what the next
                 round will be told, delivery/handoff warnings, per-run/model/host
@@ -565,7 +564,7 @@ function KeyMetrics({
     />
   )
   return (
-    <section className="saker-overview-signals min-w-0 self-stretch overflow-hidden" aria-label="关键指标">
+    <section className="saker-panel shrink-0 overflow-hidden rounded-xl" aria-label="关键指标">
       <div className="saker-metric-grid grid-cols-3">
         <StatTile
           size="lg"
@@ -641,8 +640,8 @@ function ProjectStatusSection({
       aria-label="项目状态"
       data-testid="overview-status"
       className={cn(
-        'saker-overview-project flex min-w-0 flex-col gap-3',
-        (status.paused || waitingOperator) && 'text-warning',
+        'flex shrink-0 flex-col gap-2 lg:rounded-xl lg:border lg:border-hairline lg:border-l-2 lg:bg-card/70 lg:px-4 lg:py-3',
+        status.paused || waitingOperator ? 'lg:border-l-warning/65' : 'lg:border-l-success/65',
       )}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -671,17 +670,20 @@ function ProjectStatusSection({
           </button>
         )}
         {boardRead && <FreshnessPill state={boardRead} intervalMs={5000} label="指标" />}
-      </div>
-      <div className="saker-overview-target">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span className="saker-overview-target-value saker-nums">{status.goalsMet}<small> / {status.goalsTotal}</small></span>
-          <span className="text-caption text-ink-2">已验收目标</span>
-          {staleReceipts > 0 && <span className="text-caption text-warning">{staleReceipts} 个依据已变更</span>}
-        </div>
-        {status.goalsTotal > 0 && <Meter value={status.goalsMet} max={status.goalsTotal}
-          tone={staleReceipts > 0 ? 'warning' : allMet ? 'success' : 'info'}
-          className="h-1.5 w-full"
-          aria-label={`目标进度 ${status.goalsMet}/${status.goalsTotal}`} />}
+        <span className="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
+          已验收目标
+          <span className="font-mono saker-nums text-[12px] font-semibold text-ink-2">
+            {status.goalsMet}/{status.goalsTotal}
+          </span>
+          {status.goalsTotal > 0 && <Meter
+            value={status.goalsMet}
+            max={status.goalsTotal}
+            tone={staleReceipts > 0 ? 'warning' : allMet ? 'success' : 'info'}
+            className="h-1 w-16"
+            aria-label={`目标进度 ${status.goalsMet}/${status.goalsTotal}`}
+          />}
+          {staleReceipts > 0 && <span className="text-warning">{staleReceipts} 个依据已变更</span>}
+        </span>
       </div>
       {status.notes.length > 0 ? (
         <ul className="space-y-1" data-testid="overview-status-notes">
@@ -1683,7 +1685,7 @@ function FrontierPanel({
  * evidence count, status, graph link), only their default visibility is. A fact
  * list is reference material; it must not take a column of the first screen.
  */
-function RecentFacts({
+function FactsDisclosure({
   items,
   onOpen,
   onOpenNode,
@@ -1693,16 +1695,17 @@ function RecentFacts({
   /** Cross-page link: a recent fact opens as its graph node (`f:<id>`). */
   onOpenNode?: (graphNodeID: string) => void
 }) {
-  const [showAll, setShowAll] = useState(false)
-  const ordered = items.toSorted((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
   return (
-    <section className="saker-overview-ledger saker-panel min-w-0 rounded-xl" data-testid="overview-facts" aria-label="最近入账">
-      <div className="flex items-center gap-2 px-3 py-2">
-        <Network className="size-4 shrink-0 text-ink-3" aria-hidden="true" />
-        <h2 className="saker-section-title">最近入账</h2>
-        {items.length > 3 && <Button size="xs" variant="ghost" className="ml-auto" aria-expanded={showAll}
-          onClick={() => setShowAll((value) => !value)}>{showAll ? '收起' : `查看全部 ${items.length} 条`}</Button>}
-      </div>
+    <details
+      className="saker-panel col-span-full shrink-0 rounded-xl [&[open]>summary>svg]:rotate-180"
+      data-testid="overview-facts"
+    >
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+        <Network className="h-4 w-4 shrink-0 text-ink-3" aria-hidden="true" />
+        <span className="saker-section-title">最近事实</span>
+        <span className="saker-nums font-mono text-[11px] text-ink-3">{items.length}</span>
+        <ChevronDown className="ml-auto h-4 w-4 shrink-0 text-ink-3 transition-transform" />
+      </summary>
       <div className="max-h-[320px] overflow-y-auto border-t border-hairline">
         {items.length === 0 ? (
           <EmptyState
@@ -1718,12 +1721,12 @@ function RecentFacts({
           />
         ) : (
           <ul className="divide-y divide-hairline/70">
-            {(showAll ? ordered : ordered.slice(0, 3)).map((f) => {
+            {items.map((f) => {
               const body = (
                 <div className="min-w-0">
                   <div className="truncate text-[12.5px] text-ink">{f.title}</div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
-                    <time className="saker-nums font-mono" dateTime={f.created_at}>{fmtTime(f.created_at)}</time>
+                    <span className="saker-break font-mono">{f.id}</span>
                     <span>证据 {f.evidence ?? 0}</span>
                     {f.origin && (
                       <Badge variant={originVariant(f.origin)} size="sm">
@@ -1773,7 +1776,7 @@ function RecentFacts({
           </ul>
         )}
       </div>
-    </section>
+    </details>
   )
 }
 

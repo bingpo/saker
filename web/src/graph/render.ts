@@ -128,7 +128,6 @@ export interface PaintOptions {
    *  node keeps the frame O(drawn), not O(model): the cursor advances an index
    *  into a pre-sorted order instead of re-filtering the nodes every frame. */
   timeGate?: { rank: ReadonlyMap<string, number>; cursor: number } | null
-  replayMark?: string
   /**
    * Right-edge dock width in CSS px (node panel / 下发), 0 when closed. Labels
    * treat `width - rightInset` as the usable edge: a label that would run under
@@ -1386,11 +1385,7 @@ export function paint(o: PaintOptions) {
     // 主干上的边单独提一档：整条链路按 1、2、3 的顺序读下来，跨节点的线必须是
     // 最显眼的那几根，否则「高亮」只剩节点，读不出先后。
     const chainEdge = o.chainEdges?.has(e.id) ?? false
-    const replayEdge = e.source === o.replayMark || e.target === o.replayMark
-    const evidenceThread = s.type === 'fact' && t.type === 'goal' &&
-      (kind === 'supports' || kind === 'goal') && (t.id === o.selected || replayEdge)
     const emphasized =
-      replayEdge || evidenceThread ||
       isSel ||
       isHover ||
       chainEdge ||
@@ -1400,7 +1395,7 @@ export function paint(o: PaintOptions) {
       // Dot-level zoom: one straight line, no curve, dashes, arrows or comets.
       ctx.globalAlpha = alpha
       ctx.strokeStyle = edgeStyle(e, palette).color
-      ctx.lineWidth = (isSel || isHover || directlyConnected || replayEdge ? 2.4 : 1.3) / Math.max(cam.k, 0.5)
+      ctx.lineWidth = (isSel || isHover || directlyConnected ? 2.4 : 1.3) / Math.max(cam.k, 0.5)
       ctx.setLineDash([])
       ctx.lineDashOffset = 0
       ctx.beginPath()
@@ -1415,8 +1410,8 @@ export function paint(o: PaintOptions) {
     // 而不是给 798 条边各画一遍光（那会直接吃掉每帧预算）。
     if (emphasized) {
       ctx.save()
-      ctx.globalAlpha = replayEdge ? 0.44 : alpha * (directlyConnected ? 0.24 : 0.13)
-      ctx.strokeStyle = replayEdge ? colors.info : style.color
+      ctx.globalAlpha = alpha * (directlyConnected ? 0.24 : 0.13)
+      ctx.strokeStyle = style.color
       ctx.lineWidth = (isSel || isHover || directlyConnected ? 9 : 5.5) / Math.max(cam.k, 0.4)
       ctx.setLineDash([])
       traceCurve(ctx, curve)
@@ -1488,13 +1483,7 @@ export function paint(o: PaintOptions) {
 
     // A pin is a solid *double* teal line: the second parallel stroke is what
     // keeps it apart from the dashed reference at a glance.
-    if (kind === 'pin' || evidenceThread) {
-      ctx.save()
-      if (evidenceThread) {
-        ctx.globalAlpha = Math.max(ctx.globalAlpha, .66)
-        ctx.lineWidth = 1 / Math.max(cam.k, .5)
-        ctx.lineDashOffset = 3 / Math.max(cam.k, .5)
-      }
+    if (kind === 'pin') {
       const dx = t.x - s.x
       const dy = t.y - s.y
       const len = Math.max(Math.hypot(dx, dy), 0.001)
@@ -1505,7 +1494,6 @@ export function paint(o: PaintOptions) {
       ctx.stroke()
       traceCurve(ctx, curve, -ox, -oy)
       ctx.stroke()
-      ctx.restore()
     }
 
     // Arrowheads point into the node the hop produced. A leaf fan is only
@@ -1683,19 +1671,6 @@ export function paint(o: PaintOptions) {
     const isMatch = o.matches?.has(n.id) === true
     const isActiveMatch = o.activeMatch === n.id
     const keyboard = n.id === o.keyboardFocus
-    if (n.id === o.replayMark) {
-      ctx.save()
-      ctx.globalAlpha = .92
-      ctx.strokeStyle = colors.info
-      ctx.lineWidth = 2 / Math.max(cam.k, .5)
-      if (level.shapes) nodeRing(ctx, n, Boolean(o.layered), screenPad(cam.k, 8))
-      else {
-        ctx.beginPath()
-        ctx.arc(n.x, n.y, dotRadius(n, cam.k) + screenPad(cam.k, 5), 0, TAU)
-      }
-      ctx.stroke()
-      ctx.restore()
-    }
     const born = o.appear.get(n.id)
     const age = o.motion && born !== undefined ? o.time - born : 9999
     const entry = o.motion && age < 360 ? 0.55 + 0.45 * (age / 360) : 1
@@ -2003,18 +1978,6 @@ export function paint(o: PaintOptions) {
     if (n.type === 'step') {
       const hw = o.layered ? n.w : 8
       const hh = o.layered ? n.h : 8
-      if (o.palette?.colorByIntent && n.stopped) {
-        const x = n.x + hw + screenPad(cam.k, 6)
-        const d = screenPad(cam.k, 2)
-        ctx.beginPath()
-        ctx.moveTo(x - d, n.y - 2 * d)
-        ctx.lineTo(x - d, n.y + 2 * d)
-        ctx.moveTo(x + d, n.y - 2 * d)
-        ctx.lineTo(x + d, n.y + 2 * d)
-        ctx.strokeStyle = palette.intents.stopped
-        ctx.lineWidth = screenPad(cam.k, 1.6)
-        ctx.stroke()
-      }
       // Attempt badge: "×N" means the direction was retried, so the reader can
       // tell one clean attempt from a path that was walked again.
       if (n.attempts && n.attempts > 1) {

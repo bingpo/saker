@@ -36,8 +36,6 @@ export interface GraphTimelineProps {
   untimed: number
   /** Clock label of the cursor row (or of the last row when cursor is null). */
   atLabel: string
-  record?: { kind: string; title: string; visible: boolean }
-  onOpenRecord?: () => void
   firstLabel?: string
   lastLabel?: string
   stripRef?: Ref<HTMLDivElement>
@@ -63,8 +61,6 @@ export function GraphTimeline({
   pending,
   untimed,
   atLabel,
-  record,
-  onOpenRecord,
   firstLabel,
   lastLabel,
   stripRef,
@@ -162,17 +158,6 @@ export function GraphTimeline({
           <ChevronDown className="size-4" />
         </Button>
       </div>
-      {record && (
-        <div className="saker-graph-timeline-record flex min-w-0 items-center gap-2 text-caption" aria-live={playing ? 'off' : 'polite'}>
-          <span className="shrink-0 text-info">{record.kind}入账</span>
-          {onOpenRecord ? (
-            <button className="min-w-0 truncate text-left text-ink hover:underline" title={record.title} onClick={onOpenRecord} type="button">
-              {record.title}
-            </button>
-          ) : <span className="min-w-0 truncate text-ink-2" title={record.title}>{record.title}</span>}
-          {!record.visible && <span className="shrink-0 text-ink-3">当前视图未显示</span>}
-        </div>
-      )}
       {usable ? (
           <div className="saker-graph-timeline-track grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5">
             <span className="saker-graph-timeline-endpoint saker-nums whitespace-nowrap font-mono text-[11px] text-ink-3">{firstLabel}</span>

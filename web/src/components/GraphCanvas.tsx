@@ -123,7 +123,6 @@ interface Props {
   /** Time axis gate (graph/timeline.ts): rows ranked beyond the cursor are not
    *  drawn. Null = the axis is at "latest" (everything revealed). */
   timeGate?: TimelineGate | null
-  replayMark?: string
   /**
    * 悬停预览（默认开，工具条上的开关用来关掉）。开：指针碰到节点/线就高亮并弹右侧
    * 卡片，与点击用同一套集合（graph/chain.ts 的整条主干 + 一跳旁支）；关：指针移动
@@ -176,7 +175,7 @@ const NO_DRAG: DragState = { mode: null, sx: 0, sy: 0, cx: 0, cy: 0, moved: fals
  * so the frame loop always paints the current selection.
  */
 export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas(
-  { model, palette, selected, matches, activeMatch = null, relationLabels, showLabels, layout, pathMode = false, cameraKey, ready = true, timeGate, replayMark, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
+  { model, palette, selected, matches, activeMatch = null, relationLabels, showLabels, layout, pathMode = false, cameraKey, ready = true, timeGate, hoverPreview = true, onSelect, showHelpers = true, rightInset = 0, leftInset = 0, bottomInset = 0, coldDim = false },
   ref,
 ) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
@@ -265,8 +264,8 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   const appliedPath = useRef(pathMode)
   const fullCamera = useRef<Camera | null>(null)
   const manualPositions = pathMode ? pathManualRef : manualRef
-  const stateRef = useRef({ palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, replayMark, hoverPreview, rightInset, leftInset, bottomInset, coldDim })
-  stateRef.current = { palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, replayMark, hoverPreview, rightInset, leftInset, bottomInset, coldDim }
+  const stateRef = useRef({ palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim })
+  stateRef.current = { palette, selected, matches, activeMatch, relationLabels, showLabels, showHelpers, timeGate, hoverPreview, rightInset, leftInset, bottomInset, coldDim }
   // The 发起边 drawing switch filters sim.edges (so paint AND hit-testing agree),
   // but the unfiltered model is the source of truth when it is toggled back on.
   const modelRef = useRef(model)
@@ -611,7 +610,7 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
   useEffect(() => {
     if (!rafRef.current) schedulePaint()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeGate, replayMark])
+  }, [timeGate])
 
   /** One coalesced size measurement per frame (see the resize effect). */
   function scheduleSizeSync() {
@@ -862,7 +861,6 @@ export const GraphCanvas = forwardRef<GraphControls, Props>(function GraphCanvas
       keyboardFocus: keyboardFocusRef.current,
       showHelpers: state.showHelpers,
       timeGate: state.timeGate,
-      replayMark: state.replayMark,
       rightInset: state.rightInset,
       leftInset: state.leftInset,
       messagePulses: messagePulses.current,

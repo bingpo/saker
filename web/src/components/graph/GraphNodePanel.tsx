@@ -62,7 +62,6 @@ import { useLoad, usePoll } from '@/lib/hooks'
 import { latestExecutorRun } from '@/lib/run-evidence'
 import { intentStatusDot, intentStatusTint, intentStopped, INTENT_STOPPED_LABEL } from '@/graph/status'
 import type { GraphRelationGroup } from '@/graph/relations'
-import type { ChainHop } from '@/graph/chain'
 import {
   intentOrigin,
   nodeTypeLabel,
@@ -213,7 +212,6 @@ export function GraphNodePanel(props: Parameters<typeof NodeWorkspace>[0]) {
 function NodeWorkspace({
   node,
   relations,
-  path,
   onSelectRelation,
   facts,
   runs,
@@ -231,7 +229,6 @@ function NodeWorkspace({
 }: {
   node: GraphNode
   relations?: GraphRelationGroup[]
-  path?: ChainHop[]
   onSelectRelation?: (id: string) => void
   /** The graph's fact poll: resolves a goal's cited fact ids to titles. */
   facts: Fact[]
@@ -560,42 +557,9 @@ function NodeWorkspace({
       <ScrollArea className="min-h-0 flex-1 [&_[data-radix-scroll-area-viewport]]:overscroll-contain [&_[data-radix-scroll-area-viewport]>div]:!block">
         <div className="min-w-0 space-y-4 p-4 text-[12px] leading-5">
           <div className="min-w-0">
-            <h2 className={cn('saker-reading-title saker-break text-[14px] font-semibold leading-5 text-ink', intent && 'line-clamp-3')}
-              title={intent ? node.label : undefined}>{node.label}</h2>
+            <h2 className="saker-reading-title saker-break text-[14px] font-semibold leading-5 text-ink">{node.label}</h2>
             {node.sub && <div className="saker-reading-copy saker-break mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-ink-2">{node.sub}</div>}
           </div>
-          {intent && (
-            <Section title="证据主链" extra={latestRun && onOpenRun
-              ? <Button size="xs" variant="outline" onClick={() => onOpenRun(latestRun.id)} title={latestRun.id}>
-                  最近运行
-                </Button>
-              : undefined}>
-              {path && path.length > 1 && onSelectRelation && (
-                <ol className="max-h-44 space-y-1 overflow-y-auto border-l border-hairline pl-3" aria-label="主路径">
-                  {path.map((step, i) => (
-                    <li key={step.id} className="grid min-w-0 grid-cols-[1.2rem_minmax(0,1fr)] items-baseline gap-x-2">
-                      <span className="saker-nums text-right font-mono text-caption text-ink-3">{step.index}</span>
-                      <div className="min-w-0">
-                      {step.id === `s:${intent.id}` ? (
-                        <span aria-current="step" title={step.title} className="saker-break line-clamp-2 text-ink">{step.title}</span>
-                      ) : (
-                        <button type="button" title={step.title} className="saker-break line-clamp-2 text-left text-ink-2 hover:text-info hover:underline"
-                          onClick={() => onSelectRelation(step.id)}>{step.title}</button>
-                      )}
-                      <span className="ml-2 text-caption text-ink-3">
-                        {i > 0 && path[i - 1].index === step.index - 1 && step.relation
-                          ? (step.relation === 'premise' ? '前提 →' : '产出 →') + ' '
-                          : ''}
-                        {nodeTypeLabel(step.type, step.kind)}
-                      </span>
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              )}
-              {(path?.length ?? 0) < 2 && <EmptyLine>当前视图暂无可追溯路径</EmptyLine>}
-            </Section>
-          )}
           {/* 正文 / 复现: the summary above is not the record. The detail read
               carries the full doc; the graph record is the fallback. It renders
               expanded by default — the operator opened the fact for the body —
@@ -632,8 +596,8 @@ function NodeWorkspace({
           )}
 
           {relations && relations.length > 0 && onSelectRelation && (
-            <div className={intent ? undefined : "hidden lg:block"}>
-              <Section title={intent ? "前提、产出与目标" : "当前图谱关系"}>
+            <div className="hidden lg:block">
+              <Section title="当前图谱关系">
                 <dl className="max-h-52 space-y-2.5 overflow-y-auto overscroll-contain py-0.5 pr-1" data-testid="graph-node-relations">
                   {relations.map(group => (
                     <div key={group.label} className="grid grid-cols-[6rem_minmax(0,1fr)] items-start gap-x-2">

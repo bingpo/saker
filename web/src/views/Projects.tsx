@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, ChevronDown, Download, FolderKanban, Pencil, Plus, RefreshCw, Search, SearchX, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
+import { Activity, ArrowUpRight, ChevronDown, Download, FolderKanban, Pencil, Play, Plus, RefreshCw, Search, SearchX, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
 import { cn } from '@cyber/theme'
 import {
   Badge,
@@ -14,6 +14,7 @@ import {
   Input,
   SkeletonList,
   Spinner,
+  StatTile,
   StatusIndicator,
 } from '@cyber/ui'
 import { Page, Panel } from '@/components/Page'
@@ -206,7 +207,7 @@ export function Projects({
   return (
     <Page
       title="项目"
-      headerClassName="saker-dashboard-header saker-projects-header"
+      headerClassName="saker-dashboard-header"
       subtitle="管理项目、账本和 .sakerproj 文件"
       className="@container overscroll-contain"
       actions={
@@ -245,17 +246,11 @@ export function Projects({
           {loading ? '读取项目中' : refreshing ? '刷新项目中' : query ? `找到 ${fmtInt(visibleProjects.length)} 个项目` : `共 ${fmtInt(projects.length)} 个项目`}
         </span>
         {projects.length > 0 && (
-          <dl aria-label="项目统计" className="saker-projects-summary grid grid-cols-3 gap-2 sm:gap-6">
-            {([
-              ['项目总数', projects.length],
-              ['有运行的项目', activeProjects],
-              ['正在运行', running],
-            ] as const).map(([label, value]) => (
-              <div className="saker-projects-metric" key={label}>
-                <dt>{label}</dt><dd><b>{fmtInt(value)}</b></dd>
-              </div>
-            ))}
-          </dl>
+          <section aria-label="项目统计" className="saker-metric-grid saker-metric-cards grid-cols-3">
+            <StatTile size="lg" label="项目总数" value={fmtInt(projects.length)} icon={<FolderKanban aria-hidden="true" className="size-3.5" />} />
+            <StatTile size="lg" label="有运行的项目" value={fmtInt(activeProjects)} icon={<Activity aria-hidden="true" className="size-3.5" />} />
+            <StatTile size="lg" label="正在运行" value={fmtInt(running)} tone={running > 0 ? 'success' : 'default'} icon={<Play aria-hidden="true" className="size-3.5" />} />
+          </section>
         )}
 
         {/* Above the list on purpose: a missing project must be read before the
@@ -307,9 +302,8 @@ export function Projects({
                 return (
                   <li
                     key={p.id}
-                    data-project-running={p.running > 0}
                     className={cn(
-                      'saker-panel saker-project-card saker-project-entry flex min-w-0 flex-col gap-4 rounded-xl p-4 transition-colors sm:p-5',
+                      'saker-panel saker-project-card flex min-w-0 flex-col gap-4 rounded-xl p-4 transition-colors sm:p-5',
                       index >= 8 && '[contain-intrinsic-size:auto_13rem] [content-visibility:auto]',
                     )}
                   >
@@ -335,7 +329,7 @@ export function Projects({
                       <p className="saker-break col-span-full line-clamp-2 text-caption text-ink-2" title={p.scope}>{p.scope || '未指定授权边界'}</p>
                     </div>
 
-                    <dl className="mt-auto grid grid-cols-4 divide-x divide-hairline">
+                    <dl className="saker-inset mt-auto grid grid-cols-4 divide-x divide-hairline overflow-hidden rounded-lg">
                       <ProjectMetric label="意图" value={fmtInt(p.intents)} />
                       <ProjectMetric label="事实" value={fmtInt(p.facts)} />
                       <ProjectMetric label="证据" value={fmtInt(p.evidence)} />
@@ -345,19 +339,6 @@ export function Projects({
                         title={p.max_runs == null ? `继承实例默认（${p.max_runs_effective}）` : '项目覆盖'}
                       />
                     </dl>
-
-                    <nav aria-label={`${p.name} 的详情`} className="flex flex-wrap items-center gap-1 border-t border-hairline pt-2">
-                      {([
-                        ['概览', '?view=overview'],
-                        ['执行者', '?view=runs&tab=workers'],
-                        ['运行', '?view=runs&tab=runs'],
-                        ['节点', '?view=runtime&tab=nodes'],
-                      ] as const).map(([label, query]) => (
-                        <Button key={label} asChild size="xs" variant="ghost">
-                          <a href={`/p/${encodeURIComponent(p.id)}/${query}`}>{label}</a>
-                        </Button>
-                      ))}
-                    </nav>
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 text-[11px] leading-4 text-ink-3">
