@@ -206,7 +206,7 @@ flowchart LR
 
 ## 开发与检查
 
-修改前端界面需要 **Node.js 24+** 与 **pnpm**，在仓库根目录重建嵌入产物后再构建 Go 控制面：
+修改前端界面需要 **Node.js 24+** 与 **pnpm**，在仓库根目录重建嵌入产物后再构建 Go 控制面。`pnpm build` 产出两个页面——项目控制台（`/p/<id>/`）与只读的作战大屏（`/p/<id>/wall`，源码在 `web/wall/`）——都写入 `internal/web/static`：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -235,7 +235,7 @@ pwsh -File scripts/gate.ps1 # Windows PowerShell
 | --- | --- |
 | `cmd/` | 控制面（`saker`）、离线修复（`saker-repair`）、门禁（`saker-gate`）与辅助工具入口 |
 | `internal/` | 服务端核心实现：API、账本、覆盖投影、漏洞库、宿主桥接、独立核验与报告 |
-| `web/` | React + TypeScript 控制台源码及共享 UI / 主题包 |
+| `web/` | React + TypeScript 控制台源码、作战大屏（`web/wall/`）及共享 UI / 主题包 |
 | `scripts/` | 宿主构建、本地门禁、数据竞争检测、协议同步与离线验收脚本 |
 | `docs/` | 架构文档、关键机制详解与合成界面截图 |
 

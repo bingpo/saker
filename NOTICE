@@ -18,3 +18,37 @@ Go module dependencies
 ----------------------
 Dependencies retain their respective licenses and copyright notices, as
 recorded in go.mod and go.sum.
+
+Wall theme (agent-display)
+--------------------------
+The wall's OPS theme (web/wall/themes/ops) and the theme panel of the wall
+shell (web/wall/wall.css) are ports of agent-display
+(https://github.com/cyberdaddyleo/agent-display) at commit b2f6cec (release
+v4.0): the template and mount function of its OPS theme, and the series
+shell's theme panel. That release carries the licence below, and the port is
+made under it:
+
+MIT License
+
+Copyright (c) 2026 cyberdaddy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+The OPS code ported here is byte-identical at the repository's later commit
+ff44824, where the project is licensed under PolyForm Noncommercial 1.0.0.
+The port is made from the code as published at b2f6cec.

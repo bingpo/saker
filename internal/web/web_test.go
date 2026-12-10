@@ -60,3 +60,14 @@ func TestIndexRevalidates(t *testing.T) {
 		t.Fatalf("index status = %d", rec.Code)
 	}
 }
+
+func TestWallRevalidates(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Wall()(rec, httptest.NewRequest(http.MethodGet, "/wall", nil))
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("wall Cache-Control = %q", got)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wall status = %d", rec.Code)
+	}
+}

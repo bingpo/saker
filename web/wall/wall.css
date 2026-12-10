@@ -1,0 +1,45 @@
+/* Saker wall shell: the page around a theme.
+   The theme panel follows the series shell of agent-display
+   (https://github.com/cyberdaddyleo/agent-display, the MIT-licensed v2.0–v4.0
+   releases, at commit b2f6cec; MIT License, Copyright (c) 2026 cyberdaddy),
+   in the wall's black-and-red palette. Each theme keeps its own stylesheet;
+   only the page, the error line and this panel live here. */
+:root{
+  color-scheme:dark;
+  --wall-page:#0a0c10; --wall-sheet:rgba(10,11,16,.96); --wall-sheet-line:#262a39; --wall-sheet-ink:#e7eaf0; --wall-sheet-mute:#788294;
+  --wall-acc:#f2554d; --wall-acc-2:#ffd9d5; --wall-scrim:rgba(3,4,8,.6);
+  --wall-font:ui-monospace,"Cascadia Code","Cascadia Mono","SFMono-Regular",Menlo,Consolas,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",monospace;
+  --wall-display:system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+}
+html,body,#root{height:100%}
+body{margin:0;padding:0;overflow:hidden;background:var(--wall-page);color:var(--wall-sheet-ink);-webkit-font-smoothing:antialiased}
+#root{display:flex;flex-direction:column}
+
+/* A request that failed says so at the top; the picture below keeps its last data. */
+.wall-err{flex:none;box-sizing:border-box;padding:5px 16px;border-bottom:1px solid #5a2622;background:#2a1211;color:#ffd9d5;font:500 11px/1.45 var(--wall-font);white-space:pre-wrap;overflow-wrap:anywhere}
+
+.wall-theme{position:relative;flex:1;min-height:0}
+
+/* 主题面板：固定用深色，盖在任何主题上都清楚 */
+.wall-picker{position:fixed;z-index:100;inset:0;display:grid;place-items:center;box-sizing:border-box;padding-top:16px;padding-bottom:16px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));background:var(--wall-scrim)}
+.wall-pk{width:min(560px,100%);box-sizing:border-box;background:var(--wall-sheet);border:1px solid var(--wall-sheet-line);border-radius:8px;padding:16px 16px 12px;font-family:var(--wall-font);color:var(--wall-sheet-ink);box-shadow:0 20px 60px rgba(0,0,0,.5)}
+.wall-pk-h{display:flex;align-items:baseline;gap:10px;margin-bottom:12px}
+.wall-pk-h b{font-family:var(--wall-display);font-weight:900;font-size:18px;letter-spacing:.01em}
+.wall-pk-h span{font-size:10px;letter-spacing:.16em;color:var(--wall-sheet-mute);flex:1}
+.wall-pk-x{font:700 13px/1 var(--wall-font);color:var(--wall-sheet-mute);background:none;border:1px solid var(--wall-sheet-line);border-radius:4px;padding:5px 8px;cursor:pointer}
+.wall-pk-x:hover{color:var(--wall-sheet-ink);border-color:var(--wall-sheet-ink)}
+.wall-pk-list{display:grid;gap:8px}
+.wall-tcard{display:grid;grid-template-columns:84px minmax(0,1fr) auto;align-items:center;gap:14px;width:100%;box-sizing:border-box;text-align:left;font:inherit;color:inherit;background:transparent;border:1px solid var(--wall-sheet-line);border-radius:6px;padding:8px 12px 8px 8px;cursor:pointer}
+.wall-tcard:hover{border-color:var(--wall-acc)}
+.wall-tcard:focus-visible,.wall-pk-x:focus-visible{outline:2px solid var(--wall-acc);outline-offset:2px}
+.wall-tcard[aria-current="true"]{border-color:var(--wall-acc-2);box-shadow:inset 0 0 0 1px var(--wall-acc-2)}
+.wall-tcard em{font-style:normal;font-size:10px;letter-spacing:.12em;color:var(--wall-acc-2);visibility:hidden}
+.wall-tcard[aria-current="true"] em{visibility:visible}
+.wall-tn{display:grid;gap:3px;min-width:0}
+.wall-tn b{font-size:13px;font-weight:800;letter-spacing:.04em}
+.wall-tn small{font-size:10.5px;color:var(--wall-sheet-mute);font-family:var(--wall-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wall-sw{width:84px;height:48px;border-radius:4px;display:block;box-sizing:border-box}
+/* 缩略图：舞台的两条环弧和一束斜线 */
+.wall-sw-ops{background:radial-gradient(circle at -30% 55%,transparent 58%,#b4bdcb 58.6% 59.6%,transparent 60.2% 77%,#b4bdcb 77.6% 78.4%,transparent 79%),repeating-linear-gradient(-28deg,transparent 0 9px,rgba(242,85,77,.22) 9px 10px),#0a0c10}
+.wall-pk-f{display:flex;justify-content:space-between;gap:12px;margin-top:12px;font-size:9.5px;letter-spacing:.08em;color:var(--wall-sheet-mute);flex-wrap:wrap}
+@media (max-width:480px){.wall-tcard{grid-template-columns:64px minmax(0,1fr)}.wall-sw{width:64px;height:40px}.wall-tcard em{display:none}}

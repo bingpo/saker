@@ -520,6 +520,7 @@ func (h *hub) attachState(p *project.Project, paused bool, pauseReason string) *
 	mux := http.NewServeMux()
 	srv.Register(mux)
 	mux.HandleFunc("GET /{$}", web.Index())
+	mux.HandleFunc("GET /wall", web.Wall())
 
 	k := &kit{proj: p, srv: srv, mux: mux, cancel: cancel}
 

@@ -355,14 +355,21 @@ interface Props {
   onRefresh: () => void
 }
 
-function ProjectConsoleLinks() {
+/** The rail's bottom row: the instance-wide console, the project's wall (a
+ *  page of its own, so it opens beside this one), then the console options. */
+function ProjectConsoleLinks({ project }: { project: string }) {
   const { isDark, toggle } = useTheme()
   const ThemeIcon = isDark ? Sun : Moon
 
   return (
     <div className="flex items-center rounded-lg border border-hairline bg-surface-2">
-      <Button asChild variant="ghost" className="h-10 flex-1 justify-start rounded-r-none px-3">
+      <Button asChild variant="ghost" className="h-10 flex-1 justify-start px-3">
         <a href="/g/">全局控制台</a>
+      </Button>
+      <Button asChild variant="ghost" className="h-10 shrink-0 border-l border-hairline px-3">
+        <a href={`/p/${encodeURIComponent(project)}/wall`} target="_blank" rel="noreferrer" title="作战大屏（新标签页打开）">
+          大屏
+        </a>
       </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -977,7 +984,7 @@ export function GraphView({ current, projects, board, boardState, onRefresh, loa
         footer={
           <div className="space-y-1.5">
             <FreshnessPill state={boardState} intervalMs={5000} label="项目数据" />
-            <ProjectConsoleLinks />
+            <ProjectConsoleLinks project={current} />
           </div>
         }
       >

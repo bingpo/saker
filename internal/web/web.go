@@ -1,8 +1,10 @@
-// Package web serves the embedded single-page console.
+// Package web serves the embedded pages: the single-page console and the
+// read-only wall.
 //
-// The console is one set of static files for the whole instance; only the API
-// is per project. The page reads its project from /p/<id>/ in the URL, so the
-// asset paths stay absolute and the HTML is served unchanged for any project.
+// Both are one set of static files for the whole instance; only the API is per
+// project. Each page reads its project from its URL (/p/<id>/ for the console,
+// /p/<id>/wall for the wall), so the asset paths stay absolute and the same HTML
+// is served unchanged for any project.
 package web
 
 import (
@@ -53,6 +55,20 @@ func Index() http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(index)
+	}
+}
+
+// Wall serves the read-only wall shell at /wall of a project. Like Index, the
+// HTML names the hashed assets of the running build and must be revalidated.
+func Wall() http.HandlerFunc {
+	wall, err := files.ReadFile("static/wall/index.html")
+	if err != nil {
+		panic(err)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(wall)
 	}
 }
 

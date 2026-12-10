@@ -218,10 +218,18 @@ export function Overview({
       }
       actions={
         // The one daily action on this page. Refreshing is the board's own job
-        // (5s poll), and creating a project belongs to the instance page.
-        <Button size="sm" className="gap-1.5" onClick={() => setNewGoal(true)}>
-          <Flag className="h-3.5 w-3.5" /> 新建目标
-        </Button>
+        // (5s poll), and creating a project belongs to the instance page. The
+        // wall is a second page, so it opens beside this one.
+        <>
+          <Button asChild size="sm" variant="outline">
+            <a href={`/p/${encodeURIComponent(current)}/wall`} target="_blank" rel="noreferrer" title="作战大屏（新标签页打开）">
+              大屏
+            </a>
+          </Button>
+          <Button size="sm" className="gap-1.5" onClick={() => setNewGoal(true)}>
+            <Flag className="h-3.5 w-3.5" /> 新建目标
+          </Button>
+        </>
       }
       scroll={false}
     >

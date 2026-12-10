@@ -39,6 +39,12 @@ export default defineConfig({
     dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
   },
   build: {
+    // Two pages, two React roots: the console (index.html) and the read-only
+    // wall (wall/index.html, served at /p/<id>/wall). Both land in the same
+    // embedded directory and share the hashed asset folder.
+    rollupOptions: {
+      input: { main: 'index.html', wall: 'wall/index.html' },
+    },
     outDir: '../internal/web/static',
     emptyOutDir: true,
     assetsDir: 'assets',

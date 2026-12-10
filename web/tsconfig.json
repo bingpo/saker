@@ -14,5 +14,5 @@
       "@cyber/theme/*": ["packages/theme/src/*"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "wall"]
 }
