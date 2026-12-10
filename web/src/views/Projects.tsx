@@ -206,7 +206,7 @@ export function Projects({
   return (
     <Page
       title="项目"
-      headerClassName="saker-dashboard-header"
+      headerClassName="saker-dashboard-header saker-projects-header"
       subtitle="管理项目、账本和 .sakerproj 文件"
       className="@container overscroll-contain"
       actions={
@@ -245,13 +245,13 @@ export function Projects({
           {loading ? '读取项目中' : refreshing ? '刷新项目中' : query ? `找到 ${fmtInt(visibleProjects.length)} 个项目` : `共 ${fmtInt(projects.length)} 个项目`}
         </span>
         {projects.length > 0 && (
-          <dl aria-label="项目统计" className="grid grid-cols-3 gap-2 border-y border-hairline py-3 sm:gap-6">
+          <dl aria-label="项目统计" className="saker-projects-summary grid grid-cols-3 gap-2 sm:gap-6">
             {([
               ['项目总数', projects.length],
               ['有运行的项目', activeProjects],
               ['正在运行', running],
             ] as const).map(([label, value]) => (
-              <div className="saker-metric-head flex-wrap" key={label}>
+              <div className="saker-projects-metric" key={label}>
                 <dt>{label}</dt><dd><b>{fmtInt(value)}</b></dd>
               </div>
             ))}
@@ -307,8 +307,9 @@ export function Projects({
                 return (
                   <li
                     key={p.id}
+                    data-project-running={p.running > 0}
                     className={cn(
-                      'saker-panel saker-project-card flex min-w-0 flex-col gap-4 rounded-xl p-4 transition-colors sm:p-5',
+                      'saker-panel saker-project-card saker-project-entry flex min-w-0 flex-col gap-4 rounded-xl p-4 transition-colors sm:p-5',
                       index >= 8 && '[contain-intrinsic-size:auto_13rem] [content-visibility:auto]',
                     )}
                   >

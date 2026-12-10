@@ -277,12 +277,15 @@ export function Overview({
         )}
 
         {board && !fresh && (
-          <ProjectStatusSection
-            board={board}
-            boardRead={boardRead}
-            staleReceipts={openGoals.filter((goal) => !goal.closed && goal.receipt_stale).length}
-            onOpenFailedRuns={onOpenFailedRuns ?? (onNavigate ? () => onNavigate('runs') : undefined)}
-          />
+          <div className="saker-overview-briefing">
+            <ProjectStatusSection
+              board={board}
+              boardRead={boardRead}
+              staleReceipts={openGoals.filter((goal) => !goal.closed && goal.receipt_stale).length}
+              onOpenFailedRuns={onOpenFailedRuns ?? (onNavigate ? () => onNavigate('runs') : undefined)}
+            />
+            <KeyMetrics board={board} project={project} frontier={frontier} onNavigate={onNavigate} />
+          </div>
         )}
         {boardRead?.error && (
           <Callout tone="warning">
@@ -293,8 +296,6 @@ export function Overview({
             </div>
           </Callout>
         )}
-
-        {board && !fresh && <KeyMetrics board={board} project={project} frontier={frontier} onNavigate={onNavigate} />}
 
         <div className={cn('grid shrink-0 items-start gap-3', board && !fresh && '@4xl:grid-cols-2')}>
           <div className="grid min-w-0 gap-3">
@@ -564,7 +565,7 @@ function KeyMetrics({
     />
   )
   return (
-    <section className="shrink-0 overflow-hidden border-y border-hairline" aria-label="关键指标">
+    <section className="saker-overview-signals min-w-0 self-stretch overflow-hidden" aria-label="关键指标">
       <div className="saker-metric-grid grid-cols-3">
         <StatTile
           size="lg"
@@ -640,8 +641,8 @@ function ProjectStatusSection({
       aria-label="项目状态"
       data-testid="overview-status"
       className={cn(
-        'flex shrink-0 flex-col gap-2 lg:rounded-xl lg:border lg:border-hairline lg:border-l-2 lg:bg-card/70 lg:px-4 lg:py-3',
-        status.paused || waitingOperator ? 'lg:border-l-warning/65' : 'lg:border-l-success/65',
+        'saker-overview-project flex min-w-0 flex-col gap-3',
+        (status.paused || waitingOperator) && 'text-warning',
       )}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -670,20 +671,17 @@ function ProjectStatusSection({
           </button>
         )}
         {boardRead && <FreshnessPill state={boardRead} intervalMs={5000} label="指标" />}
-        <span className="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
-          已验收目标
-          <span className="font-mono saker-nums text-[12px] font-semibold text-ink-2">
-            {status.goalsMet}/{status.goalsTotal}
-          </span>
-          {status.goalsTotal > 0 && <Meter
-            value={status.goalsMet}
-            max={status.goalsTotal}
-            tone={staleReceipts > 0 ? 'warning' : allMet ? 'success' : 'info'}
-            className="h-1 w-16"
-            aria-label={`目标进度 ${status.goalsMet}/${status.goalsTotal}`}
-          />}
-          {staleReceipts > 0 && <span className="text-warning">{staleReceipts} 个依据已变更</span>}
-        </span>
+      </div>
+      <div className="saker-overview-target">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="saker-overview-target-value saker-nums">{status.goalsMet}<small> / {status.goalsTotal}</small></span>
+          <span className="text-caption text-ink-2">已验收目标</span>
+          {staleReceipts > 0 && <span className="text-caption text-warning">{staleReceipts} 个依据已变更</span>}
+        </div>
+        {status.goalsTotal > 0 && <Meter value={status.goalsMet} max={status.goalsTotal}
+          tone={staleReceipts > 0 ? 'warning' : allMet ? 'success' : 'info'}
+          className="h-1.5 w-full"
+          aria-label={`目标进度 ${status.goalsMet}/${status.goalsTotal}`} />}
       </div>
       {status.notes.length > 0 ? (
         <ul className="space-y-1" data-testid="overview-status-notes">
@@ -1698,7 +1696,7 @@ function RecentFacts({
   const [showAll, setShowAll] = useState(false)
   const ordered = items.toSorted((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
   return (
-    <section className="saker-panel min-w-0 rounded-xl" data-testid="overview-facts" aria-label="最近入账">
+    <section className="saker-overview-ledger saker-panel min-w-0 rounded-xl" data-testid="overview-facts" aria-label="最近入账">
       <div className="flex items-center gap-2 px-3 py-2">
         <Network className="size-4 shrink-0 text-ink-3" aria-hidden="true" />
         <h2 className="saker-section-title">最近入账</h2>

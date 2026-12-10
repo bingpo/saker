@@ -417,8 +417,8 @@ export function Runs({
   return (
     // The header carries no refresh: the page polls every 4s and the list has
     // its own compact refresh for "I do not want to wait".
-    <Page title="运行" subtitle="查看单次运行的事件、会话、用量和历史记录。" className="@container" scroll={false}>
-      <div className={cn('flex h-full min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain py-4 sm:py-5 @3xl:grid @3xl:grid-cols-[minmax(240px,29%)_minmax(0,1fr)] @3xl:gap-4 @3xl:overflow-hidden', pageGutter)}>
+    <Page title="运行" subtitle="执行者运行记录与现场证据" className="saker-runs-page @container" scroll={false}>
+      <div className={cn('saker-runs-workspace flex h-full min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain py-4 sm:py-5 @3xl:grid @3xl:grid-cols-[minmax(230px,26%)_minmax(0,1fr)] @3xl:gap-4 @3xl:overflow-hidden', pageGutter)}>
         {/* Left: who ran. Scan-first, weaker than the detail. */}
         <WorkspaceSidebar
           label="运行列表"
@@ -626,7 +626,7 @@ export function Runs({
 
         {/* Right: the selected run — heavier: status strip, config, stream. */}
         <Panel
-          className="flex min-h-0 min-w-0 shrink-0 flex-col"
+          className="saker-run-inspector flex min-h-0 min-w-0 shrink-0 flex-col"
           bodyClassName="flex min-h-0 flex-1 flex-col p-0 @3xl:overflow-y-auto @3xl:overscroll-contain"
           title={currentIntent?.title
             ? <h2 className="truncate" title={currentIntent.title}>{currentIntent.title}</h2>
@@ -766,83 +766,86 @@ export function Runs({
                 ) : null}
               </div>
 
-              {/* Event stream: mono, timestamps in ink-3, the raw source of truth. */}
-              <div className="saker-panel-header sticky top-0 z-10 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-hairline px-3 py-2">
-                <h2 className="saker-section-title text-caption font-semibold text-ink">事件流</h2>
-                {locateNote ? (
-                  <span className={`text-[11px] ${locateNote.tone === 'warning' ? 'text-warning' : 'text-primary'}`}>{locateNote.text}</span>
-                ) : reviewFocus !== null ? (
-                  <span className="text-[11px] text-primary">已在下方定位审查条目 #{reviewFocus + 1}</span>
-                ) : null}
-                {onOpenEvidence && <Button size="xs" variant="outline" onClick={() => onOpenEvidence(current.id)}>本次运行的证据</Button>}
-                <FreshnessPill
-                  className="ml-auto"
-                  state={{
-                    updatedAt: eventRun === selected ? eventUpdatedAt : undefined,
-                    error: eventRun === selected ? eventError : undefined,
-                    loading: streamLoading,
-                  }}
-                  intervalMs={EVENT_INTERVAL_MS}
-                />
-              </div>
-              <ScrollArea className="saker-run-stream min-h-0 @3xl:min-h-40 @3xl:flex-1">
-                <div className="space-y-0.5 p-2">
-                  {error && <Callout tone="destructive">{error}</Callout>}
-                  {eventRun === selected && eventError && eventMissing && (
-                    <Callout tone="info">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span>{eventUpdatedAt ? '当前日志不可读取，显示上次读到的记录。' : `这次运行没有日志记录：${eventError}`}</span>
-                        <Button size="xs" variant="outline" disabled={eventsLoading || eventsRefreshing} onClick={() => setLogRefresh(n => n + 1)}>重试日志</Button>
-                      </div>
-                    </Callout>
-                  )}
-                  {eventRun === selected && eventError && !eventMissing && (
-                    <Callout tone="destructive">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span>{eventUpdatedAt ? '日志更新失败，显示上次读到的记录。' : '日志读取失败。'}</span>
-                        <Button size="xs" variant="outline" disabled={eventsLoading || eventsRefreshing} onClick={() => setLogRefresh(n => n + 1)}>重试日志</Button>
-                      </div>
-                      <details className="mt-1">
-                        <summary className="cursor-pointer text-[11px] text-ink-3 hover:text-ink">错误详情</summary>
-                        <div className="saker-break mt-1 font-mono text-[11px] text-ink-3">{eventError}</div>
-                      </details>
-                    </Callout>
-                  )}
-                  {streamLoading && (
-                    <div aria-busy="true" className="space-y-1.5 py-1">
-                      {Array.from({ length: 4 }).map((_, i) => (
-                        <div key={i} className="flex items-center gap-2 px-1">
-                          <Skeleton className="h-5 w-16 rounded" />
-                          <Skeleton className="h-3.5 flex-1" />
-                          <Skeleton className="h-3 w-12" />
+              <div className="saker-run-workbench min-h-0 @3xl:flex-1">
+                <section aria-label="事件流" className="saker-run-events flex min-h-0 min-w-0 flex-col">
+                  <div className="saker-run-events-heading saker-panel-header flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-hairline px-3 py-2">
+                    <h2 className="saker-section-title text-caption font-semibold text-ink">事件流</h2>
+                    {locateNote ? (
+                      <span className={`text-[11px] ${locateNote.tone === 'warning' ? 'text-warning' : 'text-primary'}`}>{locateNote.text}</span>
+                    ) : reviewFocus !== null ? (
+                      <span className="text-[11px] text-primary">已在下方定位审查条目 #{reviewFocus + 1}</span>
+                    ) : null}
+                    {onOpenEvidence && <Button size="xs" variant="outline" onClick={() => onOpenEvidence(current.id)}>本次运行的证据</Button>}
+                    <FreshnessPill
+                      className="ml-auto"
+                      state={{
+                        updatedAt: eventRun === selected ? eventUpdatedAt : undefined,
+                        error: eventRun === selected ? eventError : undefined,
+                        loading: streamLoading,
+                      }}
+                      intervalMs={EVENT_INTERVAL_MS}
+                    />
+                  </div>
+                  <ScrollArea className="saker-run-stream min-h-0 @3xl:min-h-40 @3xl:flex-1">
+                    <div className="space-y-0.5 p-2">
+                      {error && <Callout tone="destructive">{error}</Callout>}
+                      {eventRun === selected && eventError && eventMissing && (
+                        <Callout tone="info">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>{eventUpdatedAt ? '当前日志不可读取，显示上次读到的记录。' : `这次运行没有日志记录：${eventError}`}</span>
+                            <Button size="xs" variant="outline" disabled={eventsLoading || eventsRefreshing} onClick={() => setLogRefresh(n => n + 1)}>重试日志</Button>
+                          </div>
+                        </Callout>
+                      )}
+                      {eventRun === selected && eventError && !eventMissing && (
+                        <Callout tone="destructive">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>{eventUpdatedAt ? '日志更新失败，显示上次读到的记录。' : '日志读取失败。'}</span>
+                            <Button size="xs" variant="outline" disabled={eventsLoading || eventsRefreshing} onClick={() => setLogRefresh(n => n + 1)}>重试日志</Button>
+                          </div>
+                          <details className="mt-1">
+                            <summary className="cursor-pointer text-[11px] text-ink-3 hover:text-ink">错误详情</summary>
+                            <div className="saker-break mt-1 font-mono text-[11px] text-ink-3">{eventError}</div>
+                          </details>
+                        </Callout>
+                      )}
+                      {streamLoading && (
+                        <div aria-busy="true" className="space-y-1.5 py-1">
+                          {Array.from({ length: 4 }).map((_, i) => (
+                            <div key={i} className="flex items-center gap-2 px-1">
+                              <Skeleton className="h-5 w-16 rounded" />
+                              <Skeleton className="h-3.5 flex-1" />
+                              <Skeleton className="h-3 w-12" />
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
-                  )}
-                  {eventRun === selected && eventUpdatedAt !== undefined && !eventError && events.length === 0 && (
-                    <EmptyState
-                      compact
-                      icon={Activity}
-                      title="日志为空"
-                      description="这次运行还没有写入事件；新一轮开始后，工具调用与模型用量会出现在这里。"
-                    />
-                  )}
-                  {loadedEvents.length > 0 && (
-                    <RunReview
-                      events={loadedEvents}
-                      totalTokens={current.tokens}
-                      focusIndex={reviewFocus}
-                      onSelect={setReviewFocus}
-                    />
-                  )}
-                  {loadedEvents.length > 0 && <RunEventStream key={current.id} runID={current.id} sessionID={current.session_id} events={loadedEvents} focusIndex={reviewFocus} />}
+                      )}
+                      {eventRun === selected && eventUpdatedAt !== undefined && !eventError && events.length === 0 && (
+                        <EmptyState
+                          compact
+                          icon={Activity}
+                          title="日志为空"
+                          description="这次运行还没有写入事件；新一轮开始后，工具调用与模型用量会出现在这里。"
+                        />
+                      )}
+                      {loadedEvents.length > 0 && (
+                        <RunReview
+                          events={loadedEvents}
+                          totalTokens={current.tokens}
+                          focusIndex={reviewFocus}
+                          onSelect={setReviewFocus}
+                        />
+                      )}
+                      {loadedEvents.length > 0 && <RunEventStream key={current.id} runID={current.id} sessionID={current.session_id} events={loadedEvents} focusIndex={reviewFocus} />}
 
-                </div>
-              </ScrollArea>
-              <section aria-label="来源与运行参数" className="saker-detail-footer shrink-0 border-t border-hairline">
-                <div className="max-h-48 overflow-y-auto border-b border-hairline">
+                    </div>
+                  </ScrollArea>
+                </section>
+                <aside className="saker-run-output-dock min-h-0 min-w-0 overflow-auto" aria-label="本次运行的产出">
                   <RunOutputs key={current.id} run={current} onOpenFact={openFactInGraph} onOpenEvidence={onOpenEvidence} />
-                </div>
+                </aside>
+              </div>
+              <section aria-label="来源与运行参数" className="saker-detail-footer shrink-0 border-t border-hairline">
                 {/* Reference material, not the stream the operator watches:
                     configuration/evidence, tool approvals, the native session and
                     the project token split sit behind one default-collapsed

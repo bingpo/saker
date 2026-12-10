@@ -14,10 +14,10 @@ export function RunOutputs({ run, onOpenFact, onOpenEvidence }: {
   onOpenFact: (factID: string) => void
   onOpenEvidence?: (runID: string) => void
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(true)
   return (
-    <details onToggle={(event) => setOpen(event.currentTarget.open)} className="min-w-0">
-      <summary className="flex cursor-pointer list-none items-center gap-2 rounded px-2 py-1.5 text-caption text-ink-2 hover:bg-surface-2 [&::-webkit-details-marker]:hidden">
+    <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)} className="min-w-0">
+      <summary className="saker-run-output-heading flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
         <FileArchive className="size-3.5 shrink-0" aria-hidden="true" />
         本次运行的产出
         <ChevronDown className="ml-auto size-3.5 shrink-0" aria-hidden="true" />
@@ -36,9 +36,9 @@ function OutputList({ run, onOpenFact, onOpenEvidence }: Parameters<typeof RunOu
   }), run.status === 'running' && !cursor ? 5000 : 0, [run.id, cursor, run.status, run.ingest?.persisted_facts])
   const page = output.data?.cursor === cursor ? output.data.page : undefined
   return (
-    <div className="grid min-w-0 gap-3 border-t border-hairline px-2 py-2 lg:grid-cols-2" data-testid="run-outputs">
+    <div className="saker-run-output-body grid min-w-0 gap-4 px-3 py-3" data-testid="run-outputs">
       <section aria-label="产出事实" className="min-w-0 space-y-2">
-        <h3 className="saker-section-title">产出事实</h3>
+        <div className="saker-run-output-label"><h3>产出事实</h3>{page && <span>{page.total}</span>}</div>
         {output.error && <Callout tone="destructive">
           {output.error}
           <Button size="xs" variant="ghost" onClick={output.reload}>重试</Button>
@@ -76,8 +76,8 @@ function RunOriginals({ run, onOpenEvidence }: Pick<Parameters<typeof RunOutputs
     run.status === 'running' ? 5000 : 0, [run.id, run.status, run.ingest?.persisted_evidence])
   return (
     <section aria-label="原始证据" className="min-w-0 space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-1">
-        <h3 className="saker-section-title">原始证据</h3>
+      <div className="saker-run-output-label">
+        <h3>原始证据</h3>
         {onOpenEvidence && <Button size="xs" variant="ghost" onClick={() => onOpenEvidence(run.id)}>
           打开证据页{originals.data ? `（${originals.data.total}）` : ''}
         </Button>}
