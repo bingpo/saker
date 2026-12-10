@@ -206,7 +206,7 @@ flowchart LR
 
 ## 开发与检查
 
-修改前端界面需要 **Node.js 24+** 与 **pnpm**，在仓库根目录重建嵌入产物后再构建 Go 控制面。`pnpm build` 产出两个页面——项目控制台（`/p/<id>/`）与只读的作战大屏（`/p/<id>/wall`，源码在 `web/wall/`）——都写入 `internal/web/static`。大屏支持 OPS、SPIDER、NEURAL 和 ION，按 T 切换主题。页面行为与验收方法见[大屏与控制台](HANDOVER.md)。
+修改前端界面需要 **Node.js 24+** 与 **pnpm**，在仓库根目录重建嵌入产物后再构建 Go 控制面。`pnpm build` 产出两个页面——项目控制台（`/p/<id>/`）与只读的作战大屏（`/p/<id>/wall`，源码在 `web/wall/`）——都写入 `internal/web/static`。大屏支持 OPS、SPIDER、NEURAL 和 ION，按 T 切换主题。页面行为与验收方法见[作战大屏](HANDOVER.md)。
 
 ```bash
 pnpm install --frozen-lockfile

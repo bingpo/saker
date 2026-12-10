@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { appendContextSample, contextHeat } from '../src/lib/context-history.ts'
-import { intentHue, DEFAULT_GRAPH_PALETTE } from '../src/graph/palette.ts'
-import { edgeStyle, nodeColor } from '../src/graph/render.ts'
-import type { GraphEdge, GraphNode } from '../src/graph/model.ts'
 import type { BoardResponse, WorkerView } from '../src/lib/types.ts'
 import { EMPTY_SLOTS, reconcileWorkers, scenePulses } from '../wall/data/scene.ts'
 import { latestFinishedRun } from '../wall/data/typer.ts'
@@ -52,17 +49,4 @@ test('the latest historical run is selected by settlement, ignoring runs without
   ]
   assert.equal(latestFinishedRun(runs), 'latest-end')
   assert.equal(latestFinishedRun([runs[0]]), undefined)
-})
-
-test('intent color follows the stable source ID across facts, intents and produced edges', () => {
-  const intent = { id: 'in_source' }
-  const fact = { id: 'fact', type: 'fact', kind: 'vuln', meta: { fact: { intent_id: intent.id } } } as unknown as GraphNode
-  const step = { type: 'step', status: 'done', meta: { intent } } as unknown as GraphNode
-  const edge = { kind: 'intent', status: 'done', intent } as GraphEdge
-  const grouped = { ...DEFAULT_GRAPH_PALETTE, colorByIntent: true }
-  assert.equal(nodeColor(fact), DEFAULT_GRAPH_PALETTE.facts.vuln)
-  assert.equal(nodeColor(fact, grouped), intentHue(intent.id))
-  assert.equal(nodeColor(step, grouped), nodeColor(fact, grouped))
-  assert.equal(edgeStyle(edge, grouped).color, nodeColor(step, grouped))
-  assert.equal(nodeColor({ ...fact, meta: undefined }, grouped), DEFAULT_GRAPH_PALETTE.facts.vuln)
 })
